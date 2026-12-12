@@ -21,7 +21,7 @@
   "dependencies": {
     "lucide": "^1.28.0",
     "pdf-lib": "^1.17.1",
-    "pdfjs-dist": "^5.4.149"
+    "pdfjs-dist": "^6.2.108"
   },
   "devDependencies": {
     "@vitest/coverage-v8": "^4.1.10",
