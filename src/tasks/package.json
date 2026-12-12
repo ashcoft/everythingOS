@@ -13,7 +13,7 @@
   },
   "devDependencies": {
     "vite": "^8.2.0",
-    "vitest": "^4.0.18"
+    "vitest": "^4.1.11"
   },
   "dependencies": {
     "lucide": "^1.28.0"
