@@ -145,11 +145,37 @@ export function stepProblem(app, step) {
   return 'A step is damaged.';
 }
 
+/**
+ * Applies effect `def` with `values` like its menu item would with those settings: on
+ * success the effect becomes the command Edit > Repeat runs (its dialog opens again, holding
+ * these settings, now its last-used ones; Repeat Without Dialog reapplies them).
+ */
+export async function runEffectRepeatable(app, def, values) {
+  const ok = await app.runEffect(def.id, { values: normalizeValues(def, values) });
+  const id = `fx.${def.id}`;
+  if (ok && app.commands?.get(id)?.repeatable) app.lastCommand = { id, args: {} };
+  return ok;
+}
+
+/** Commands may succeed without returning a value; false and errors stop a favorite. */
+export async function runFavoriteCommand(app, command, args) {
+  try {
+    return (await app.commands.run(command, args, { throwOnError: true })) !== false;
+  } catch {
+    // The command registry has already reported the error.
+    return false;
+  }
+}
+
 /** Replays steps on the active audio file, one undo step each. Resolves false when a step could not run. */
 export async function runSteps(app, steps) {
+  const doc = app.active?.kind === 'audio' ? app.active : null;
+  if (!doc) return false;
   for (const step of steps) {
-    const doc = app.active?.kind === 'audio' ? app.active : null;
-    if (!doc) return false;
+    if (app.active !== doc) {
+      app.notify('The favorite stopped because the active file changed. Completed steps were kept.', { error: true });
+      return false;
+    }
     const range = placeSelection(step.select, doc.length, doc.sampleRate);
     if (range) {
       if (range[0] === range[1]) {
@@ -163,14 +189,13 @@ export async function runSteps(app, steps) {
       return false;
     }
     if (step.type === 'effect') {
-      const def = getEffect(step.effect);
-      if (!(await app.runEffect(def.id, { values: normalizeValues(def, step.values) }))) return false;
+      if (!(await runEffectRepeatable(app, getEffect(step.effect), step.values))) return false;
     } else {
       if (!app.commands.isEnabled(step.command, step.args)) {
         app.notify(`${app.commands.label(step.command).replace(/\.\.\.$/, '')} is not available for the selection at that step.`, { error: true });
         return false;
       }
-      await app.commands.run(step.command, step.args);
+      if (!(await runFavoriteCommand(app, step.command, step.args))) return false;
     }
   }
   return true;

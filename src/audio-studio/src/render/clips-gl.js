@@ -7,6 +7,7 @@
 
 import { channelColumns } from '../audio/peaks.js';
 import { parseColor } from '../ui/theme.js';
+import { claimContext, readyContext, dropContext } from './gl-slots.js';
 
 const COLUMN_VS = `#version 300 es
 layout(location = 0) in vec2 corner;
@@ -70,7 +71,20 @@ export class ClipWaveRenderer {
     }
     this.ctx2d = this.gl ? null : canvas.getContext?.('2d') || null;
     this.columns = new Float32Array(0);
-    if (this.gl) this.#init();
+    if (this.gl) {
+      this.#init();
+      // Listeners go on once; a restored context only needs its resources rebuilt.
+      canvas.addEventListener('webglcontextlost', (e) => {
+        e.preventDefault();
+        this.lost = true;
+      });
+      canvas.addEventListener('webglcontextrestored', () => {
+        this.lost = false;
+        this.#init();
+        this.onRestore?.();
+      });
+      claimContext(this);
+    }
   }
 
   get webgl() {
@@ -104,15 +118,6 @@ export class ClipWaveRenderer {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.enable(gl.SCISSOR_TEST);
-    this.canvas.addEventListener('webglcontextlost', (e) => {
-      e.preventDefault();
-      this.lost = true;
-    });
-    this.canvas.addEventListener('webglcontextrestored', () => {
-      this.lost = false;
-      this.#init();
-      this.onRestore?.();
-    });
   }
 
   resize(width, height, dpr = window.devicePixelRatio || 1) {
@@ -126,6 +131,7 @@ export class ClipWaveRenderer {
   }
 
   clear() {
+    if (this.gl && !readyContext(this)) return;
     if (this.lost) return;
     const gl = this.gl;
     if (gl) {
@@ -147,6 +153,7 @@ export class ClipWaveRenderer {
    * @param {string} color CSS color
    */
   drawChannel(ch, srcStart, fpp, rect, amp, color, clipBand) {
+    if (this.gl && !readyContext(this)) return;
     if (this.lost || rect.w < 1 || rect.h < 1) return;
     const H = this.canvas.height;
     const y0 = Math.max(rect.y, clipBand ? clipBand.y0 : 0);
@@ -256,6 +263,7 @@ export class ClipWaveRenderer {
   dispose() {
     const gl = this.gl;
     if (!gl) return;
+    dropContext(this);
     gl.deleteBuffer(this.cornerBuf);
     gl.deleteBuffer(this.instBuf);
     gl.deleteBuffer(this.lineBuf);

@@ -6,6 +6,7 @@
  *   writeRtf(model) -> string   paragraphs, headings, tables, pictures and per-page sections
  */
 import { xml } from './ooxml-zip.js';
+import { linkStretches } from './export-layout.js';
 
 const plain = (runs) => runs.map((r) => (r.tab ? '\t' : r.text)).join('');
 
@@ -106,6 +107,16 @@ const base64 = (bytes) => {
 };
 
 function htmlRuns(runs, body) {
+  // Web links of the PDF stay links.
+  return linkStretches(runs)
+    .map(({ link, runs }) => {
+      const content = htmlRunList(runs, body);
+      return link && content ? `<a href="${xml(link)}">${content}</a>` : content;
+    })
+    .join('');
+}
+
+function htmlRunList(runs, body) {
   return runs
     .map((run) => {
       if (run.tab) return '<span class="tab">\t</span>';
@@ -181,7 +192,7 @@ function htmlImage(picture, w, h, block) {
   return `<img src="data:${picture.mime};base64,${base64(picture.bytes)}" width="${Math.round(w)}" height="${Math.round(h)}" alt=""${style}>`;
 }
 
-export function writeHtml(model, { title = '' } = {}) {
+export function writeHtml(model, { title = '', lang = 'en' } = {}) {
   const { body } = model;
   let html = '';
   for (const page of model.pages) {
@@ -247,7 +258,7 @@ export function writeHtml(model, { title = '' } = {}) {
     `section.page{margin-bottom:2em}section.page+section.page{border-top:1px solid #ccc;padding-top:1em}` +
     `header,footer{color:#666;font-size:0.85em}table{border-collapse:collapse;margin:0.6em 0}td,th{padding:2px 6px;vertical-align:top;border:1px solid #ddd}` +
     `th{text-align:left}figure{margin:0.6em 0}img{max-width:100%;height:auto}.tab{display:inline-block;min-width:2em}p{margin:0.35em 0}`;
-  return `<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>${xml(title || 'Document')}</title>\n<style>${css}</style>\n</head>\n<body>\n${html}</body>\n</html>\n`;
+  return `<!DOCTYPE html>\n<html lang="${xml(lang || 'en')}">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>${xml(title || 'Document')}</title>\n<style>${css}</style>\n</head>\n<body>\n${html}</body>\n</html>\n`;
 }
 
 /* ---------------------------------------------------------------- RTF */
@@ -279,6 +290,16 @@ export function writeRtf(model) {
   };
   const tw = (pt) => Math.round(pt * 20);
   const runs = (list) =>
+    linkStretches(list)
+      .map(({ link, runs: stretch }) => {
+        const content = plainRuns(stretch);
+        // A web link of the PDF is a HYPERLINK field, as Word writes one.
+        return link && content
+          ? `{\\field{\\*\\fldinst{HYPERLINK "${rtfText(link).replace(/"/g, '%22')}"}}{\\fldrslt{${content}}}}`
+          : content;
+      })
+      .join('');
+  const plainRuns = (list) =>
     list
       .map((r) => {
         if (r.tab) return '\\tab ';
@@ -307,27 +328,37 @@ export function writeRtf(model) {
     return s;
   };
   let body = '';
+  const paragraph = (block) => {
+    const align = { center: '\\qc', right: '\\qr', justify: '\\qj' }[block.align] || '\\ql';
+    const before = Math.max(0, Math.min(72, block.gapAbove ?? 0));
+    const outline = block.heading ? `\\outlinelevel${block.heading - 1}` : '';
+    const marker = block.list ? `${markerText(block.list, counters)}\\tab ` : '';
+    const indent = block.list
+      ? `\\li${tw(block.indent)}\\fi${tw(block.firstLine || -18)}`
+      : `\\li${tw(block.indent || 0)}\\fi${tw(block.firstLine || 0)}`;
+    const tabs = block.tabs
+      ? block.tabs
+          .map(
+            (t) =>
+              `${t.kind === 'right' ? '\\tqr' : t.kind === 'center' ? '\\tqc' : ''}\\tx${tw(t.pos)}`,
+          )
+          .join('')
+      : '';
+    return `\\pard\\plain${outline}${align}${indent}\\sb${tw(before)}\\sa0${tabs} ${marker ? `{\\f0 ${marker}}` : ''}${runs(block.runs)}\\par\n`;
+  };
   model.pages.forEach((page, k) => {
     const m = page.margins;
     body += `${k ? '\\sect' : ''}\\sectd\\sbkpage\\pgwsxn${tw(page.width)}\\pghsxn${tw(page.height)}${page.width > page.height ? '\\lndscpsxn' : ''}\\marglsxn${tw(m.left)}\\margrsxn${tw(m.right)}\\margtsxn${tw(m.top)}\\margbsxn${tw(m.bottom)}\n`;
+    // Each page is a section of its own, with the running heads that page shows.
+    for (const [kind, blocks] of [
+      ['header', page.header],
+      ['footer', page.footer],
+    ])
+      if (blocks.length)
+        body += `{\\${kind} ${blocks.map((block) => paragraph({ ...block, gapAbove: 0 })).join('')}}\n`;
     for (const block of page.blocks) {
       if (block.type === 'paragraph') {
-        const align = { center: '\\qc', right: '\\qr', justify: '\\qj' }[block.align] || '\\ql';
-        const before = Math.max(0, Math.min(72, block.gapAbove ?? 0));
-        const outline = block.heading ? `\\outlinelevel${block.heading - 1}` : '';
-        const marker = block.list ? `${markerText(block.list, counters)}\\tab ` : '';
-        const indent = block.list
-          ? `\\li${tw(block.indent)}\\fi${tw(block.firstLine || -18)}`
-          : `\\li${tw(block.indent || 0)}\\fi${tw(block.firstLine || 0)}`;
-        const tabs = block.tabs
-          ? block.tabs
-              .map(
-                (t) =>
-                  `${t.kind === 'right' ? '\\tqr' : t.kind === 'center' ? '\\tqc' : ''}\\tx${tw(t.pos)}`,
-              )
-              .join('')
-          : '';
-        body += `\\pard\\plain${outline}${align}${indent}\\sb${tw(before)}\\sa0${tabs} ${marker ? `{\\f0 ${marker}}` : ''}${runs(block.runs)}\\par\n`;
+        body += paragraph(block);
       } else if (block.type === 'table') {
         for (const row of block.rows) {
           let def = `\\trowd\\trgaph43\\trleft${tw(Math.max(0, block.columns[0] - (block.column?.x0 ?? block.columns[0])))}`;

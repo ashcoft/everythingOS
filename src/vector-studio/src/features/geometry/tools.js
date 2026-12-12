@@ -7,6 +7,9 @@
  * document changed meanwhile.
  */
 import { Tool, tol } from '../../tools/tool.js';
+import { fidelityTolerance } from '../../tools/freehand.js';
+import { Stabilizer, drawString, smoothingStyle, SMOOTHING_STYLES } from '../../tools/stabilizer.js';
+import { fitStroke } from '../../tools/corners.js';
 import { multiply } from '../../lib/matrix.js';
 import { createPath } from '../../model/nodes.js';
 import { fitCurve, simplifyPolyline, nearestOnPath, insertAnchor, segmentPoints, reverseAnchors, anchor as mkAnchor } from '../../model/bezier.js';
@@ -16,7 +19,25 @@ import { tracePath } from '../../render/draw.js';
 import { newPathStyle } from '../../tools/pen.js';
 import { OP, runGeom, loadGeom } from './engine/index.js';
 import { withBusy, isBusy } from './busy.js';
-import { geometryLeaves, shapeOf, styleOf, nodeFromSubpaths, replaceWith, snapshot, unchangedSince, solidKey, insertionPoint } from './nodes-io.js';
+import { pressureFunction } from '../brushes/generate.js';
+import { pressureSamples, pressureScale, pressureVaries, smoothPressures, roundBrushOutline, GrowingStrokePreview } from '../brushes/pressure.js';
+import {
+  geometryLeaves,
+  shapeOf,
+  styleOf,
+  nodeFromSubpaths,
+  replaceWith,
+  snapshot,
+  unchangedSince,
+  solidKey,
+  insertionPoint,
+  insideLive,
+  expandLiveFirst,
+  isClipGroup,
+  isClipMask,
+  visibleShapes,
+  withMasks,
+} from './nodes-io.js';
 
 function withDocTransform(ctx, view, fn) {
   ctx.save();
@@ -41,9 +62,50 @@ function path2dOf(subpaths) {
   return p;
 }
 
-/** All visible, unlocked path/compound leaves in the document (paint order). */
-function editableLeaves(doc) {
-  return doc.leaves().filter((n) => (n.type === 'path' || n.type === 'compound') && !doc.isHidden(n.id) && !doc.isLocked(n.id));
+/**
+ * All visible, unlocked path/compound leaves the editor can work on (paint
+ * order): inside the isolated group in isolation mode, and not the inputs of
+ * live objects. With `masks: false`, not clipping paths either (the Knife
+ * and the Eraser cut what a clipping group shows; cutting its clipping path
+ * into pieces would leave only one of them clipping).
+ */
+function editableLeaves(editor, { masks = true } = {}) {
+  const doc = editor.doc;
+  return doc
+    .leaves()
+    .filter(
+      (n) =>
+        (n.type === 'path' || n.type === 'compound') &&
+        !doc.isHidden(n.id) &&
+        !doc.isLocked(n.id) &&
+        editor.inIsolation(n.id) &&
+        !insideLive(doc, n) &&
+        (masks || !isClipMask(doc, n)),
+    );
+}
+
+/**
+ * Path/compound leaves of the selection, leaving out the inputs of live
+ * objects (cutting a blend's keys or a Repeat's source in place breaks
+ * it), and the clipping paths of clipping groups selected as a whole. With
+ * only live objects selected, tells the user to expand them.
+ */
+function selectedLeaves(tool, what) {
+  const live = [];
+  const leaves = geometryLeaves(tool.editor.doc, tool.editor.topSelection(), {
+    intoLive: false,
+    skippedLive: live,
+    clipped: new Map(),
+  });
+  if (!leaves.length && live.length && what) tool.app.notify(expandLiveFirst(what, live[0]));
+  return leaves;
+}
+
+/** Clipping groups a node is inside of (nearest first). */
+function clipGroupsOver(doc, n) {
+  const out = [];
+  for (let p = doc.get(n.parent); p; p = doc.get(p.parent)) if (isClipGroup(p)) out.push(p.id);
+  return out;
 }
 
 function polylineBounds(pts, pad = 0) {
@@ -65,6 +127,21 @@ function samples(tool, e) {
   const list = e.native?.getCoalescedEvents?.() || [];
   if (list.length > 1) return list.map((s) => tool.app.eventToDoc(s));
   return [{ x: e.x, y: e.y }];
+}
+
+/** Timestamps (ms) of the same samples, undefined where the event has none. */
+function sampleTimes(e) {
+  const list = e.native?.getCoalescedEvents?.() || [];
+  if (list.length > 1) return list.map((s) => s.timeStamp);
+  return [e.native?.timeStamp];
+}
+
+/** Pen pressures of the same samples (null for a mouse or finger). */
+function samplePressures(e) {
+  if (e.pointerType !== 'pen') return null;
+  const list = e.native?.getCoalescedEvents?.() || [];
+  if (list.length > 1) return list.map((s) => s.pressure || e.pressure || 0.5);
+  return [e.pressure || 0.5];
 }
 
 function drawPolyline(ctx, editor, pts, color, width = 1, dash = []) {
@@ -127,23 +204,42 @@ export class ShapeBuilderTool extends Tool {
   async refreshFaces() {
     const editor = this.editor;
     if (!editor) return;
-    const leaves = geometryLeaves(editor.doc, editor.topSelection());
-    const key = leaves.map((n) => n.id).join('|');
-    const same = this.facesKey === key && this.leaves.length === leaves.length && this.leaves.every((n, i) => n === leaves[i]);
+    const live = [];
+    // A clipping group selected as a whole gives what it shows, not its clipping path.
+    const clipped = new Map();
+    const leaves = geometryLeaves(editor.doc, editor.topSelection(), {
+      intoLive: false,
+      skippedLive: live,
+      clipped,
+    });
+    const masks = withMasks(editor.doc, leaves, clipped);
+    const key = masks.map((n) => n.id).join('|');
+    const same =
+      this.facesKey === key &&
+      this.inputs?.length === masks.length &&
+      this.inputs.every((n, i) => n === masks[i]);
     if (same) return;
     this.facesKey = key;
+    this.inputs = masks;
     this.leaves = leaves;
+    this.clipped = clipped;
     this.faces = null;
     this.hoverFace = -1;
     if (leaves.length < 1) {
-      this.status('Select two or more overlapping shapes, then drag across regions to merge them');
+      this.status(live.length ? expandLiveFirst('Shape Builder', live[0]) : 'Select two or more overlapping shapes, then drag across regions to merge them');
       this.overlay();
       return;
     }
     const doc = editor.doc;
-    const shapes = leaves.map((n) => shapeOf(doc, n, { string: n.type === 'path' && !n.closed && !n.fill }));
+    const all = leaves.map((n) =>
+      shapeOf(doc, n, { string: n.type === 'path' && !n.closed && !n.fill }),
+    );
     try {
-      const records = await runGeom(OP.DIVIDE, shapes, []);
+      const visible = await visibleShapes(doc, leaves, all, clipped);
+      if (this.facesKey !== key || this.app.tool !== this) return;
+      // Objects clipped out of sight have no regions.
+      this.leaves = leaves.filter((_, i) => visible[i]);
+      const records = await runGeom(OP.DIVIDE, visible.filter(Boolean), []);
       if (this.facesKey !== key || this.app.tool !== this) return;
       this.faces = records.map((r) => ({ ...r, path: path2dOf(r.subpaths), bounds: subpathBounds(r.subpaths) }));
       this.status();
@@ -216,7 +312,7 @@ export class ShapeBuilderTool extends Tool {
     const doc = editor.doc;
     const leaves = this.leaves;
     const faces = this.faces;
-    const snap = snapshot(doc, leaves);
+    const snap = snapshot(doc, this.inputs || leaves);
     const plan = shapeBuilderPlan(faces, touched, first, erase);
     if (!plan) return;
     const records = await withBusy(this.app, 'Shape Builder', () => runGeom(OP.UNITE_GROUPS, plan.shapes, []));
@@ -224,7 +320,8 @@ export class ShapeBuilderTool extends Tool {
     const affected = plan.affected.map((i) => leaves[i]);
     const ids = [];
     doc.transact(erase ? 'Shape Builder Delete' : 'Shape Builder Merge', () => {
-      const where = insertionPoint(doc, affected);
+      // Above a clipping group the shapes came from: the results are what it showed.
+      const where = insertionPoint(doc, affected, this.clipped);
       const items = [];
       for (const rec of records) {
         const group = plan.groupOfShape[rec.owner];
@@ -235,8 +332,8 @@ export class ShapeBuilderTool extends Tool {
       items.sort((a, b) => a.order - b.order);
       ids.push(...replaceWith(doc, affected, items.map((i) => i.built), where));
     });
-    const keep = leaves.filter((n) => !plan.affected.includes(leaves.indexOf(n)) && doc.has(n.id)).map((n) => n.id);
-    editor.select([...keep, ...ids]);
+    // Merged or deleted shapes give way to the results; the rest of the selection stays selected.
+    editor.select([...editor.selection, ...ids].filter((id) => doc.has(id)));
   }
 
   onKeyDown(ev) {
@@ -365,7 +462,7 @@ export class ScissorsTool extends Tool {
       if (hit && hit.d <= r && (!best || hit.d < best.d)) best = { node: n, index: hit.index, t: hit.t, d: hit.d };
     };
     for (const n of doc.leaves()) {
-      if (doc.isHidden(n.id) || doc.isLocked(n.id)) continue;
+      if (doc.isHidden(n.id) || doc.isLocked(n.id) || !editor.inIsolation(n.id)) continue;
       if (n.type === 'compound') for (const c of n.children) consider(doc.get(c));
       else consider(n);
     }
@@ -445,7 +542,35 @@ export class KnifeTool extends Tool {
   static label = 'Knife';
   static shortcut = '';
   static icon = 'tool-knife';
-  static hint = 'Drag through filled shapes to cut them | Option: cut in a straight line | Cuts the selection, or everything under the cut when nothing is selected';
+  static hint = 'Drag through filled shapes to cut them | Option: cut in a straight line | Cuts the selection, or everything under the cut when nothing is selected | Double-click the tool for options';
+  /** The default keeps the cut close to the hand (about the tolerance the Knife always had). */
+  static defaultFidelity = 10;
+
+  /** Fidelity 0 (accurate) to 100 (smooth): how closely the cut follows the drag. */
+  get fidelity() {
+    const saved = this.app.prefs.get('knifeFidelity');
+    const v = Number(saved);
+    return saved != null && Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : this.constructor.defaultFidelity;
+  }
+
+  set fidelity(v) {
+    this.app.prefs.set('knifeFidelity', Math.max(0, Math.min(100, Number(v) || 0)));
+  }
+
+  async openOptions() {
+    const v = await this.app.dialogs.form({
+      title: 'Knife Tool Options',
+      fields: [{ key: 'fidelity', label: 'Fidelity (Accurate to Smooth)', type: 'range', min: 0, max: 100, value: this.fidelity }],
+    });
+    if (v) this.fidelity = v.fidelity;
+  }
+
+  /** The drag as the cutting path: a straight line for two points, else a curve fitted within the fidelity. */
+  cutAnchors(pts) {
+    if (pts.length === 2) return pts.map((p) => mkAnchor(p.x, p.y));
+    const t = fidelityTolerance(this.fidelity, this.editor.view.zoom);
+    return fitCurve(simplifyPolyline(pts, t * 0.5), t * t);
+  }
 
   activate() {
     this.setCursor('var(--cursor-knife)');
@@ -474,10 +599,17 @@ export class KnifeTool extends Tool {
     if (!pts || pts.length < 2) return;
     const editor = this.editor;
     const doc = editor.doc;
-    const anchors = pts.length === 2 ? pts.map((p) => mkAnchor(p.x, p.y)) : fitCurve(simplifyPolyline(pts, tol(editor, 0.75)), tol(editor, 1.5) ** 2);
+    const anchors = this.cutAnchors(pts);
     const bounds = polylineBounds(pts);
-    const pool = editor.selection.size ? geometryLeaves(doc, editor.topSelection()) : editableLeaves(doc);
-    const targets = pool.filter((n) => (n.closed || n.type === 'compound' || n.fill) && rectsIntersect(nodeBounds(doc, n) || { x: 0, y: 0, w: -1, h: -1 }, bounds));
+    const hadSelection = editor.selection.size > 0;
+    const pool = hadSelection
+      ? selectedLeaves(this, 'The Knife')
+      : editableLeaves(editor, { masks: false });
+    const targets = pool.filter(
+      (n) =>
+        (n.closed || n.type === 'compound' || n.fill) &&
+        rectsIntersect(nodeBounds(doc, n) || { x: 0, y: 0, w: -1, h: -1 }, bounds),
+    );
     if (!targets.length) return;
     const shapes = [...targets.map((n) => shapeOf(doc, n)), { subpaths: [{ anchors, closed: false }], filled: false, string: true }];
     const snap = snapshot(doc, targets);
@@ -494,7 +626,9 @@ export class KnifeTool extends Tool {
         ids.push(...replaceWith(doc, [n], items, { parentId: parent.id, index: parent.children.indexOf(n.id) + 1 }));
       });
     });
-    if (ids.length) editor.select(ids);
+    if (!ids.length) return;
+    // Cut objects give way to their pieces; the rest of the selection stays selected.
+    editor.select(hadSelection ? [...editor.selection, ...ids].filter((id) => doc.has(id)) : ids);
   }
 
   cancel() {
@@ -536,7 +670,32 @@ class RoundBrushTool extends Tool {
 
   deactivate() {
     this.pts = null;
+    this.stabilizer = null;
     this.cursorPt = null;
+  }
+
+  /** Smoothing 0 (off) .. 100 while drawing (the Merge Brush has the setting). */
+  get smoothing() {
+    return 0;
+  }
+
+  /** How Smoothing steadies the line: 'live' (the line stays under the pen) or 'string' (it trails on a string). Shared by the freehand tools. */
+  get smoothingStyle() {
+    return smoothingStyle(this.app.prefs);
+  }
+
+  set smoothingStyle(v) {
+    this.app.prefs.set('smoothingStyle', v === 'string' ? 'string' : 'live');
+  }
+
+  /** Corners 0 (off) .. 100 kept sharp in the brush path (the Merge Brush has the setting). */
+  get corners() {
+    return 0;
+  }
+
+  /** Simplify and fit tolerances (document units) for the brush path. */
+  fitTolerances() {
+    return { simplify: tol(this.editor, 0.75), fit: tol(this.editor, 1) };
   }
 
   onHover(e) {
@@ -544,9 +703,24 @@ class RoundBrushTool extends Tool {
     this.overlay();
   }
 
+  onLeave() {
+    if (this.pts || !this.cursorPt) return;
+    this.cursorPt = null;
+    this.overlay();
+  }
+
+  /** Whether pen pressure changes the brush size along a stroke (the Merge Brush, with its option on). */
+  get pressureSize() {
+    return false;
+  }
+
   onPointerDown(e) {
     if (isBusy()) return;
+    this.preview?.reset();
     this.pts = [{ x: e.x, y: e.y }];
+    this.stabilizer = new Stabilizer(this.smoothing, this.editor.view.zoom, { x: e.x, y: e.y }, e.native?.timeStamp, this.smoothingStyle);
+    this.strokeCorners = [];
+    this.pressures = this.pressureSize ? samplePressures({ ...e, native: null }) : null;
     this.alt = e.alt;
   }
 
@@ -556,8 +730,23 @@ class RoundBrushTool extends Tool {
       this.overlay();
       return;
     }
-    this.pts.push(...samples(this, e));
+    const times = sampleTimes(e);
+    const added = samples(this, e).map((p, i) => (this.stabilizer ? this.stabilizer.push(p, times[i]) : p));
+    this.pts.push(...added);
+    if (this.pressures) {
+      const ps = samplePressures(e);
+      // One pressure per point, whatever the two lists hold.
+      for (let i = 0; i < added.length; i++) this.pressures.push(ps?.[i] ?? ps?.[ps.length - 1] ?? 0.5);
+    }
     this.overlay();
+  }
+
+  /** The stroke's pressures when they shape it: one per point, smoothed; null for a mouse or an even pressure. */
+  strokePressures() {
+    const ps = this.pressures;
+    if (!ps || !this.pts || ps.length !== this.pts.length) return null;
+    if (ps.length > 1 && !pressureVaries(ps)) return null;
+    return smoothPressures(ps);
   }
 
   onKeyDown(ev) {
@@ -574,22 +763,48 @@ class RoundBrushTool extends Tool {
 
   cancel() {
     this.pts = null;
+    this.stabilizer = null;
+    this.pressures = null;
     this.overlay();
+  }
+
+  /** Settle smoothing when the pen lifts: the points the stroke keeps (pressures stay aligned). */
+  settleStroke() {
+    if (this.pts && this.stabilizer) {
+      const settled = this.stabilizer.settle(this.pts, this.corners);
+      this.pts = settled.points;
+      this.strokeCorners = settled.corners;
+    }
+    this.stabilizer = null;
+    return this.pts;
   }
 
   /** The brush path as anchors (smoothed), for the stroke expansion. */
   brushAnchors() {
     const pts = this.pts;
-    const editor = this.editor;
     if (pts.length === 1) return [mkAnchor(pts[0].x, pts[0].y), mkAnchor(pts[0].x + 0.01, pts[0].y)];
-    return fitCurve(simplifyPolyline(pts, tol(editor, 0.75)), tol(editor, 1) ** 2);
+    const t = this.fitTolerances();
+    return fitStroke(pts, this.strokeCorners || [], t.fit ** 2, t.simplify);
   }
 
-  /** Expand the brush path into a filled outline (round caps and joins). */
+  /**
+   * Expand the brush path into a filled outline (round caps and joins). With
+   * pen pressure the size follows it along the stroke.
+   */
   async brushOutline() {
     const anchors = this.brushAnchors();
-    const recs = await runGeom(OP.STROKE, [{ subpaths: [{ anchors, closed: false }], filled: false }], [this.size, 1, 1, 4, 0, 0]);
-    return recs[0]?.subpaths || [];
+    const size = this.size;
+    const ps = this.strokePressures();
+    const stroke = async (width) => (await runGeom(OP.STROKE, [{ subpaths: [{ anchors, closed: false }], filled: false }], [width, 1, 1, 4, 0, 0]))[0]?.subpaths || [];
+    if (!ps) return stroke(size);
+    // A tap is a dot of the size its pressure gives.
+    if (this.pts.length === 1) return stroke(size * pressureScale(ps[0]));
+    const pf = pressureFunction(pressureSamples(this.pts, ps, Math.min(96, Math.max(8, this.pts.length))));
+    const swept = roundBrushOutline(anchors, (u) => size * pressureScale(pf(u)), size * 2);
+    if (!swept.length) return stroke(size * pressureScale(pf(0.5)));
+    // Uniting the outline with itself merges the overlaps a stroke that crosses itself leaves.
+    const recs = await runGeom(OP.UNITE, [{ subpaths: swept, filled: true }], []);
+    return recs[0]?.subpaths?.length ? recs[0].subpaths : swept;
   }
 
   brushColor() {
@@ -598,12 +813,25 @@ class RoundBrushTool extends Tool {
 
   drawOverlay(ctx, editor) {
     const z = editor.view.zoom;
-    if (this.pts && this.pts.length) {
-      ctx.save();
-      ctx.globalAlpha = 0.45;
-      drawPolyline(ctx, editor, this.pts.length > 1 ? this.pts : [this.pts[0], { x: this.pts[0].x + 0.01, y: this.pts[0].y }], this.brushColor(), Math.max(1, this.size * z));
-      ctx.restore();
+    const ps = this.pts?.length ? this.strokePressures() : null;
+    if (ps) {
+      // The preview is as wide as the pressure makes the stroke.
+      (this.preview ||= new GrowingStrokePreview()).draw(
+        ctx,
+        this.pts.map((p) => editor.view.toScreen(p.x, p.y)),
+        ps.map((p) => Math.max(0.5, (this.size * z * pressureScale(p)) / 2)),
+        { color: this.brushColor(), alpha: 0.45, settled: Math.min(this.pts.length - 2, this.stabilizer?.firm ?? this.pts.length), key: this.size },
+      );
+    } else {
+      this.preview?.reset();
+      if (this.pts && this.pts.length) {
+        ctx.save();
+        ctx.globalAlpha = 0.45;
+        drawPolyline(ctx, editor, this.pts.length > 1 ? this.pts : [this.pts[0], { x: this.pts[0].x + 0.01, y: this.pts[0].y }], this.brushColor(), Math.max(1, this.size * z));
+        ctx.restore();
+      }
     }
+    if (this.pts) drawString(ctx, editor, this.stabilizer);
     const c = this.cursorPt;
     if (c) {
       const s = editor.view.toScreen(c.x, c.y);
@@ -669,7 +897,9 @@ export class EraserTool extends RoundBrushTool {
     try {
       const pad = rect ? 0 : this.size / 2;
       const bounds = polylineBounds(pts, pad);
-      const pool = hadSelection ? geometryLeaves(doc, editor.topSelection()) : editableLeaves(doc);
+      const pool = hadSelection
+        ? selectedLeaves(this, 'The Eraser')
+        : editableLeaves(editor, { masks: false });
       const targets = pool.filter((n) => {
         const b = nodeBounds(doc, n);
         const sw = n.stroke ? (n.strokeWidth || 0) / 2 : 0;
@@ -704,7 +934,10 @@ export class EraserTool extends RoundBrushTool {
           ids.push(...replaceWith(doc, [n], items, { parentId: parent.id, index: parent.children.indexOf(n.id) + 1 }));
         });
       });
-      if (changed && hadSelection) editor.select(ids.filter((id) => doc.has(id)));
+      // Erased objects give way to their pieces; the rest of the selection stays selected.
+      if (changed && hadSelection) {
+        editor.select([...editor.selection, ...ids].filter((id) => doc.has(id)));
+      }
     } finally {
       this.pts = null;
       this.alt = false;
@@ -718,8 +951,74 @@ export class BlobBrushTool extends RoundBrushTool {
   static label = 'Merge Brush Tool';
   static shortcut = 'Shift+B';
   static icon = 'tool-blob-brush';
-  static hint = 'Paint filled shapes that merge with overlapping shapes of the same color | [ and ] change the size';
+  static hint = 'Paint filled shapes that merge with overlapping shapes of the same color | [ and ] change the size | Pen pressure changes the size along the stroke';
   static sizePref = 'blobBrushSize';
+
+  /** Pen pressure varies the size (Merge Brush Tool Options), on unless switched off. */
+  get pressureSize() {
+    return this.app.prefs.get('blobBrushPressure') !== false;
+  }
+
+  set pressureSize(v) {
+    this.app.prefs.set('blobBrushPressure', Boolean(v));
+  }
+
+  /** The default fits the stroke about as closely as the brush always did. */
+  static defaultFidelity = 5;
+
+  /** Fidelity 0 (accurate) to 100 (smooth): how closely the painted outline follows the drag. */
+  get fidelity() {
+    const v = Number(this.app.prefs.get('blobBrushFidelity'));
+    return this.app.prefs.get('blobBrushFidelity') != null && Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : this.constructor.defaultFidelity;
+  }
+
+  set fidelity(v) {
+    this.app.prefs.set('blobBrushFidelity', Math.max(0, Math.min(100, Number(v) || 0)));
+  }
+
+  get smoothing() {
+    const v = Number(this.app.prefs.get('blobBrushSmoothing'));
+    return Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : 0;
+  }
+
+  set smoothing(v) {
+    this.app.prefs.set('blobBrushSmoothing', Math.max(0, Math.min(100, Number(v) || 0)));
+  }
+
+  get corners() {
+    const v = Number(this.app.prefs.get('blobBrushCorners'));
+    return Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : 0;
+  }
+
+  set corners(v) {
+    this.app.prefs.set('blobBrushCorners', Math.max(0, Math.min(100, Number(v) || 0)));
+  }
+
+  fitTolerances() {
+    const t = fidelityTolerance(this.fidelity, this.editor.view.zoom);
+    return { simplify: t * 0.75, fit: t };
+  }
+
+  async openOptions() {
+    const v = await this.app.dialogs.form({
+      title: 'Merge Brush Tool Options',
+      fields: [
+        { key: 'size', label: 'Size', type: 'length', value: this.size, min: 0.5, max: 1000 },
+        { key: 'fidelity', label: 'Fidelity (Accurate to Smooth)', type: 'range', min: 0, max: 100, value: this.fidelity },
+        { key: 'smoothing', label: 'Smoothing (steadies the line while drawing)', type: 'range', min: 0, max: 100, value: this.smoothing },
+        { key: 'corners', label: 'Corners (keeps sharp turns sharp)', type: 'range', min: 0, max: 100, value: this.corners },
+        { key: 'smoothingStyle', label: 'Smoothing style', type: 'radio', options: SMOOTHING_STYLES, value: this.smoothingStyle },
+        { key: 'pressure', label: 'Pen pressure varies the size', type: 'checkbox', value: this.pressureSize },
+      ],
+    });
+    if (!v) return;
+    this.size = v.size;
+    this.fidelity = v.fidelity;
+    this.smoothing = v.smoothing;
+    this.smoothingStyle = v.smoothingStyle;
+    this.corners = v.corners;
+    this.pressureSize = v.pressure;
+  }
 
   activate() {
     super.activate();
@@ -738,7 +1037,7 @@ export class BlobBrushTool extends RoundBrushTool {
   }
 
   async onPointerUp() {
-    const pts = this.pts;
+    const pts = this.settleStroke();
     if (!pts) return;
     const editor = this.editor;
     const doc = editor.doc;
@@ -750,11 +1049,25 @@ export class BlobBrushTool extends RoundBrushTool {
       const paint = this.paint();
       const style = { ...newPathStyle(editor), fill: paint, stroke: null };
       const key = solidKey({ fill: paint });
-      const bounds = polylineBounds(pts, this.size / 2);
+      // Hard pressure paints up to twice the size.
+      const bounds = polylineBounds(pts, this.strokePressures() ? this.size : this.size / 2);
       const layer = editor.targetLayer();
+      // A blob is drawn where new artwork goes: merging it into clipped
+      // artwork there would hide what is painted outside the clipping path.
+      const target = doc.get(editor.drawTarget().parentId);
+      const drawClips = new Set(
+        target ? [...(isClipGroup(target) ? [target.id] : []), ...clipGroupsOver(doc, target)] : [],
+      );
       // Merge with overlapping blobs: same solid fill, no stroke, in the target layer.
       const candidates = key
-        ? editableLeaves(doc).filter((n) => doc.layerOf(n.id)?.id === layer.id && !(n.stroke && n.strokeWidth > 0) && solidKey(n) === key && rectsIntersect(nodeBounds(doc, n) || { x: 0, y: 0, w: -1, h: -1 }, bounds))
+        ? editableLeaves(editor, { masks: false }).filter(
+            (n) =>
+              doc.layerOf(n.id)?.id === layer.id &&
+              clipGroupsOver(doc, n).every((id) => drawClips.has(id)) &&
+              !(n.stroke && n.strokeWidth > 0) &&
+              solidKey(n) === key &&
+              rectsIntersect(nodeBounds(doc, n) || { x: 0, y: 0, w: -1, h: -1 }, bounds),
+          )
         : [];
       const snap = snapshot(doc, candidates);
       const result = await withBusy(this.app, 'Merge Brush', async () => {
@@ -832,7 +1145,7 @@ export class JoinTool extends Tool {
     const doc = editor.doc;
     const r = tol(editor, 10);
     const bounds = polylineBounds(pts, r);
-    const pool = editor.selection.size ? geometryLeaves(doc, editor.topSelection()) : editableLeaves(doc);
+    const pool = editor.selection.size ? selectedLeaves(this) : editableLeaves(editor);
     const out = [];
     for (const n of pool) {
       if (n.type !== 'path' || n.closed || n.anchors.length < 2) continue;

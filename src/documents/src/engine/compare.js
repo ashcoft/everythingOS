@@ -7,9 +7,11 @@
 //
 // Compare: base = revised document, other = original (other-only text is deleted text).
 // Combine: base = original document, other = a revised copy (other-only text is inserted text).
-import { trackFormatChanges } from './revisions.js';
+import { trackFormatChanges, revisionTimes } from './revisions.js';
 import { documentBlocks } from './tables.js';
 import { readCoreProperties } from './docx-core-properties.js';
+import { hasNumberingDefinition, hasListLevel } from './numbering.js';
+import { wordBreaks } from './dictionary-breaks.js';
 
 const OBJECT = '￼';
 
@@ -24,7 +26,15 @@ export function tokenize(text, granularity = 'word') {
     for (const segment of segments) { out.push({ text: segment, start: at, end: at + segment.length }); at += segment.length; }
     return out;
   }
-  return [...text.matchAll(WORD)].map(m => ({ text: m[0], start: m.index, end: m.index + m[0].length }));
+  // Chinese, Japanese, Thai, Lao, Khmer and Myanmar put no spaces between words: a run of their letters is split
+  // where the dictionary finds words (dictionary-breaks.js, as Ctrl+Arrow steps), or a changed word in a sentence
+  // marked the whole sentence deleted and inserted again.
+  return [...text.matchAll(WORD)].flatMap(m => {
+    const breaks = wordBreaks(m[0]);
+    if (!breaks) return [{ text: m[0], start: m.index, end: m.index + m[0].length }];
+    const cuts = [0, ...[...breaks].sort((a, b) => a - b), m[0].length];
+    return cuts.slice(1).map((end, i) => ({ text: m[0].slice(cuts[i], end), start: m.index + cuts[i], end: m.index + end }));
+  });
 }
 
 /**
@@ -107,13 +117,23 @@ const special = r => r.image || r.math || r.vml || r.field || r.noteMark || r.bo
 const fullLength = p => p.runs.reduce((n, r) => n + r.text.length, 0);
 /** Similarity of two texts: the Dice coefficient of their character bigrams (case-insensitive). */
 export function similarity(x, y) {
-  if (x === y) return 1;
-  const grams = text => { const t = text.toLowerCase().replace(/\s+/g, ' ').trim(), out = new Map(); for (let i = 0; i < t.length - 1; i++) { const g = t.slice(i, i + 2); out.set(g, (out.get(g) || 0) + 1); } return out; };
-  const a = grams(x), b = grams(y);
-  let total = 0, shared = 0;
-  for (const n of a.values()) total += n;
-  for (const [g, n] of b) { total += n; shared += Math.min(n, a.get(g) || 0); }
-  return total ? 2 * shared / total : 0;
+  return x === y ? 1 : gramSimilarity(bigrams(x), bigrams(y));
+}
+/** A text's character bigrams (two UTF-16 code units each, as numbers), sorted, for similarity(). */
+function bigrams(text) {
+  const t = text.toLowerCase().replace(/\s+/g, ' ').trim(), grams = new Uint32Array(Math.max(0, t.length - 1));
+  for (let i = 0; i < grams.length; i++) grams[i] = t.charCodeAt(i) * 65536 + t.charCodeAt(i + 1);
+  return grams.sort();
+}
+/** The Dice coefficient of two sorted bigram lists: twice the bigrams they share over how many they have. */
+function gramSimilarity(a, b) {
+  const total = a.length + b.length;
+  if (!total) return 0;
+  let shared = 0;
+  for (let i = 0, j = 0; i < a.length && j < b.length;) {
+    if (a[i] === b[j]) { shared++; i++; j++; } else if (a[i] < b[j]) i++; else j++;
+  }
+  return 2 * shared / total;
 }
 
 /* ---- Copies from the other document ---- */
@@ -130,21 +150,25 @@ function sanitizedRun(run, styleIds) {
   return out.text ? out : null;
 }
 let copies = 0;
-function copiedParagraph(p, { styleIds, cellId, template }) {
+function copiedParagraph(p, { styleIds, cellId, template, numbering }) {
   const out = structuredClone(p);
+  // A list item keeps its list where the result's numbering has that list (two versions of one document share
+  // their lists): copied without it, a list item removed in the revised copy came back unnumbered when the
+  // deletion was rejected, and one added was unnumbered when it was accepted.
+  const keepList = !!p.list && !!numbering && hasNumberingDefinition(numbering, p.list.numId) && hasListLevel(numbering, p.list);
   out.id = `cmp${++copies}`;
   out.runs = p.runs.filter(visible).map(r => sanitizedRun(r, styleIds)).filter(Boolean);
   for (const key of ['bookmarks', 'fieldMarkers', 'sectionEnd', 'sectionProperties', 'sectionSourceIndex', 'blockControls', 'markRevision', 'formatRevision', 'tableStyleId', 'tableStyleRegions', 'cellId', 'pageStory', 'storySource']) delete out[key];
   if (cellId) out.cellId = cellId;
   if (template?.tableStyleId) out.tableStyleId = template.tableStyleId;
   if (template?.tableStyleRegions) out.tableStyleRegions = structuredClone(template.tableStyleRegions);
-  if (out.shell) out.shell = out.shell.replace(/<(?:\w+:)?(numPr|sectPr|pPrChange)\b[\s\S]*?<\/(?:\w+:)?\1>|<(?:\w+:)?(?:numPr|sectPr|pPrChange)\b[^>]*\/>/g, '').replace(/<(?:\w+:)?(?:ins|del|moveFrom|moveTo)\b[^>]*\/>/g, '');
+  if (out.shell) out.shell = out.shell.replace(keepList ? /<(?:\w+:)?(sectPr|pPrChange)\b[\s\S]*?<\/(?:\w+:)?\1>|<(?:\w+:)?(?:sectPr|pPrChange)\b[^>]*\/>/g : /<(?:\w+:)?(numPr|sectPr|pPrChange)\b[\s\S]*?<\/(?:\w+:)?\1>|<(?:\w+:)?(?:numPr|sectPr|pPrChange)\b[^>]*\/>/g, '').replace(/<(?:\w+:)?(?:ins|del|moveFrom|moveTo)\b[^>]*\/>/g, '');
   if (out.styleId && !styleIds.has(out.styleId)) {
     out.styleId = null;
     if (out.shell) out.shell = out.shell.replace(/<(?:\w+:)?pStyle\b[^>]*\/>/g, '');
   }
   if (out.markStyleId && !styleIds.has(out.markStyleId)) { out.markStyleId = null; out.markProperties = ''; out.markPropertiesChanged = true; }
-  out.list = null; delete out.listChanged;
+  if (!keepList) { out.list = null; delete out.listChanged; }
   return out;
 }
 
@@ -225,8 +249,13 @@ function mergePair(base, other, { granularity, equals, otherIsNew, revision, sty
   // Deleted runs after the last visible character.
   for (const piece of pieces) if (piece.hidden && piece.at >= baseText.length) runs.push({ ...piece.run });
   const out = { ...base, runs: mergeRuns(runs) };
-  const moved = offset => offset + shifts.filter(s => s.at < offset).reduce((n, s) => n + s.length, 0);
-  if (out.bookmarks) out.bookmarks = out.bookmarks.map(m => ({ ...m, offset: moved(m.offset) }));
+  // Text copied in where a range starts goes before it, and where one ends after it: a comment on a replaced word
+  // stays on that word rather than taking in the copied text beside it. A range that is a point stays one.
+  const moved = (offset, starts = false) => offset + shifts.filter(s => s.at < offset || starts && s.at === offset).reduce((n, s) => n + s.length, 0);
+  if (out.bookmarks) {
+    const points = new Set(out.bookmarks.filter(m => m.edge === 'end').map(m => `${m.id}\u0000${m.offset}`));
+    out.bookmarks = out.bookmarks.map(m => ({ ...m, offset: moved(m.offset, m.edge === 'start' && !points.has(`${m.id}\u0000${m.offset}`)) }));
+  }
   if (out.fieldMarkers) out.fieldMarkers = out.fieldMarkers.map(m => ({ ...m, offset: moved(m.offset) }));
   return out;
 }
@@ -239,13 +268,24 @@ function blockText(block) {
 }
 const asBlocks = content => content.map(entry => entry.type ? entry : { type: 'paragraph', paragraph: entry.paragraph });
 
+// How many of a changed stretch's blocks on the other side a block is compared with, from the first one not yet
+// paired: comparing every block with every other made two long, very different documents take minutes, and a
+// block whose counterpart is further on than this is shown removed and added instead of changed.
+const LOOKAHEAD = 200;
 /**
  * Pair blocks: exact matches first, then similar blocks of the same kind, in order, within each
  * changed stretch. Unpaired blocks come out with the deleted side first (`otherFirst` when the
  * other document is the older one).
  */
 function alignBlocks(baseBlocks, otherBlocks, otherFirst) {
-  const key = block => `${block.type}:${blockText(block).trim().replace(/\s+/g, ' ')}`;
+  // Each block's text and bigrams are worked out once: a changed stretch compares every block on one side with
+  // the blocks on the other, and working them out for each comparison made comparing two long, very different
+  // documents take minutes.
+  const texts = new Map(), grams = new Map();
+  const textOf = block => { let text = texts.get(block); if (text === undefined) texts.set(block, text = blockText(block)); return text; };
+  const gramsOf = block => { let found = grams.get(block); if (!found) grams.set(block, found = bigrams(textOf(block))); return found; };
+  const similar = (x, y) => textOf(x) === textOf(y) || gramSimilarity(gramsOf(x), gramsOf(y)) >= 0.5;
+  const key = block => `${block.type}:${textOf(block).trim().replace(/\s+/g, ' ')}`;
   const ops = diffSequences(baseBlocks.map(key), otherBlocks.map(key));
   const pairs = [];
   for (let i = 0; i < ops.length; i++) {
@@ -264,7 +304,7 @@ function alignBlocks(baseBlocks, otherBlocks, otherFirst) {
     };
     for (const block of deleted) {
       let match = -1;
-      for (let k = j; k < inserted.length; k++) if (inserted[k].type === block.type && (single || block.type === 'table' || similarity(blockText(block), blockText(inserted[k])) >= 0.5)) { match = k; break; }
+      for (let k = j; k < Math.min(inserted.length, j + LOOKAHEAD); k++) if (inserted[k].type === block.type && (single || block.type === 'table' || similar(block, inserted[k]))) { match = k; break; }
       if (match < 0) { waiting.push(block); continue; }
       flush(match);
       pairs.push({ base: block, other: inserted[match] }); j = match + 1;
@@ -278,9 +318,11 @@ function alignBlocks(baseBlocks, otherBlocks, otherFirst) {
  * Compare or combine two documents' paragraph sequences.
  * base/other: { paragraphs, tables }. Returns { paragraphs, tables, stats } for the base structure.
  */
-export function mergeDocuments(base, other, { mode = 'compare', author = 'Author', date = new Date().toISOString().replace(/\.\d+Z$/, 'Z'), granularity = 'word', caseChanges = true, whiteSpace = true, formatting = true, tables: compareTables = true, styleIds = new Set() } = {}) {
+export function mergeDocuments(base, other, { mode = 'compare', author = 'Author', date, dateUtc, granularity = 'word', caseChanges = true, whiteSpace = true, formatting = true, tables: compareTables = true, styleIds = new Set(), numbering = null } = {}) {
   const otherIsNew = mode === 'combine';
-  const revision = { author, date };
+  // Changes found now record the time as Word does: local w:date and its UTC companion (revisionTimes).
+  if (date === undefined) { const now = revisionTimes(); date = now.date; dateUtc ??= now.dateUtc; }
+  const revision = { author, date, ...(dateUtc ? { dateUtc } : {}) };
   const normalize = text => { let t = text; if (!caseChanges) t = t.toLowerCase(); if (!whiteSpace && /^\s+$/.test(t)) t = ' '; return t; };
   const equals = (x, y) => normalize(x.text) === normalize(y.text);
   const options = { granularity, equals, otherIsNew, revision, styleIds };
@@ -293,7 +335,7 @@ export function mergeDocuments(base, other, { mode = 'compare', author = 'Author
     const type = otherIsNew ? 'ins' : 'del';
     const paragraphs = block.type === 'paragraph' ? [block.paragraph] : flatten(block);
     for (const p of paragraphs) {
-      const copy = copiedParagraph(p, { styleIds, cellId: scope, template });
+      const copy = copiedParagraph(p, { styleIds, cellId: scope, template, numbering });
       // Text the other reviewer already tracked as inserted keeps its author.
       const sources = p.runs.filter(visible).filter(r => sanitizedRun(r, styleIds));
       copy.runs = copy.runs.map((r, i) => type === 'ins' && sources[i]?.revision?.type === 'ins' ? { ...r, revision: (({ inserted, ...own }) => own)(sources[i].revision) } : mark(r, type, revision));
@@ -348,6 +390,14 @@ export function mergeDocuments(base, other, { mode = 'compare', author = 'Author
         if (markAll || !pair.other || !otherCell || !otherCell.content.length) { for (const entry of cell.content) entry.type === 'table' ? walkTable(entry, null, markAll || (otherIsNew ? 'del' : 'ins')) : emitBaseOnly({ type: 'paragraph', paragraph: entry.paragraph }); return; }
         walkScope(asBlocks(cell.content), asBlocks(otherCell.content), cell.id);
       });
+      // Cells only the other row has (a column added or removed) have no cell here: their text goes at the end of the
+      // row's last cell, marked, as rows only the other table has follow the table. Left out, a removed column's
+      // text vanished from a comparison that then reported no change.
+      const last = [...pair.base.cells].reverse().find(cell => cell.content.length);
+      if (!markAll && last && pair.other && pair.other.cells.length > pair.base.cells.length) {
+        const template = flatten({ rows: [{ cells: [last] }] }).at(-1);
+        for (const cell of pair.other.cells.slice(pair.base.cells.length)) for (const entry of cell.content) emitOtherOnly(entry.type === 'table' ? entry : { type: 'paragraph', paragraph: entry.paragraph }, last.id, template);
+      }
     }
     return orphans;
   };

@@ -12,6 +12,7 @@ import { isMultiColorSticker } from '../engine/stickers.js';
 import { findTextLook } from '../model/text-presets.js';
 import * as T from '../model/timeline.js';
 import { mirrorCurve } from '../model/speed-curve.js';
+import { preserveMotionClock, resetContentTiming } from '../model/inherited-motion.js';
 import { toast, openDialog } from './dialog.js';
 import { createOrganizeActions } from './organize-actions.js';
 import { createSmartActions } from './smart-actions.js';
@@ -24,10 +25,17 @@ import { createClipEffectActions } from './clip-effects-actions.js';
 
 /** Copies of clips for the clipboard, marked with whether they were on the base track. */
 function clipBoard(project, ids) {
+  // One pass over the tracks (a search per id is slow for thousands of clips).
+  const at = new Map();
+  for (const track of project.tracks) for (const clip of track.clips) at.set(clip.id, { clip, track });
   return ids
-    .map((id) => T.findClip(project, id))
+    .map((id) => at.get(id))
     .filter(Boolean)
     .map(({ clip, track }) => ({ ...structuredClone(clip), _main: Boolean(track.main), _track: track.id }));
+}
+
+function checkImportSignal(signal) {
+  if (signal?.aborted) throw new DOMException('Import cancelled.', 'AbortError');
 }
 
 export function createActions(ctx) {
@@ -49,37 +57,55 @@ export function createActions(ctx) {
       T.addClip(p, clip, { ...store.opts, ...opts });
     });
     if (ok) {
-      store.select(clip.id);
+      if (opts?.select !== false) store.select(clip.id);
       announce(`${label}`);
     }
     return ok ? clip : null;
   }
 
-  const actions = {
-    /** Import local files into the project's media library. Returns the new assets. */
-    async importFiles(files, { addToTimeline = false, folder = null, origin } = {}) {
-      const list = [...files];
-      const assets = [];
-      for (const file of list) {
-        try {
-          const asset = await ctx.library.importFile(file, origin ? { origin } : undefined);
-          // Into the media bin folder being viewed (see model/bins.js).
-          if (folder && store.project.bins?.some((b) => b.id === folder)) asset.folder = folder;
-          assets.push(asset);
-        } catch (err) {
-          console.error(err);
-          toast(importErrorText(file, err), { kind: 'error' });
-        }
+  /** The import itself (see actions.importFiles). */
+  async function importFilesNow(files, { addToTimeline = false, folder = null, origin, signal, pictureSize } = {}) {
+    checkImportSignal(signal);
+    const list = [...files];
+    const assets = [];
+    for (const file of list) {
+      checkImportSignal(signal);
+      try {
+        const asset = await ctx.library.importFile(file, { ...(origin ? { origin } : {}), ...(pictureSize ? { pictureSize } : {}), onNote: (text) => { if (!signal?.aborted) toast(text, { kind: 'info', duration: 8000 }); } });
+        checkImportSignal(signal);
+        // Into the media bin folder being viewed (see model/bins.js).
+        if (folder && store.project.bins?.some((b) => b.id === folder)) asset.folder = folder;
+        assets.push(asset);
+      } catch (err) {
+        checkImportSignal(signal);
+        console.error(err);
+        toast(importErrorText(file, err), { kind: 'error' });
       }
-      if (!assets.length) return [];
-      store.update(assets.length === 1 ? `Import ${assets[0].name}` : `Import ${assets.length} files`, (p) => {
-        for (const a of assets) p.assets[a.id] = a;
-      }, { structural: false });
-      // Several files go one after another, starting at the playhead.
-      let at = store.time;
-      if (addToTimeline) for (const a of assets) at = T.clipEnd(actions.addAsset(a, { start: at }) || { start: at, duration: 0 });
-      announce(assets.length === 1 ? `Imported ${assets[0].name}` : `Imported ${assets.length} files`);
-      return assets;
+    }
+    checkImportSignal(signal);
+    if (!assets.length) return [];
+    store.update(assets.length === 1 ? `Import ${assets[0].name}` : `Import ${assets.length} files`, (p) => {
+      for (const a of assets) p.assets[a.id] = a;
+    }, { structural: false });
+    // Several files go one after another from the playhead, as one undo step.
+    checkImportSignal(signal);
+    if (addToTimeline) actions.addAssets(assets, { start: store.time });
+    announce(assets.length === 1 ? `Imported ${assets[0].name}` : `Imported ${assets.length} files`);
+    return assets;
+  }
+
+  const actions = {
+    /**
+     * Import local files into the project's media library. Returns the new assets.
+     * Leaving the editor waits for imports in progress (ctx.imports), so they are saved.
+     * An optional signal stops further reads and registration; a media write already started may finish.
+     */
+    importFiles(files, opts) {
+      const job = importFilesNow(files, opts);
+      const imports = (ctx.imports ||= new Set());
+      imports.add(job);
+      job.finally(() => imports.delete(job)).catch(() => {});
+      return job;
     },
 
     /** Register an asset produced in the app (recording, speech, sound effect). */
@@ -111,7 +137,7 @@ export function createActions(ctx) {
       const toMain = isVisual && opts.trackId === undefined && (opts.main ?? true) && main && !main.locked;
       // An empty project adopts the first visual asset's shape and frame rate.
       const firstVisual = isVisual && !T.allClips(p).some((c) => c.type === 'video' || c.type === 'image');
-      const added = addClipAndSelect(`Add ${asset.name}`, clip, { main: toMain, trackId: opts.trackId });
+      const added = addClipAndSelect(`Add ${asset.name}`, clip, { main: toMain, trackId: opts.trackId, select: opts.select });
       if (added && firstVisual && opts.adoptRatio !== false) actions.adoptMediaShape(asset);
       return added;
     },
@@ -121,7 +147,7 @@ export function createActions(ctx) {
      * (or opts.start), in the given order, as a single undo step.
      */
     addAssets(assets, opts = {}) {
-      const before = store.history.undoStack.length;
+      const mark = store.beginBatch();
       const added = [];
       let start = opts.start ?? at();
       for (const a of assets) {
@@ -130,12 +156,9 @@ export function createActions(ctx) {
         added.push(clip);
         start = T.clipEnd(clip);
       }
-      // Fold the per-asset steps into the first one, so one undo removes them all.
-      if (store.history.undoStack.length > before + 1) {
-        const first = store.history.undoStack[before];
-        store.history.undoStack.splice(before);
-        store.history.undoStack.push({ ...first, label: `Add ${added.length} clips` });
-      }
+      // Fold the per-asset steps into one, so one undo removes them all (found by
+      // identity, so it also works when a full history drops its oldest steps).
+      if (added.length > 1) store.endBatch(mark, `Add ${added.length} clips`);
       if (added.length > 1) {
         store.select(added.map((c) => c.id));
         announce(`Added ${added.length} clips`);
@@ -151,23 +174,24 @@ export function createActions(ctx) {
     adoptMediaShape(asset) {
       const s = store.project.settings;
       const patch = {};
-      if (s.ratio === 'original' && asset.width && asset.height) {
-        const k = Math.min(1, 3840 / Math.max(asset.width, asset.height));
-        patch.width = Math.max(16, Math.round((asset.width * k) / 2) * 2);
-        patch.height = Math.max(16, Math.round((asset.height * k) / 2) * 2);
+      const size = asset.pictureSize || asset;
+      if (s.ratio === 'original' && size.width && size.height) {
+        const k = Math.min(1, 3840 / Math.max(size.width, size.height));
+        patch.width = Math.max(16, Math.round((size.width * k) / 2) * 2);
+        patch.height = Math.max(16, Math.round((size.height * k) / 2) * 2);
       }
       if (asset.fps) {
         const rounded = [24, 25, 30, 50, 60].reduce((a, b) => (Math.abs(b - asset.fps) < Math.abs(a - asset.fps) ? b : a));
         if (rounded !== s.fps) patch.fps = rounded;
       }
       if (!Object.keys(patch).length) return;
+      // The add is the step just recorded; it and this become one step under its name.
       const entry = store.history.undoStack.at(-1);
+      const mark = { top: store.history.undoStack.at(-2) || null, undos: store.history.undos };
       store.update('Match media', (p) => {
         Object.assign(p.settings, patch);
       }, { structural: false });
-      if (entry) {
-        store.history.undoStack.pop();
-      }
+      if (entry) store.endBatch(mark, entry.label);
     },
 
     /** Add a text clip in a style preset's or word-art effect's look. */
@@ -204,10 +228,15 @@ export function createActions(ctx) {
       const f = FILTERS.find((x) => x.id === filterId);
       const target = opts.toClip ?? store.selected?.clip;
       if (target && (target.type === 'video' || target.type === 'image') && !opts.asTrack) {
-        store.update(`Apply ${f?.label || 'filter'}`, (p) => {
-          const c = T.findClip(p, target.id)?.clip;
-          if (c) c.filter = filterId ? { id: filterId, intensity: c.filter?.intensity ?? 100 } : null;
+        const ok = store.update(`Apply ${f?.label || 'filter'}`, (p) => {
+          const found = T.findClip(p, target.id);
+          if (!found || found.track.locked) return false;
+          found.clip.filter = filterId ? { id: filterId, intensity: found.clip.filter?.intensity ?? 100 } : null;
         });
+        if (ok === false) {
+          toast('Unlock the track to change this clip.', { kind: 'info' });
+          return null;
+        }
         announce(filterId ? `${f?.label} applied to clip` : 'Filter removed');
         return null;
       }
@@ -237,14 +266,14 @@ export function createActions(ctx) {
       let clipId = opts.clipId;
       if (!clipId) {
         const s = store.selected;
-        if (s && T.nextAdjacent(p, s.clip.id)) clipId = s.clip.id;
+        if (s && T.canTransition(p, s.clip)) clipId = s.clip.id;
       }
       if (!clipId) {
         const main = T.mainTrack(p);
         let best = null;
         let bestD = Infinity;
         for (const c of main.clips) {
-          if (!T.nextAdjacent(p, c.id)) continue;
+          if (!T.canTransition(p, c)) continue;
           const d = Math.abs(T.clipEnd(c) - at());
           if (d < bestD) {
             best = c;
@@ -257,6 +286,10 @@ export function createActions(ctx) {
         toast('Add a transition between two clips that touch on the same track.', { kind: 'info' });
         return false;
       }
+      if (T.findClip(p, clipId)?.track.locked) {
+        toast('Unlock the track to change this transition.', { kind: 'info' });
+        return false;
+      }
       const tr = TRANSITIONS.find((x) => x.id === transitionId);
       const ok = store.update(transitionId ? `Add ${tr?.label || 'transition'}` : 'Remove transition', (proj) => T.setTransition(proj, clipId, transitionId, opts.duration ?? defaultLength.transition()));
       if (!ok) toast('These clips are too short for a transition.', { kind: 'info' });
@@ -265,9 +298,10 @@ export function createActions(ctx) {
     },
 
     applyTransitionToAll(transitionId, duration = defaultLength.transition()) {
-      store.update('Apply transition to all', (p) => {
+      return store.update('Apply transition to all', (p) => {
         const main = T.mainTrack(p);
-        for (const c of main.clips) if (T.nextAdjacent(p, c.id)) T.setTransition(p, c.id, transitionId, duration);
+        if (!main || main.locked) return false;
+        for (const c of main.clips) if (T.canTransition(p, c)) T.setTransition(p, c.id, transitionId, duration);
       });
     },
 
@@ -278,10 +312,17 @@ export function createActions(ctx) {
         toast('Select a video, image, text or graphic clip first.', { kind: 'info' });
         return false;
       }
+      if (T.findClip(store.project, s.clip.id)?.track.locked) {
+        toast('Unlock the track to change this clip.', { kind: 'info' });
+        return false;
+      }
       const key = kind === 'in' ? 'animIn' : kind === 'out' ? 'animOut' : 'animLoop';
       const def = kind === 'loop' ? 2 * US : defaultLength.animation();
       return store.update(animId ? 'Add animation' : 'Remove animation', (p) => {
-        const c = T.findClip(p, s.clip.id).clip;
+        const found = T.findClip(p, s.clip.id);
+        if (!found || found.track.locked) return false;
+        const c = found.clip;
+        resetContentTiming(c, key);
         if (!animId) c[key] = null;
         else {
           c[key] = { id: animId, duration: Math.min(duration ?? c[key]?.duration ?? def, c.duration) };
@@ -289,7 +330,8 @@ export function createActions(ctx) {
           if (kind === 'loop') {
             c.animIn = null;
             c.animOut = null;
-          } else c.animLoop = null;
+            resetContentTiming(c, 'animIn'); resetContentTiming(c, 'animOut');
+          } else { c.animLoop = null; resetContentTiming(c, 'animLoop'); }
         }
       });
     },
@@ -417,9 +459,15 @@ export function createActions(ctx) {
     deleteSelected() {
       const ids = sel();
       if (!ids.length) return;
-      store.update(ids.length === 1 ? 'Delete clip' : 'Delete clips', (p) => T.deleteClips(p, ids, store.opts) > 0);
+      let n = 0;
+      store.update(ids.length === 1 ? 'Delete clip' : 'Delete clips', (p) => (n = T.deleteClips(p, ids, store.opts)) > 0);
+      if (!n) {
+        // Clips on locked tracks stay, and stay selected: say why nothing happened.
+        toast(ids.length === 1 ? 'Unlock the track to delete this clip.' : 'Unlock the tracks to delete these clips.', { kind: 'info' });
+        return;
+      }
       store.clearSelection();
-      announce(ids.length === 1 ? 'Clip deleted' : `${ids.length} clips deleted`);
+      announce(n === 1 ? 'Clip deleted' : `${n} clips deleted`);
     },
 
     deleteLeft() {
@@ -474,11 +522,11 @@ export function createActions(ctx) {
     paste() {
       if (!clipboard.length) return;
       let pasted = [];
-      store.update('Paste', (p) => {
+      const ok = store.update('Paste', (p) => {
         pasted = T.pasteClips(p, clipboard, at(), store.opts);
         return pasted.length > 0;
       });
-      store.select(pasted.map((c) => c.id));
+      if (ok && pasted.length) store.select(pasted.map((c) => c.id));
     },
 
     hasClipboard: () => clipboard.length > 0,
@@ -509,7 +557,7 @@ export function createActions(ctx) {
         audio = T.detachAudio(p, s.clip.id);
         return Boolean(audio);
       });
-      if (!audio) toast('This clip has no audio to extract.', { kind: 'info' });
+      if (!audio) toast(T.findClip(store.project, s.clip.id)?.track.locked ? 'Unlock the track to detach this clip\'s audio.' : 'This clip has no audio to extract.', { kind: 'info' });
       else announce('Audio extracted to its own track');
     },
 
@@ -531,15 +579,16 @@ export function createActions(ctx) {
       // Undo by pointing back at the original file.
       if (asset.reversedOf && store.project.assets[asset.reversedOf]) {
         const orig = store.project.assets[asset.reversedOf];
-        actions.editClip(id, 'Reverse', (c) => {
+        actions.editClip(id, 'Reverse', (c) => preserveMotionClock(c, () => {
           c.in = mirrorIn(asset, orig);
           c.assetId = orig.id;
           c.reversed = false;
           if (c.speedCurve) c.speedCurve = mirrorCurve(c.speedCurve);
-        });
+        }));
         return;
       }
       let target = Object.values(store.project.assets).find((a) => a.reversedOf === asset.id);
+      let mark = null;
       if (!target) {
         const { reverseFile } = await import('../media/reverse.js');
         const ac = new AbortController();
@@ -553,10 +602,13 @@ export function createActions(ctx) {
           const file = await reverseFile(blob, asset.name, { signal: ac.signal, onProgress: (p) => (bar.style.width = `${Math.round(p * 100)}%`) });
           const [made] = await actions.importFiles([file]);
           if (!made) return;
+          // Importing the reversed copy is the step just recorded. It, marking the copy as
+          // this file played backwards and switching the clip over become one undo step
+          // (nothing else can run in between: no await from here on).
+          mark = { top: store.history.undoStack.at(-2) || null, undos: store.history.undos };
           store.update('Reverse', (p) => {
             p.assets[made.id].reversedOf = asset.id;
           }, { structural: false });
-          store.history.undoStack.pop();
           target = store.project.assets[made.id];
         } catch (err) {
           if (err?.name !== 'AbortError') toast(err?.message || "Couldn't reverse this clip.", { kind: 'error' });
@@ -566,14 +618,15 @@ export function createActions(ctx) {
           d.close();
         }
       }
-      actions.editClip(id, 'Reverse', (c) => {
+      const ok = actions.editClip(id, 'Reverse', (c) => preserveMotionClock(c, () => {
         c.in = mirrorIn(asset, target);
         c.assetId = target.id;
         c.reversed = true;
         // A speed curve plays backwards too, so the reversed clip mirrors the original's timing.
         if (c.speedCurve) c.speedCurve = mirrorCurve(c.speedCurve);
-      });
-      announce('Clip reversed');
+      }));
+      if (mark) store.endBatch(mark, 'Reverse');
+      if (ok) announce('Clip reversed');
     },
 
     /** Swap the media of a clip, keeping its timing, effects and keyframes. */
@@ -588,14 +641,15 @@ export function createActions(ctx) {
         toast('The new media is shorter than this clip. Trim the clip first or pick a longer file.', { kind: 'info' });
         return false;
       }
-      return actions.editClip(id, 'Replace clip', (clip) => {
+      return actions.editClip(id, 'Replace clip', (clip) => preserveMotionClock(clip, () => {
         clip.assetId = asset.id;
         clip.name = asset.name;
+        delete clip.pictureSize;
         clip.in = 0;
         clip.freeze = false;
         clip.reversed = false;
         if (visual) clip.type = asset.kind === 'image' ? 'image' : 'video';
-      });
+      }));
     },
 
     mirror() {
@@ -620,7 +674,8 @@ export function createActions(ctx) {
 
     /** span: the source length to keep (a drag keeps the one it began with). */
     setSpeed(id, speed, { span } = {}) {
-      store.update('Change speed', (p) => T.setSpeed(p, id, speed, { ...store.opts, ...(span !== undefined ? { span } : {}) }), { coalesce: `speed:${id}` });
+      // A drag (span given) applies each speed to the clip as it was when the drag began.
+      store.update('Change speed', (p, moved) => T.setSpeed(p, id, speed, { ...store.opts, ...(span !== undefined ? { span } : {}), onMakeRoom: moved }), { coalesce: `speed:${id}`, fromRunStart: span !== undefined });
     },
 
     /**
@@ -628,7 +683,7 @@ export function createActions(ctx) {
      * drag into one undo step; span keeps the source length the drag began with.
      */
     setSpeedCurve(id, points, { label = 'Speed curve', key = null, span, dropRamp = false } = {}) {
-      return store.update(label, (p) => T.setSpeedCurve(p, id, points, { ...store.opts, ...(span !== undefined ? { span } : {}), dropRamp }), key ? { coalesce: `${key}:${id}` } : {});
+      return store.update(label, (p, moved) => T.setSpeedCurve(p, id, points, { ...store.opts, ...(span !== undefined ? { span } : {}), dropRamp, onMakeRoom: moved }), key ? { coalesce: `${key}:${id}`, fromRunStart: span !== undefined } : {});
     },
 
     /** Move the selected clips by whole frames (negative: earlier), as one undo step per run of presses. */
@@ -637,7 +692,7 @@ export function createActions(ctx) {
       const lead = ids.map((id) => T.findClip(store.project, id)).find(Boolean);
       if (!lead) return false;
       const d = Math.round((frames * US) / store.fps);
-      return store.update('Nudge clip', (p) => T.moveClip(p, lead.clip.id, { start: Math.max(0, lead.clip.start + d), trackId: lead.track.id }, { ...store.opts, with: ids }), { coalesce: `nudge:${ids.join(',')}` });
+      return store.update('Nudge clip', (p) => T.nudgeClips(p, lead.clip.id, d, { ...store.opts, with: ids }), { coalesce: `nudge:${ids.join(',')}` });
     },
 
     /** Velocity ramp (curve plus accent) in one undo step; null removes it. */

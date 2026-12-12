@@ -14,8 +14,11 @@
  */
 import { Emitter } from '../lib/emitter.js';
 import { History } from './history.js';
-import { projectDuration, findClip, pruneTracks, cleanupTransitions, resolveOverlaps, MIN_CLIP, sequenceLength, rippleResize } from './timeline.js';
+import { bumpProjectRevision } from './revision.js';
+import { projectDuration, findClip, pruneTracks, cleanupTransitions, resolveOverlaps, MIN_CLIP, sequenceLength, rippleResize, makeRoom } from './timeline.js';
 import { switchTimeline } from './timelines.js';
+import { angleTracks, fitMulticam } from './multicam.js';
+import { MAX_COMPOUND_DEPTH, compoundDepth } from './project.js';
 
 /** Projects up to this much JSON keep a copy to roll back a failed step of a drag to. */
 const ROLLBACK_MAX = 1_000_000;
@@ -27,6 +30,41 @@ const NEST_FIELDS = new Set(['tracks', 'markers', 'range', 'transcript', 'guides
 function adoptProjectFields(to, from) {
   for (const k of Object.keys(to)) if (!NEST_FIELDS.has(k) && !Object.hasOwn(from, k)) delete to[k];
   for (const k of Object.keys(from)) if (!NEST_FIELDS.has(k)) to[k] = structuredClone(from[k]);
+}
+
+/** Fold the edited contents into their parent, identically for closing and autosaving. */
+function applyCompoundEdits(project, id, inner, opts) {
+  const found = findClip(project, id);
+  if (!found) return false;
+  const cc = found.clip;
+  const ripple = rippleResize(project, id, opts);
+  // An untrimmed compound follows its contents; an existing shorter trim stays shorter.
+  const toEnd = cc.in + cc.duration >= sequenceLength(cc.sequence) - 1;
+  const anglesBefore = cc.multicam ? angleTracks(cc).map((t) => t.id) : null;
+  cc.sequence = { tracks: structuredClone(inner.tracks) };
+  if (anglesBefore) {
+    // Cuts and the sound source name angles by position: an angle deleted or moved inside
+    // shifts the others, so they are renumbered by track (cuts to a deleted angle go).
+    const now = angleTracks(cc).map((t) => t.id);
+    const to = anglesBefore.map((tid) => now.indexOf(tid));
+    const audio = cc.multicam.audio;
+    cc.multicam = {
+      cuts: cc.multicam.cuts.filter((c) => to[c.angle] >= 0).map((c) => ({ ...c, angle: to[c.angle] })),
+      audio: Number.isInteger(audio) ? Math.max(0, to[audio] ?? 0) : audio,
+    };
+    fitMulticam(cc);
+  }
+  adoptProjectFields(project, inner);
+  const len = sequenceLength(cc.sequence);
+  if (!len) {
+    found.track.clips.splice(found.index, 1);
+    ripple();
+    return;
+  }
+  cc.in = Math.min(cc.in, Math.max(0, len - MIN_CLIP));
+  cc.duration = Math.max(MIN_CLIP, toEnd ? len - cc.in : Math.min(cc.duration, len - cc.in));
+  ripple();
+  makeRoom(project, found.track, cc, opts);
 }
 
 export class EditorStore extends Emitter {
@@ -77,7 +115,8 @@ export class EditorStore extends Emitter {
    */
   openCompound(id) {
     const f = findClip(this.project, id);
-    if (!f || f.clip.type !== 'compound') return false;
+    // A clip on a locked track can't be edited, inside or out.
+    if (!f || f.clip.type !== 'compound' || f.track.locked) return false;
     const outer = this.project;
     const c = f.clip;
     this.nest.push({ outer, history: this.history, id, time: this.time });
@@ -101,17 +140,7 @@ export class EditorStore extends Emitter {
     let t = frame.time;
     if (c) t = c.start + Math.max(0, Math.min(c.duration, this.time - c.in));
     if (changed && c) {
-      this.update('Edit compound clip', (p) => {
-        const cc = findClip(p, frame.id)?.clip;
-        if (!cc) return false;
-        const ripple = rippleResize(p, frame.id, this.opts);
-        cc.sequence = { tracks: structuredClone(inner.tracks) };
-        adoptProjectFields(p, inner);
-        const len = sequenceLength(cc.sequence);
-        cc.in = Math.min(cc.in, Math.max(0, len - MIN_CLIP));
-        cc.duration = Math.max(MIN_CLIP, Math.min(cc.duration, len - cc.in));
-        ripple();
-      });
+      this.update('Edit compound clip', (p) => applyCompoundEdits(p, frame.id, inner, this.opts));
     }
     this._afterSwap(t);
     return true;
@@ -121,11 +150,22 @@ export class EditorStore extends Emitter {
   projectForSave() {
     if (!this.nest.length) return structuredClone(this.project);
     let inner = this.project;
+    let changed = this.history.canUndo();
     for (let i = this.nest.length - 1; i >= 0; i--) {
-      const outer = structuredClone(this.nest[i].outer);
-      const c = findClip(outer, this.nest[i].id)?.clip;
-      if (c) c.sequence = { tracks: structuredClone(inner.tracks) };
-      adoptProjectFields(outer, inner);
+      const frame = this.nest[i];
+      const outer = structuredClone(frame.outer);
+      const folded = changed && applyCompoundEdits(outer, frame.id, inner, this.opts) !== false;
+      if (folded) {
+        // Match closing the compound through update(), without changing the live edit or history.
+        cleanupTransitions(outer);
+        resolveOverlaps(outer);
+        pruneTracks(outer);
+      } else {
+        const c = findClip(outer, frame.id)?.clip;
+        if (c) c.sequence = { tracks: structuredClone(inner.tracks) };
+        adoptProjectFields(outer, inner);
+      }
+      changed = folded || frame.history.canUndo();
       inner = outer;
     }
     return inner;
@@ -136,6 +176,7 @@ export class EditorStore extends Emitter {
     this.selection.clear();
     this.transition = null;
     this.revision++;
+    bumpProjectRevision(this.project);
     this.emit('change', { label, structural: true, restore: true });
     this.emit('select', { ids: [] });
     this.emit('nest', { depth: this.nest.length });
@@ -159,11 +200,17 @@ export class EditorStore extends Emitter {
   /**
    * Apply an edit. fn(project) mutates the project; return false to cancel
    * (nothing is recorded). opts.coalesce merges consecutive edits with the
-   * same key (slider drags) into one undo step.
+   * same key (slider drags) into one undo step. With opts.fromRunStart an
+   * edit of the run starts again from the project as it was before the run
+   * when an earlier edit of the run moved other clips (fn calls its second
+   * argument to say so): a speed drag that made room for a slower clip and
+   * comes back leaves nothing behind. Such a run lasts until seal() or
+   * another edit, however long the pointer rests.
    */
   update(label, fn, opts = {}) {
     const now = performance.now();
-    const merge = opts.coalesce && this._coalesce && this._coalesce.key === opts.coalesce && now - this._coalesce.at < 1200;
+    const sameRun = opts.coalesce && this._coalesce && this._coalesce.key === opts.coalesce;
+    const merge = sameRun && (opts.fromRunStart || now - this._coalesce.at < 1200);
     const before = merge ? null : structuredClone(this.project);
     // A merged step records no snapshot, but still needs one to roll back to (JSON is the cheap
     // copy). Copying a very big project on every step of a drag would slow the drag down, so
@@ -177,9 +224,14 @@ export class EditorStore extends Emitter {
     const cancel = () => {
       if (before || rollback) restoreInto(this.project, before || JSON.parse(rollback));
     };
+    // The run's undo step holds the project from before the run.
+    // (Only then: copying a big project on every step would slow the drag down.)
+    const start = merge && opts.fromRunStart && this._coalesce.movedOthers ? this.history.undoStack.at(-1)?.snapshot : null;
+    let movedOthers = false;
     let result;
     try {
-      result = fn(this.project);
+      if (start) restoreInto(this.project, structuredClone(start));
+      result = fn(this.project, () => (movedOthers = true));
     } catch (err) {
       cancel();
       throw err;
@@ -187,6 +239,16 @@ export class EditorStore extends Emitter {
     if (result === false) {
       cancel();
       return false;
+    }
+    // An edit that would nest compound clips deeper than a saved project holds is refused: the
+    // innermost contents would be gone the next time the project is opened.
+    if (opts.structural !== false && this.nest.length + compoundDepth(this.project.tracks) > MAX_COMPOUND_DEPTH) {
+      const was = before || (rollback ? JSON.parse(rollback) : null);
+      if (was && this.nest.length + compoundDepth(was.tracks) <= MAX_COMPOUND_DEPTH) {
+        cancel();
+        this.emit('limit', { kind: 'compound-depth', max: MAX_COMPOUND_DEPTH });
+        return false;
+      }
     }
     if (opts.structural !== false) {
       cleanupTransitions(this.project);
@@ -197,8 +259,10 @@ export class EditorStore extends Emitter {
     }
     if (before) this.history.push(before, label);
     this._coalesce = !opts.coalesce ? null : merge ? Object.assign(this._coalesce, { at: now }) : { key: opts.coalesce, at: now };
+    if (this._coalesce) this._coalesce.movedOthers = movedOthers;
     this.project.modified = Date.now();
     this.revision++;
+    bumpProjectRevision(this.project);
     // Drop selected ids that no longer exist.
     this._dropStaleSelection();
     this.emit('change', { label, structural: opts.structural !== false });
@@ -253,6 +317,7 @@ export class EditorStore extends Emitter {
   _afterRestore(label) {
     this._coalesce = null;
     this.revision++;
+    bumpProjectRevision(this.project);
     this.project.modified = Date.now();
     this._dropStaleSelection();
     this.emit('change', { label, structural: true, restore: true });
@@ -278,6 +343,7 @@ export class EditorStore extends Emitter {
     this.transition = null;
     this.time = 0;
     this.revision++;
+    bumpProjectRevision(this.project);
     this.savedRevision = this.revision;
     this.emit('change', { label: 'Open', structural: true, restore: true });
     this.emit('select', { ids: [] });
@@ -348,10 +414,17 @@ const isObject = (v) => v !== null && typeof v === 'object';
  */
 function restoreInto(target, src) {
   if (Array.isArray(src)) {
+    // Each of target's objects is taken once: items that share an id (the same effect added
+    // twice to a clip, whose id is the effect's kind) must not end up as one object.
     const byId = new Map();
-    for (const x of target) if (isObject(x) && x.id !== undefined) byId.set(x.id, x);
+    for (const x of target) {
+      if (!isObject(x) || x.id === undefined) continue;
+      const same = byId.get(x.id);
+      if (same) same.push(x);
+      else byId.set(x.id, [x]);
+    }
     const next = src.map((v, i) => {
-      const cur = isObject(v) && v.id !== undefined ? byId.get(v.id) : target[i];
+      const cur = isObject(v) && v.id !== undefined ? byId.get(v.id)?.shift() : target[i];
       return restoreValue(cur, v);
     });
     target.length = next.length;

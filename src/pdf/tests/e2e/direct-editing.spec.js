@@ -219,7 +219,31 @@ test('a selected text box supports keyboard editing, deletion, and undo', async 
   await expect(target).toBeVisible();
 });
 
-test('touch can drag unselected text without starting page scrolling', async ({
+test('Escape hands the keyboard back to the text it leaves, as pictures and shapes do', async ({
+  page,
+}) => {
+  await openDocument(page);
+  const target = page.getByRole('button', { name: 'Edit text: Original text', exact: true });
+  const frame = page.getByRole('button', { name: 'Move text', exact: true });
+  const input = page.getByRole('textbox', { name: 'Edit text', exact: true });
+  await target.press('Enter');
+  await expect(frame).toBeFocused();
+  await frame.press('Escape');
+  await expect(frame).toHaveCount(0);
+  await expect(target).toBeFocused();
+  // Leaving a draft with typing in it ends in the same place, ready for Tab or Enter.
+  await target.press('Enter');
+  await frame.press('Enter');
+  await expect(input).toBeEditable();
+  await page.keyboard.insertText('Unfinished ');
+  await input.press('Escape');
+  await expect(input).toHaveCount(0);
+  await expect(target).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(frame).toBeFocused();
+});
+
+test('touch can drag selected text without starting page scrolling', async ({
   page,
   browserName,
 }) => {
@@ -228,6 +252,12 @@ test('touch can drag unselected text without starting page scrolling', async ({
   const target = page.getByRole('button', { name: 'Edit text: Original text', exact: true });
   const before = await target.boundingBox();
   const cdp = await page.context().newCDPSession(page);
+  // A finger on text not yet selected scrolls the page (text-touch.spec.js); a tap selects it.
+  const tap = { id: 1, x: before.x + before.width / 2, y: before.y + before.height / 2 };
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [tap] });
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await expect(page.getByRole('button', { name: 'Move text', exact: true })).toBeVisible();
+  await expect(target).toHaveClass(/text-movable/);
   const finger = { id: 1, x: before.x + before.width / 2, y: before.y + before.height / 2 };
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [finger] });
   finger.x += 24;
@@ -536,3 +566,18 @@ for (const rich of [false, true])
     expect(items.some((item) => item.str === 'Edited pasted')).toBe(true);
     expect(items.map((item) => item.str).join('')).toContain('Second edited');
   });
+
+test('Undo in a text draft takes back a typed word, not one letter', async ({ page }) => {
+  await openDocument(page);
+  await page.getByRole('button', { name: 'Text', exact: true }).click();
+  await page.getByRole('button', { name: 'Edit text: Original text', exact: true }).click();
+  const input = page.getByRole('textbox', { name: 'Edit text', exact: true });
+  await expect(input).toBeFocused();
+  await input.evaluate((node) => node.setSelectionRange(node.value.length, node.value.length));
+  // The first keystroke marks the document unsaved; the rest change nothing around the draft.
+  await page.keyboard.type(' x');
+  await page.keyboard.press('ControlOrMeta+z');
+  await page.keyboard.type('more words');
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(input).toHaveValue('Original text ');
+});

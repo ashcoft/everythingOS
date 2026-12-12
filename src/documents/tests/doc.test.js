@@ -31,7 +31,7 @@ vi.mock('../src/lib/puter.js', async (importOriginal) => {
   };
 });
 
-import { publishing, Doc, AUTOSAVE_MS, MAX_AUTOSAVE_MS, RETRY_MS, UNTITLED, needsUnloadWarning, versioning } from '../src/lib/doc.js';
+import { publishing, Doc, OPEN_LIMITS, AUTOSAVE_MS, MAX_AUTOSAVE_MS, RETRY_MS, UNTITLED, needsUnloadWarning, versioning } from '../src/lib/doc.js';
 import * as P from '../src/lib/puter.js';
 import { hwp, paragraph } from './helpers/hwp-fixtures.js';
 import { isStarred, toggleStar } from '../src/lib/starred.js';
@@ -102,6 +102,45 @@ describe('Doc', () => {
     expect(await P.__fs.get('Documents/원본.docx').text()).toBe('existing');
     expect(P.writeFile).toHaveBeenCalledWith('Documents/원본 2.docx', converted, { dedupe: true });
     doc.destroy();
+  });
+
+  // Opened with the app from the Puter desktop (or by its address), a Markdown, HTML or text file was taken for a
+  // .docx and failed with "Could not read this DOCX archive: invalid zip data". It imports as one from the device does.
+  it.each([['Desktop/notes.md', 'markdown'], ['Desktop/page.html', 'html'], ['Desktop/todo.txt', 'text']])('opens %s from Puter as a new document imported from it', async (path, type) => {
+    const source = new Blob(['# Notes\n\nSome text']);
+    P.__fs.set(path, source);
+    const doc = await Doc.fromPath(path);
+    expect(doc.path).toBeNull();
+    expect(doc.blob).toBeNull();
+    expect(doc.name).toBe(P.stripExtension(P.displayName(path)));
+    expect(doc.pendingImport?.type).toBe(type);
+    expect(doc.dirty).toBe(true);
+    expect(P.__fs.get(path)).toBe(source);
+    doc.destroy();
+  });
+
+  // A file the documents list, Puter's Open dialog or Open with gave a size for was downloaded whole before the
+  // engine refused it as too large: one of gigabytes held the tab while it downloaded, or took it down.
+  it('refuses a file the drive listed as too large before downloading it', async () => {
+    P.readFile.mockClear();
+    const MB = 1024 * 1024;
+    P.noteFileSize('Documents/Huge.docx', 65 * MB);
+    P.noteFileSize('Documents/Scan.hwp', 33 * MB);
+    P.noteFileSize('Documents/Dump.txt', 21 * MB);
+    await expect(Doc.fromPath('Documents/Huge.docx')).rejects.toMatchObject({ tooLarge: true, message: 'This editor currently opens DOCX files up to 64 MB.' });
+    await expect(Doc.fromPath('Documents/Scan.hwp')).rejects.toMatchObject({ tooLarge: true, message: 'Hanword imports are limited to 32 MB per file.' });
+    await expect(Doc.fromPath('Documents/Dump.txt')).rejects.toMatchObject({ tooLarge: true });
+    expect(P.readFile).not.toHaveBeenCalled();
+    // A file within the limit opens as before.
+    P.__fs.set('Documents/Fine.docx', blob('fine'));
+    P.noteFileSize('Documents/Fine.docx', 4);
+    expect((await Doc.fromPath('Documents/Fine.docx')).path).toBe('Documents/Fine.docx');
+  });
+
+  it('keeps its open limits equal to the engine\'s and the Hanword converter\'s', async () => {
+    const { MAX_PACKAGE_BYTES } = await import('../src/engine/package-part-paths.js');
+    const { LIMITS } = await import('../src/lib/hwp/binary.js');
+    expect(OPEN_LIMITS).toEqual({ docx: MAX_PACKAGE_BYTES, hanword: LIMITS.file });
   });
 
   it('rejects a broken Hanword import before creating or writing a document', async () => {
@@ -566,6 +605,23 @@ describe('Doc', () => {
     expect(await doc.saveAs('B')).toBe('A file with that name already exists');
   });
 
+  it('saves a copy of a macro-enabled document open read-only under its own extension', async () => {
+    // A read-only document has no exporter: the copy is its bytes, which Word refuses under a .docx name.
+    const original = blob('macro-enabled package');
+    const doc = new Doc({ name: 'Budget', path: 'Documents/Budget.docm', blob: original });
+    doc.originalExtension = '.docm';
+    expect(await doc.saveAs('Budget 2')).toBeNull();
+    expect(doc.path).toBe('Documents/Budget 2.docm');
+    expect(P.__fs.get('Documents/Budget 2.docm')).toBe(original);
+    expect(P.__fs.has('Documents/Budget 2.docx')).toBe(false);
+    // An editable document's copy is the export, a .docx, whatever it was opened from.
+    const template = new Doc({ name: 'Letter', path: 'Documents/Letter.dotx', blob: blob('t') });
+    template.originalExtension = '.dotx';
+    template.attach(async () => blob('exported'));
+    expect(await template.saveAs('Letter 2')).toBeNull();
+    expect(template.path).toBe('Documents/Letter 2.docx');
+  });
+
   it('waits for an active save before exporting a copy', async () => {
     const doc = new Doc({ name: 'A', path: 'Documents/A.docx', blob: blob('original') });
     P.__fs.set(doc.path, doc.blob);
@@ -974,11 +1030,35 @@ describe('offline', () => {
       expect(exporter).toHaveBeenCalledOnce();
       expect(doc.status).toBe('offline');
       expect(doc.dirty).toBe(true);
+      // Save pressed meanwhile says the changes will go once the connection is back, as they do.
+      P.writeFile.mockImplementationOnce(async () => { throw new TypeError('Failed to fetch'); });
+      await expect(doc.save()).rejects.toThrow('You are offline. Your changes will save when you reconnect');
       // Back online, the app asks for the save; it goes through.
       vi.stubGlobal('navigator', { onLine: true });
       expect(await doc.save({ auto: true })).toBe(true);
       expect(doc.dirty).toBe(false);
     } finally { vi.useRealTimers(); vi.unstubAllGlobals(); }
+  });
+});
+
+describe('offline with AutoSave off', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('stops saying Offline once the connection is back, though only Save writes', async () => {
+    vi.stubGlobal('localStorage', { getItem: k => (k === 'documents:autosave' ? '0' : null), setItem() {}, removeItem() {} });
+    vi.stubGlobal('navigator', { onLine: false });
+    P.writeFile.mockImplementationOnce(async () => { throw new TypeError('Failed to fetch'); });
+    const doc = new Doc({ name: 'Alpha', path: 'Documents/Alpha.docx' });
+    doc.attach(async () => blob('offline edit'));
+    doc.changed();
+    // Save says what happens to the changes, not the browser's own words for the failed request.
+    await expect(doc.save()).rejects.toThrow('You are offline. Save again when you reconnect');
+    expect(doc.status).toBe('offline');
+    // Back online, the app asks for an autosave, which AutoSave off declines: the edits wait for Save, as they say.
+    vi.stubGlobal('navigator', { onLine: true });
+    expect(await doc.save({ auto: true })).toBe(false);
+    expect(doc.status).toBe('unsaved');
+    expect(doc.dirty).toBe(true);
   });
 });
 
@@ -1196,5 +1276,66 @@ describe('a file open in two windows', () => {
     doc.changed();
     await expect(doc.save()).rejects.toThrow('changed in another window');
     expect(P.writeFile).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Doc handing saving to another tab while a save is in flight', () => {
+  beforeEach(() => { versioning.enabled = false; publishing.enabled = false; P.__fs.clear(); P.writeFile.mockClear(); vi.stubGlobal('navigator', { onLine: true }); });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('is not left with unsaved edits, or a failure, that it no longer saves', async () => {
+    for (const fails of [false, true]) {
+      const doc = new Doc({ name: 'Plan', path: 'Documents/Plan.docx', blob: blob('x') });
+      doc.attach(async () => blob('content'));
+      let release;
+      P.writeFile.mockImplementationOnce((path, content) => new Promise((resolve, reject) => { release = () => (fails ? reject(new Error('The cloud is unreachable')) : resolve({ path })); }));
+      doc.changed();
+      const saving = doc.save({ auto: true });
+      await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+      // The user types on while the write is in flight; then another owner's tab takes over writing the file.
+      doc.changed();
+      doc.setSaving(false);
+      release();
+      await saving;
+      expect(doc.dirty).toBe(false);
+      expect(needsUnloadWarning(doc)).toBe(false);
+      expect(doc.status).toBe('saved');
+      // Leaving finishes at once: nothing is left for this tab to write.
+      await expect(Promise.race([doc.flush(), new Promise(r => setTimeout(() => r('hung'), 200))])).resolves.toBe(true);
+      doc.destroy();
+    }
+  });
+});
+
+describe('an autosave that keeps failing', () => {
+  beforeEach(() => { vi.useFakeTimers(); versioning.enabled = false; publishing.enabled = false; P.__fs.clear(); P.writeFile.mockClear(); vi.stubGlobal('navigator', { onLine: true }); });
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it('tells the view once its retry has failed too, and again only after a save went through', async () => {
+    const doc = new Doc({ name: 'Alpha', path: 'Documents/Alpha.docx' });
+    P.__fs.set(doc.path, blob('original'));
+    const told = [];
+    doc.addEventListener('savefailed', (e) => told.push(e.detail.message));
+    doc.attach(async () => blob('edit'));
+    const full = () => P.writeFile.mockImplementationOnce(async () => { throw new Error('Storage capacity exceeded'); });
+    full(); full(); full();
+    doc.changed();
+    await vi.advanceTimersByTimeAsync(AUTOSAVE_MS + 5);
+    // One failure may be a blip: the retry comes first.
+    expect(doc.status).toBe('error');
+    expect(told).toEqual([]);
+    await vi.advanceTimersByTimeAsync(RETRY_MS + 5);
+    expect(told).toEqual(['Storage capacity exceeded']);
+    // The pauses between retries double.
+    await vi.advanceTimersByTimeAsync(RETRY_MS * 2 + 5);
+    expect(told).toHaveLength(1);
+    // The next retry goes through: the edits are saved, and a later run of failures is told again.
+    await vi.advanceTimersByTimeAsync(RETRY_MS * 4 + 5);
+    expect(doc.status).toBe('saved');
+    full(); full();
+    doc.changed();
+    await vi.advanceTimersByTimeAsync(AUTOSAVE_MS + RETRY_MS + 10);
+    expect(told).toHaveLength(2);
+    doc.destroy();
   });
 });

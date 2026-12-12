@@ -67,16 +67,31 @@ export class CommandLine {
       this._suggest();
       this.app.editor?.drawOverlay();
     });
-    inp.addEventListener('blur', () => setTimeout(() => this._hideSuggest(), 120));
+    // Text picked in the history stays selected until the next press elsewhere
+    // (the canvas keeps the browser from clearing it), so Copy can tell text
+    // that is meant to be copied from a selection left behind.
+    document.addEventListener(
+      'pointerdown',
+      (e) => {
+        if (!this.history.contains(e.target) && this.textSelected()) window.getSelection().removeAllRanges();
+      },
+      true,
+    );
+    // Later, so a click on a suggestion still lands; not when typing has refocused the line.
+    inp.addEventListener('blur', () =>
+      setTimeout(() => document.activeElement !== inp && this._hideSuggest(), 120),
+    );
   }
 
   _key(e) {
+    // Enter and Space belong to the input method while it composes (Space picks a candidate).
+    if (e.isComposing || e.keyCode === 229) return;
     const ed = this.app.editor;
     if (e.key === 'Enter') {
       e.preventDefault();
       if (this.suggestIndex >= 0 && !this.suggestEl.hidden) return this._pick(this.suggestIndex);
       this.submit();
-    } else if (e.key === ' ' && ed.spaceSubmits) {
+    } else if (e.key === ' ' && ed.spaceSubmits && ed.request?.kind !== 'text') {
       e.preventDefault();
       if (this.suggestIndex >= 0 && !this.suggestEl.hidden) return this._pick(this.suggestIndex);
       this.submit();
@@ -113,12 +128,14 @@ export class CommandLine {
 
   submit() {
     const text = this.input.value;
+    // The in-place text box holds what is typed: Enter given here (the Enter
+    // button, the phone command bar, Enter on the drawing) finishes it as its
+    // Done button does.
+    const box = this.app.editor.request?.kind === 'text' ? this.app.textEditor?.current : null;
+    if (box && !text.trim()) return box.finish();
     this.input.value = '';
     this._hideSuggest();
-    if (text.trim()) {
-      this.typed.push(text);
-      if (this.typed.length > 100) this.typed.shift();
-    }
+    if (text.trim()) this._remember(text);
     this.typedIndex = -1;
     this.app.editor.submit(text);
     this.app.editor.drawOverlay();
@@ -138,6 +155,12 @@ export class CommandLine {
 
   setValue(v) {
     this.input.value = v;
+  }
+
+  /** Whether text in the history is selected (for the browser's own Copy). */
+  textSelected() {
+    const sel = window.getSelection?.();
+    return !!sel && !sel.isCollapsed && this.history.contains(sel.anchorNode) && String(sel) !== '';
   }
 
   /** Show the active prompt, or the idle state when text is null. */
@@ -204,8 +227,10 @@ export class CommandLine {
   _suggest() {
     const t = this.input.value.trim().toUpperCase();
     if (!t || this.app.editor.request || /[\d@#<,.-]/.test(t[0])) return this._hideSuggest();
-    const seen = new Set();
-    const out = [];
+    // A typed name or alias (C for CIRCLE) comes first, before longer names that start with it.
+    const hit = this.app.commands.get(t);
+    const seen = new Set(hit ? [hit] : []);
+    const out = hit ? [{ c: hit, exact: true, alias: t !== hit.name ? t : null }] : [];
     for (const [key, c] of this.app.commands) {
       if (seen.has(c)) continue;
       if (key.startsWith(t) || c.label.toUpperCase().startsWith(t)) {
@@ -259,7 +284,14 @@ export class CommandLine {
     if (!s) return;
     this.input.value = '';
     this._hideSuggest();
-    this.typed.push(s.c.name);
+    this._remember(s.c.name);
+    this.typedIndex = -1;
     this.app.run(s.c.name);
+  }
+
+  /** Add an entry to the typed history (ArrowUp), keeping the last 100. */
+  _remember(text) {
+    this.typed.push(text);
+    if (this.typed.length > 100) this.typed.shift();
   }
 }

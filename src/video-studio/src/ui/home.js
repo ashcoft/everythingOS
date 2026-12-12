@@ -16,9 +16,11 @@ import { TEMPLATES } from '../model/templates.js';
 import { TRASH_DAYS } from '../storage/library.js';
 import { exportProjectBundle, importProjectBundle, downloadBlob, BUNDLE_ACCEPT } from '../storage/bundle.js';
 import { createProjectFromTemplate } from '../storage/template-project.js';
+import { MEDIA_ACCEPT } from '../media/media-types.js';
 import { showMenu, menuButton } from './menu.js';
 import { confirmDialog, promptDialog, toast, installTooltips, openDialog } from './dialog.js';
-import { accountButton } from './topbar.js';
+import { accountButton, themeMenuItems } from './topbar.js';
+import { settingsButton, userMenu } from './user-menu.js';
 import { prefs, setPref } from './prefs.js';
 import { templateCard, templatesView, openTemplateDialog } from './home-templates.js';
 import { TemplatePreview } from './template-preview.js';
@@ -95,7 +97,11 @@ export class Home {
     this.projects = [];
     this.trash = [];
     this.loaded = false;
+    this.disposed = false;
+    this.listRequest = 0;
+    this.usageRequest = 0;
     this.coverUrls = new Map();
+    this.coverLoads = new Map();
     this.noCover = new Set(); // projects without a cover, so redraws (search) don't ask again
     this.view = viewFromHash();
     this.onHash = () => {
@@ -108,15 +114,23 @@ export class Home {
   }
 
   async load() {
+    if (this.disposed) return;
+    const request = ++this.listRequest;
     this.loaded = false;
     this.renderView();
     try {
       // Projects past their time in the Trash go for good when the home screen opens.
       const purged = await this.library.purgeTrash().catch(() => []);
+      if (this.disposed || request !== this.listRequest) return;
       if (purged.length) announce(`${purged.length} project${purged.length === 1 ? '' : 's'} removed from the Trash after ${TRASH_DAYS} days`);
-      this.projects = await this.library.listProjects();
-      this.trash = await this.library.listTrash();
+      const projects = await this.library.listProjects();
+      if (this.disposed || request !== this.listRequest) return;
+      const trash = await this.library.listTrash();
+      if (this.disposed || request !== this.listRequest) return;
+      this.projects = projects;
+      this.trash = trash;
     } catch (err) {
+      if (this.disposed || request !== this.listRequest) return;
       console.error(err);
       this.loadError = true;
       this.loaded = true;
@@ -130,16 +144,45 @@ export class Home {
   }
 
   async refreshLists() {
-    this.projects = await this.library.listProjects();
-    this.trash = await this.library.listTrash();
-    this.renderView();
+    if (this.disposed) return;
+    const request = ++this.listRequest;
+    const projects = await this.library.listProjects();
+    if (this.disposed || request !== this.listRequest) return;
+    const trash = await this.library.listTrash();
+    if (this.disposed || request !== this.listRequest) return;
+    this.projects = projects;
+    const wasLoaded = this.loaded && !this.loadError;
+    this.trash = trash;
+    this.loaded = true;
+    this.loadError = false;
+    if (wasLoaded && this.view === 'home' && this.grid?.isConnected) this.refreshGrid();
+    else this.renderView();
     this.refreshUsage();
+  }
+
+  /**
+   * The project list changed (a rename, a copy, a move to the Trash): only the list and the
+   * counts are drawn again. Rebuilding the whole page took the search box from under the
+   * person typing in it, and left keyboard focus on nothing after every project action.
+   */
+  refreshGrid() {
+    const cards = [...this.grid.children];
+    const card = this.grid.contains(document.activeElement) ? document.activeElement.closest('.project-grid > *') : null;
+    const at = card ? cards.indexOf(card) : -1;
+    const more = at >= 0 && document.activeElement.classList.contains('project-more');
+    this.renderNav();
+    this.renderGrid();
+    if (at < 0 || this.grid.contains(document.activeElement)) return;
+    // The card in the same place (the next project, after one went to the Trash), else the search box.
+    const next = this.grid.children[Math.min(at, this.grid.children.length - 1)];
+    const target = next?.querySelector(more ? '.project-more' : '.project-open') || next?.querySelector('button') || this.content.querySelector('.home-search');
+    target?.focus({ preventScroll: true });
   }
 
   /* Shell ---------------------------------------------------------------------- */
 
   render() {
-    this.importInput = h('input', { type: 'file', multiple: true, accept: 'video/*,audio/*,image/*', hidden: true, tabindex: '-1', 'aria-hidden': 'true' });
+    this.importInput = h('input', { type: 'file', multiple: true, accept: MEDIA_ACCEPT, hidden: true, tabindex: '-1', 'aria-hidden': 'true' });
     this.importInput.addEventListener('change', () => {
       const files = [...this.importInput.files];
       this.importInput.value = '';
@@ -164,7 +207,11 @@ export class Home {
     const signIn = !user && this.account?.onSignIn
       ? h('button.btn.small.primary.block', { type: 'button', onclick: () => this.account.onSignIn() }, icon('cloud', 14), 'Sign in to save to Puter')
       : null;
-    const accountRow = h('div.side-account', accountButton(this.account || {}), h('span.side-user', user?.username || 'Guest'));
+    // Where puter.js has <puter-user-menu>, it holds the account at the top of the page, after Settings
+    // for the theme; the sidebar's account row stands down.
+    const sdkMenu = userMenu(this.account || {});
+    const accountBar = sdkMenu ? h('div.home-account', settingsButton(themeMenuItems), sdkMenu) : null;
+    const accountRow = sdkMenu ? null : h('div.side-account', accountButton(this.account || {}), h('span.side-user', user?.username || 'Guest'));
     const storage = h('div.side-storage', h('p.storage-where', ...where), this.usageEl, signIn);
     this.side = h('aside.home-side',
       h('div.side-brand', appIcon(26), h('span.brand-name', 'Video Studio')),
@@ -180,7 +227,8 @@ export class Home {
       h('footer.home-footer', h('a', { href: 'https://developer.puter.com', target: '_blank', rel: 'noopener' }, 'Powered by Puter')),
       this.importInput, this.bundleInput);
     this.dropHint = h('div.home-drop', { 'aria-hidden': 'true' }, h('div.home-drop-box', icon('import', 28), h('strong', 'Drop to start'), h('span', 'Media opens in a new project. Project files are added to your projects.')));
-    const page = h('div.home', this.side, this.mainEl, this.dropHint);
+    const page = h('div.home', this.side, accountBar, this.mainEl, this.dropHint);
+    page.classList.toggle('has-user-menu', Boolean(accountBar));
     this.installDrop(page);
     this.root.replaceChildren(page);
     this.root.removeAttribute('aria-busy');
@@ -201,6 +249,7 @@ export class Home {
   }
 
   show(view, { push = true } = {}) {
+    if (this.disposed) return;
     this.view = view;
     if (push) history.replaceState(null, '', view === 'home' ? `${location.pathname}${location.search}` : `#${view}`);
     this.query = '';
@@ -211,6 +260,9 @@ export class Home {
   }
 
   renderView() {
+    if (this.disposed) return;
+    // Cards drawn before are gone: stop waiting to load their covers.
+    this.coverObserver?.disconnect();
     this.renderNav();
     const titles = { home: 'Video Studio', templates: 'Templates', trash: 'Trash' };
     document.title = this.view === 'home' ? 'Video Studio' : `${titles[this.view]} - Video Studio`;
@@ -336,7 +388,9 @@ export class Home {
   }
 
   renderGrid() {
+    if (this.disposed) return;
     if (!this.grid) return;
+    this.coverObserver?.disconnect();
     if (!this.loaded) {
       this.grid.replaceChildren(h('div.home-loading', { role: 'status' }, h('div.spinner'), 'Loading projects...'));
       return;
@@ -358,8 +412,30 @@ export class Home {
 
   cover(p) {
     const cover = h('div.project-cover', h('span.cover-fallback', icon('film', 22)));
-    this.loadCover(p.id, cover);
+    this.watchCover(p.id, cover);
     return cover;
+  }
+
+  /**
+   * Load a cover once its card is close to being scrolled into view: with
+   * many projects, reading every cover at once (a download each from the
+   * cloud) would hold up the ones on screen.
+   */
+  watchCover(id, el) {
+    if (this.coverUrls.has(id) || this.noCover.has(id) || typeof IntersectionObserver !== 'function') {
+      this.loadCover(id, el);
+      return;
+    }
+    this.coverIds ||= new WeakMap();
+    this.coverIds.set(el, id);
+    this.coverObserver ||= new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        if (!e.isIntersecting) continue;
+        this.coverObserver.unobserve(e.target);
+        this.loadCover(this.coverIds.get(e.target), e.target);
+      }
+    }, { root: this.mainEl, rootMargin: '400px 0px' });
+    this.coverObserver.observe(el);
   }
 
   card(p) {
@@ -386,21 +462,47 @@ export class Home {
   }
 
   async loadCover(id, el) {
+    if (this.disposed) return;
     let url = this.coverUrls.get(id);
     if (!url) {
       if (this.noCover.has(id)) return;
-      const blob = await this.library.coverBlob(id);
-      if (!blob) {
-        this.noCover.add(id);
-        return;
+      let pending = this.coverLoads.get(id);
+      if (!pending) {
+        pending = (async () => {
+          const blob = await this.library.coverBlob(id);
+          if (this.disposed) return null;
+          if (!blob) {
+            this.noCover.add(id);
+            return null;
+          }
+          const loaded = URL.createObjectURL(blob);
+          this.coverUrls.set(id, loaded);
+          return loaded;
+        })();
+        this.coverLoads.set(id, pending);
       }
-      url = URL.createObjectURL(blob);
-      this.coverUrls.set(id, url);
+      try {
+        url = await pending;
+      } finally {
+        if (this.coverLoads.get(id) === pending) this.coverLoads.delete(id);
+      }
+      if (!url || this.disposed) return;
     }
     el.replaceChildren(h('img', { src: url, alt: '', loading: 'lazy', decoding: 'async' }));
   }
 
+  /**
+   * A project open in another tab saves over whatever is done to it here (a
+   * rename, the Trash, even Delete forever brings it back): say so instead.
+   */
+  async openElsewhere(p, what) {
+    if (!(await this.library.isProjectOpen(p.id))) return false;
+    toast(`${p.name} is open in another tab or window. Close it there to ${what}.`, { kind: 'error' });
+    return true;
+  }
+
   async rename(p) {
+    if (await this.openElsewhere(p, 'rename it')) return;
     const name = await promptDialog({ title: 'Rename project', label: 'Project name', value: p.name, confirm: 'Rename' });
     if (!name || name === p.name) return;
     try {
@@ -423,6 +525,7 @@ export class Home {
   }
 
   async remove(p) {
+    if (await this.openElsewhere(p, 'move it to the Trash')) return;
     try {
       await this.library.trashProject(p.id);
       await this.refreshLists();
@@ -444,6 +547,8 @@ export class Home {
         const project = await createProjectFromTemplate(this.library, t, { onProgress });
         await this.saveTemplateCover(t, project.id).catch(() => {});
         const slots = Object.values(project.assets).some((a) => a.kind === 'image' && /placeholder/i.test(a.name));
+        // Home was left meanwhile (another project opened): the new project waits in the list.
+        if (this.disposed) return;
         if (slots) toast('Tip: select a placeholder clip and use Replace clip to put in your own media.', { duration: 9000 });
         this.onOpen(project.id);
       },
@@ -451,14 +556,20 @@ export class Home {
   }
 
   /** Script to video: the new project opens when it is ready. */
-  async scriptToVideo() {
-    const m = await import('./script-video.js');
-    const env = { library: this.library, account: this.account };
-    if (!m.aiReady(env)) {
-      m.needAiDialog(this.account, 'Script to video');
-      return;
-    }
-    m.openScriptDialog(env, { onProject: (id) => this.onOpen(id) });
+  scriptToVideo() {
+    if (this.disposed) return Promise.resolve(null);
+    if (this._scriptOpening) return this._scriptOpening;
+    this._scriptOpening = import('./script-video.js')
+      .then(m => m.openScriptVideo(this, { onProject: (id) => this.onOpen(id) }))
+      .catch(err => {
+        if (!this.disposed) {
+          console.error(err);
+          toast("Couldn't open Script to video. Check your connection and try again.", { kind: 'error' });
+        }
+        return null;
+      })
+      .finally(() => { this._scriptOpening = null; });
+    return this._scriptOpening;
   }
 
   /** A first cover from the template preview (the editor replaces it after editing). */
@@ -476,6 +587,7 @@ export class Home {
     empty.addEventListener('click', () => this.emptyTrash());
     const list = h('div.project-grid.trash-grid', { role: 'list', 'aria-label': 'Projects in the Trash' });
     if (!this.loaded) list.append(h('div.home-loading', { role: 'status' }, h('div.spinner'), 'Loading...'));
+    else if (this.loadError) list.append(h('div.home-empty', { role: 'listitem' }, icon('cloudOff', 28), h('p', "Couldn't load the Trash."), h('button.btn', { type: 'button', onclick: () => this.load() }, 'Try again')));
     else if (!this.trash.length) list.append(h('div.home-empty', { role: 'listitem' }, icon('trash', 28), h('p', 'The Trash is empty.')));
     else list.append(...this.trash.map((p) => this.trashCard(p)));
     return h('section.home-section', { 'aria-labelledby': 'trash-h' },
@@ -520,6 +632,7 @@ export class Home {
   }
 
   async deleteForever(p) {
+    if (await this.openElsewhere(p, 'delete it')) return;
     const ok = await confirmDialog({ title: 'Delete forever?', message: `${p.name} will be deleted permanently. This can't be undone.`, confirm: 'Delete forever', danger: true });
     if (!ok) return;
     try {
@@ -536,20 +649,22 @@ export class Home {
     if (!n) return;
     const ok = await confirmDialog({ title: 'Empty the Trash?', message: `${n} project${n === 1 ? '' : 's'} will be deleted permanently. This can't be undone.`, confirm: 'Empty Trash', danger: true });
     if (!ok) return;
+    let emptied = true;
     try {
       await this.library.emptyTrash();
     } catch {
+      emptied = false;
       toast("Couldn't empty the Trash.", { kind: 'error' });
     }
     await this.refreshLists().catch(() => {});
-    announce('Trash emptied');
+    if (emptied) announce('Trash emptied');
   }
 
   /* Project files ------------------------------------------------------------------ */
 
   progress(title, text) {
-    const bar = h('progress.home-progress', { max: 1, value: 0 });
-    const label = h('p.dialog-text', text);
+    const bar = h('progress.home-progress', { max: 1, value: 0, 'aria-label': title });
+    const label = h('p.dialog-text', { role: 'status' }, text);
     const d = openDialog({ title, body: h('div', label, bar), className: 'small', closeOnBackdrop: false });
     return {
       set(done, total, msg) {
@@ -597,6 +712,10 @@ export class Home {
     });
     save.addEventListener('click', async () => {
       save.disabled = true;
+      // Puter's file picker never answers when it is dismissed: the button comes back when
+      // this window has focus again, so the file can still be saved.
+      const back = () => (save.disabled = false);
+      if (puter.ui?.showSaveFilePicker) window.addEventListener('focus', back, { once: true });
       try {
         let item;
         if (puter.ui?.showSaveFilePicker) item = await puter.ui.showSaveFilePicker(blob, fileName);
@@ -609,6 +728,8 @@ export class Home {
       } catch (err) {
         toast(`Could not save to Puter: ${err?.message || err}`, { kind: 'error' });
         save.disabled = false;
+      } finally {
+        window.removeEventListener('focus', back);
       }
     });
   }
@@ -656,7 +777,7 @@ export class Home {
       depth = Math.max(0, depth - 1);
       if (!depth) page.classList.remove('dropping');
     });
-    page.addEventListener('drop', (e) => {
+    page.addEventListener('drop', async (e) => {
       if (!hasFiles(e)) return;
       e.preventDefault();
       depth = 0;
@@ -664,17 +785,21 @@ export class Home {
       const files = [...e.dataTransfer.files];
       const bundles = files.filter((f) => /\.zip$/i.test(f.name));
       const media = files.filter((f) => !bundles.includes(f));
-      if (bundles.length) this.importBundles(bundles);
-      else if (media.length) this.onImportFiles(media);
+      // Both at once: the project files are added, then the media opens in a new project.
+      if (bundles.length) await this.importBundles(bundles);
+      if (media.length) this.onImportFiles(media);
     });
   }
 
   /* Storage readout ---------------------------------------------------------------- */
 
   async refreshUsage() {
+    if (this.disposed) return;
+    const request = ++this.usageRequest;
     let text = '';
     try {
       const u = await this.library.storageUsage();
+      if (this.disposed || request !== this.usageRequest) return;
       const parts = [`${u.projects} project${u.projects === 1 ? '' : 's'}`];
       let bytes = u.mediaBytes;
       if (bytes === null && this.library.backend.kind === 'local' && navigator.storage?.estimate) {
@@ -687,11 +812,19 @@ export class Home {
     } catch {
       text = '';
     }
+    if (this.disposed || request !== this.usageRequest) return;
     for (const el of [this.usageEl, this.mobileStorage.querySelector('.storage-usage')]) el.textContent = text;
   }
 
   dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    this._scriptLifetime?.abort();
     window.removeEventListener('hashchange', this.onHash);
+    this.coverObserver?.disconnect();
     for (const u of this.coverUrls.values()) URL.revokeObjectURL(u);
+    this.coverUrls.clear();
+    this.coverLoads.clear();
+    this.noCover.clear();
   }
 }

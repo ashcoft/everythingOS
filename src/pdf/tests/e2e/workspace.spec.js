@@ -74,7 +74,7 @@ test('Alt+Arrow keys move the caret inside fields instead of changing pages', as
   await page.keyboard.press('Escape');
   await expect(page.getByRole('button', { name: 'Undo', exact: true })).toBeDisabled();
   await page.getByRole('button', { name: 'Find text or tools', exact: true }).click();
-  const find = page.getByRole('searchbox', { name: 'Find in PDF' });
+  const find = page.getByRole('combobox', { name: 'Find in PDF' });
   await find.fill('words');
   await find.press('Alt+ArrowRight');
   await expect(find).toBeFocused();
@@ -153,7 +153,8 @@ test('applying a text draft hands the focus to the page instead of the body', as
   await page.keyboard.press('ControlOrMeta+Enter');
   await expect(page.locator('.editor')).toHaveAttribute('aria-busy', 'false');
   await expect(page.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
-  await expect(page.locator('.drawing-overlay')).toBeFocused();
+  // Saved from the keyboard, the new text's own target takes the focus.
+  await expect(page.getByRole('button', { name: 'Edit text: hello', exact: true })).toBeFocused();
   await page.getByRole('button', { name: 'Place at page center', exact: true }).click();
   await page.getByRole('textbox', { name: 'Text to add', exact: true }).fill('again');
   await clickAway(page);
@@ -259,7 +260,7 @@ test('Escape closes the find bar and clears its highlights', async ({ page }) =>
   await page.goto('/#library');
   await openPdf(page, await multiPagePdf(2));
   await page.keyboard.press('ControlOrMeta+f');
-  const find = page.getByRole('searchbox', { name: 'Find in PDF' });
+  const find = page.getByRole('combobox', { name: 'Find in PDF' });
   await expect(find).toBeFocused();
   await find.fill('words');
   await expect(page.locator('.search-count')).toHaveText('1 of 2');
@@ -506,7 +507,7 @@ test('a rejected text draft keeps the zoom control on the rendered zoom', async 
   await page.getByRole('button', { name: 'Edit text: Page 1 words', exact: true }).click();
   await expect(page.locator('.text-draft-background')).toBeVisible();
   const draft = page.getByRole('textbox', { name: 'Edit text', exact: true });
-  await draft.fill('你好');
+  await draft.fill('🦄');
   const zoom = page.getByLabel('Zoom', { exact: true });
   const { width } = await page.locator('.paper').boundingBox();
   await zoom.selectOption('2');
@@ -688,15 +689,20 @@ test('text sizes learned from the page keep the size menu in ascending order', a
   await page.getByRole('button', { name: 'Text', exact: true }).click();
   const sizes = () =>
     page.getByLabel('Text size').evaluate((select) => [...select.options].map((o) => o.value));
+  const chosen = [];
   for (const text of ['Make it your own.', '01', 'PDF EDITOR / GETTING STARTED']) {
     await page.getByRole('button', { name: `Edit text: ${text}`, exact: true }).click();
     await expect(page.locator('.text-draft-background')).toBeVisible();
+    chosen.push(Number(await page.getByLabel('Text size', { exact: true }).inputValue()));
     await page.keyboard.press('Escape');
     await expect(page.locator('.text-draft-background')).toHaveCount(0);
   }
+  expect(chosen.slice(0, 2)).toEqual([34, 11]);
   const values = (await sizes()).map(Number);
-  expect(values).toContain(34);
-  expect(values).toContain(11);
+  // The last text's own size is offered; the odd ones before it do not pile up.
+  expect(values).toContain(chosen[2]);
+  expect(values).not.toContain(34);
+  expect(values).not.toContain(11);
   expect(values).toEqual([...values].sort((a, b) => a - b));
   expect(new Set(values).size).toBe(values.length);
 });
@@ -746,7 +752,7 @@ test('find starts from the current page and wraps around', async ({ page }) => {
   await page.getByRole('button', { name: 'Next page', exact: true }).click();
   await expect(page.locator('.page-caption')).toHaveText('Page 2 of 3');
   await page.keyboard.press('ControlOrMeta+f');
-  const find = page.getByRole('searchbox', { name: 'Find in PDF' });
+  const find = page.getByRole('combobox', { name: 'Find in PDF' });
   await find.fill('words');
   await expect(page.locator('.search-count')).toHaveText('2 of 3');
   await expect(page.locator('.page-caption')).toHaveText('Page 2 of 3');
@@ -774,7 +780,7 @@ test('find marks only the matched characters inside a text span', async ({ page 
   doc.addPage([400, 400]).drawText('Alpha beta gamma beta', { x: 40, y: 300, size: 18, font });
   await openPdf(page, doc);
   await page.keyboard.press('ControlOrMeta+f');
-  const find = page.getByRole('searchbox', { name: 'Find in PDF' });
+  const find = page.getByRole('combobox', { name: 'Find in PDF' });
   await find.fill('beta');
   await expect(page.locator('.search-count')).toHaveText('1 of 2');
   const hits = page.locator('.search-hit');
@@ -858,7 +864,7 @@ test('Ctrl+Y redoes outside text fields', async ({ page }) => {
   await expect(redo).toBeEnabled();
   await expect(undo).toBeDisabled();
   await page.getByRole('button', { name: 'Find text or tools', exact: true }).click();
-  const find = page.getByRole('searchbox', { name: 'Find in PDF' });
+  const find = page.getByRole('combobox', { name: 'Find in PDF' });
   await find.press('Control+y');
   await expect(redo).toBeEnabled();
   await find.press('Escape');
@@ -868,7 +874,10 @@ test('Ctrl+Y redoes outside text fields', async ({ page }) => {
   await expect(redo).toBeDisabled();
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await page.getByRole('button', { name: 'Keyboard shortcuts', exact: true }).click();
-  await expect(page.getByRole('dialog', { name: 'Keyboard shortcuts' })).toContainText('Ctrl Y');
+  // A Mac lists its own ⇧⌘Z; other platforms add Ctrl+Y.
+  await expect(page.getByRole('dialog', { name: 'Keyboard shortcuts' })).toContainText(
+    /Redo(⇧⌘Z|Ctrl\+Shift\+Z or Ctrl\+Y)/,
+  );
 });
 
 async function paragraphPdf(rotation = 0) {
@@ -1283,7 +1292,7 @@ test('find reuses extracted page text and still sees edits made afterwards', asy
     };
   });
   await page.getByRole('button', { name: 'Find text or tools', exact: true }).click();
-  const input = page.getByRole('searchbox', { name: 'Find in PDF' });
+  const input = page.getByRole('combobox', { name: 'Find in PDF' });
   const count = page.locator('.search-count');
   await input.fill('page 3');
   await expect(count).toHaveText('1 of 1');
@@ -1790,6 +1799,39 @@ test('Go to page jumps to the entered page', async ({ page }) => {
   await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 
+// Ctrl/⌘ Shift N never reaches a page in Chrome, Edge, or Safari (a new private window takes
+// it), so Go to page needs a key the browser hands over: Ctrl/⌘ Alt G, as in Preview.
+test('Ctrl or Command with Alt and G opens Go to page', async ({ page }) => {
+  await mockPuter(page);
+  await page.goto('/#library');
+  await openPdf(page, await multiPagePdf(4));
+  await page.locator('.workspace').focus();
+  await page.keyboard.press('ControlOrMeta+Alt+KeyG');
+  const input = page.getByLabel('Page number (1 to 4)');
+  await expect(input).toBeVisible();
+  await input.fill('4');
+  await input.press('Enter');
+  await expect(page.locator('.page-caption')).toHaveText('Page 4 of 4');
+  // Option changes the letter a Mac reports (⌥G types "©"); the key's place still names it.
+  await page.evaluate(() =>
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: '©', code: 'KeyG', metaKey: true, altKey: true }),
+    ),
+  );
+  await expect(input).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  // Where the browser does pass Ctrl/⌘ Shift N on (Firefox), it still works.
+  await page.keyboard.press('ControlOrMeta+Shift+KeyN');
+  await expect(input).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('button', { name: 'Keyboard shortcuts', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: 'Keyboard shortcuts' })).toContainText(
+    /Go to page(⌥⌘G|Ctrl\+Alt\+G)/,
+  );
+});
+
 test('extracted pages keep hidden PDF layers hidden after download and reopening', async ({
   page,
 }) => {
@@ -1858,6 +1900,12 @@ test('Extract pages downloads the chosen pages as a new PDF', async ({ page }) =
   // The open document is untouched.
   await expect(page.locator('.page-caption')).toHaveText('Page 2 of 4');
   await expect(page.locator('.save-status')).toHaveText('Local file');
+  // One page is named as one page.
+  await menu(page, 'Extract pages…');
+  const single = page.waitForEvent('download');
+  await dialog.getByRole('button', { name: 'Download pages' }).click();
+  expect((await single).suggestedFilename()).toBe('test page 2.pdf');
+  await expect(page.locator('#toast')).toHaveText('Page 2 downloaded as a new PDF.');
   // A bad range is explained inside the dialog.
   await menu(page, 'Extract pages…');
   await page.getByLabel('Page range', { exact: true }).fill('9');
@@ -1878,7 +1926,7 @@ test('find counts every match and steps through several on one page before movin
   doc.addPage([400, 400]).drawText('the last apple', { x: 40, y: 300, size: 18, font });
   await openPdf(page, doc);
   await page.keyboard.press('ControlOrMeta+f');
-  const find = page.getByRole('searchbox', { name: 'Find in PDF' });
+  const find = page.getByRole('combobox', { name: 'Find in PDF' });
   await find.fill('apple');
   await expect(page.locator('.search-count')).toHaveText('1 of 4');
   const hits = page.locator('.search-hit');
@@ -2080,7 +2128,7 @@ test('every control sits inside a landmark and each view has one first-level hea
   await expect(page.getByLabel('Shape type')).toBeVisible();
   expect(await landmarks()).toEqual([]);
   await page.getByRole('button', { name: 'Find text or tools', exact: true }).click();
-  await expect(page.getByRole('searchbox', { name: 'Find in PDF' })).toBeVisible();
+  await expect(page.getByRole('combobox', { name: 'Find in PDF' })).toBeVisible();
   expect(await landmarks()).toEqual([]);
 });
 
@@ -2261,7 +2309,7 @@ test('Select all takes the page text, not the application around it', async ({ p
   await expect(page.locator('.highlight-target')).toHaveCount(1);
   // A field with the focus keeps its own Select All, and the page keeps its text unselected.
   await page.getByRole('button', { name: 'Find text or tools', exact: true }).click();
-  const find = page.getByRole('searchbox', { name: 'Find in PDF' });
+  const find = page.getByRole('combobox', { name: 'Find in PDF' });
   await find.fill('words');
   await find.press('ControlOrMeta+a');
   expect(await find.evaluate((node) => [node.selectionStart, node.selectionEnd])).toEqual([0, 5]);

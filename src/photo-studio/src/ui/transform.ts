@@ -1,8 +1,13 @@
 import type { Editor } from '../editor';
-import { selectedRoots, assertEditable } from '../model/layers';
+import { selectedRoots, assertEditable, placeDuplicates } from '../model/layers';
+import { placeDuplicateArtboards } from '../model/artboard';
+import { cloneLayer } from './actions';
 import { hitLayer } from './hit-test';
+import { syncTransformFields } from '../features/panels/layer-properties';
 import { snapMove, smartGuidesSvg, snapOptions, type MoveGuides } from '../features/view-extras';
 import { expandLinked, followLinkedMasks } from '../model/links';
+import { setLayerPixels } from '../model/pixel-layer';
+import { hexRgb } from '../features/pixels';
 import { hideReadout, lengthText, showReadout } from '../features/preferences/readouts';
 import {
   findLayer,
@@ -12,6 +17,11 @@ import {
   type Transform,
 } from '../model/document';
 import type { Assets } from '../model/assets';
+import { gridDocBounds, gridFromImage, gridTileIds, intersectRect, readMask, type TileGrid } from '../model/tiles';
+import { applySelection, selectionGrid } from '../model/selection';
+import { layerLock } from '../model/locks';
+import { tileHolders } from '../app/session';
+import { dropFloat, floatingDocument, floatPart, liftSelection, type FloatingPixels } from '../features/transform/float';
 import {
   closestSnap,
   handles,
@@ -40,6 +50,24 @@ type Drag = {
   handle: ResizeHandle | 'rotate' | 'move';
   before: PhotoDocument;
   automatic: boolean;
+  // The frame of the latest pointer position.
+  next?: Transform;
+  // Alt-drag with the Move tool moves copies; the layers selected before.
+  duplicatedFrom?: string[];
+};
+// Dragging selected pixels with the Move tool: they float above the rest of
+// the layer and are put back, moved by whole pixels, when the button is released.
+type FloatMove = {
+  pointer: number;
+  start: Point;
+  layer: Layer;
+  float: FloatingPixels;
+  grid: TileGrid;
+  ids: { group: string; rest: string; float: string };
+  before: PhotoDocument;
+  hideEdges: unknown;
+  dx: number;
+  dy: number;
 };
 type Pick = {
   event: PointerEvent;
@@ -61,23 +89,39 @@ export class FreeTransform {
     frame: Transform;
   };
   private drag?: Drag;
+  private floatMove?: FloatMove;
   private pending: Pick[] = [];
   private replayingPick = false;
   private abortPicks?: () => void;
   private guides: MoveGuides = {};
-  snapping = true;
+  /** View > Snap (remembered with the other view settings). */
+  get snapping() {
+    return this.e.preferences.snap !== false;
+  }
+  set snapping(on: boolean) {
+    this.e.preferences.snap = on;
+    this.e.savePreferences();
+  }
   proportional = true;
-  constructor(private e: Editor) {}
+  constructor(private e: Editor) {
+    // Tiles of pixels being moved survive tile cleanup until they are put back.
+    tileHolders.push(() => {
+      const f = this.floatMove;
+      return f ? [...Object.values(f.float.remaining.tiles), ...Object.values(f.grid.tiles)] : [];
+    });
+  }
   get active() {
     return !!this.session;
   }
   get changed() {
-    return (
-      !!this.session && JSON.stringify(this.session.before) !== JSON.stringify(this.session.draft)
-    );
+    if (!this.session) return false;
+    const { before, draft } = this.session;
+    // Preview indicators query this each frame. Most edits differ in geometry;
+    // avoid serializing pixel maps, masks and unrelated layers in that case.
+    return geometryChanged(before.layers, draft.layers) || JSON.stringify(before) !== JSON.stringify(draft);
   }
   get dragging() {
-    return !!this.drag || this.pending.length > 0;
+    return !!this.drag || !!this.floatMove || this.pending.length > 0;
   }
   get document() {
     return this.session?.draft;
@@ -124,8 +168,13 @@ export class FreeTransform {
     this.e.el('#viewport').focus({ preventScroll: true });
     return true;
   }
+  /** Work that completes the last committed edit; it runs before anything
+   * else is applied (see TransformSession.followSelection). */
+  beforeApply: (() => void)[] = [];
   apply() {
+    for (const hook of [...this.beforeApply]) hook();
     if (!this.replayingPick) this.abortPicks?.();
+    if (this.floatMove) this.endFloat(false);
     const session = this.session;
     if (!session) return;
     this.stopDrag();
@@ -143,6 +192,10 @@ export class FreeTransform {
   }
   cancel() {
     if (!this.replayingPick) this.abortPicks?.();
+    if (this.floatMove) {
+      this.endFloat(true);
+      return;
+    }
     if (!this.session && !this.drag) return;
     this.stopDrag();
     this.session = undefined;
@@ -150,16 +203,37 @@ export class FreeTransform {
     this.guides = {};
     this.e.update();
   }
-  private stopDrag() {
+  private stopDrag(keepCopies = false) {
     hideReadout();
     const pointer = this.drag?.pointer;
+    // Copies made by an Alt-drag that are not committed (never moved, or
+    // cancelled): the originals stay selected.
+    const from = this.drag?.duplicatedFrom;
+    if (from && !keepCopies) this.e.selectLayers(from);
     this.drag = undefined;
     const viewport = this.e.el('#viewport');
     if (pointer !== undefined && viewport.hasPointerCapture(pointer))
       viewport.releasePointerCapture(pointer);
   }
-  nudge(dx: number, dy: number) {
+  /** Move the selected layers by whole pixels; with `pixels`, an active
+   * selection on a pixel layer moves the selected pixels instead. */
+  nudge(dx: number, dy: number, opts: { pixels?: boolean } = {}) {
     this.abortPicks?.();
+    if (opts.pixels && !this.session && this.selectedPixelLayer()) {
+      const f = this.lift(false);
+      if (!f) return;
+      const store = this.e.assets.tiles;
+      const grid = dropFloat(store, f.float, f.float.image, f.float.rect.x + dx, f.float.rect.y + dy);
+      const sel = selectionGrid(this.e.doc, store);
+      const id = f.layer.id;
+      this.e.command('Nudge Selection', (d) => {
+        const l = findLayer(d.layers, id);
+        if (!l) return;
+        setLayerPixels(l, grid, d);
+        applySelection(d, sel && { ...sel, x: sel.x + dx, y: sel.y + dy });
+      });
+      return;
+    }
     if (!this.editable()) return;
     const before = this.frame();
     if (!before) return;
@@ -184,6 +258,30 @@ export class FreeTransform {
       this.e.message((error as Error).message);
     }
   }
+  /** Give the selected layers' frame a new position or uniform size (the
+   * Properties fields of groups and several layers): one undo step. */
+  setFrame(after: { x: number; y: number; width: number; height: number }, label: string) {
+    this.apply();
+    if (!this.editable()) {
+      this.e.message('Unlock the selected layers to transform them.');
+      return;
+    }
+    const before = this.frame();
+    if (!before) return;
+    const ids = new Set(this.e.selectedIds);
+    try {
+      this.e.command(label, (doc) => {
+        transformSelection(this.roots(doc), before, { ...before, ...after });
+        afterMove(doc, ids);
+      });
+    } catch (error) {
+      this.e.message((error as Error).message);
+    }
+  }
+  /** The selected layers' frame (Properties fields). */
+  get selectionFrame() {
+    return this.frame();
+  }
   private preview(doc = this.session?.draft) {
     if (!doc) return;
     this.e.preview(doc);
@@ -195,6 +293,93 @@ export class FreeTransform {
         if (field && document.activeElement !== field)
           field.value = String(Math.round(value * 100) / 100);
       }
+    if (l && l.kind !== 'group') syncTransformFields(this.e, l.transform);
+  }
+  /** The single selected pixel layer while a selection is active. */
+  private selectedPixelLayer(): Layer | undefined {
+    const doc = this.e.doc;
+    if (!doc.selection && !doc.selectionMask) return;
+    const l = this.e.selectedIds.size === 1 ? this.e.layer : undefined;
+    return l?.kind === 'pixel' && l.pixels && l.visible ? l : undefined;
+  }
+  /** With a selection on a single pixel layer, the Move tool's frame encloses
+   * the selected pixels, and dragging its handles transforms them instead of
+   * the layer (the transform feature hands the drag to an advanced session). */
+  selectedPixelsFrame(): Transform | undefined {
+    if (this.active || this.floatMove) return;
+    const doc = this.e.doc,
+      l = this.selectedPixelLayer();
+    if (!l || !doc.selection || layerLock(doc.layers, l.id, 'pixels')) return;
+    const content = gridDocBounds(l.pixels!);
+    const canvas = { x: 0, y: 0, width: doc.width, height: doc.height };
+    const inside = content && intersectRect(content, canvas);
+    const r = inside && intersectRect(doc.selection, inside);
+    return r ? { ...r, rotation: 0 } : undefined;
+  }
+  /** Lift the selected pixels of the selected pixel layer (`copy` leaves them
+   * in place too). Undefined after explaining why not. */
+  private lift(copy: boolean): { layer: Layer; float: FloatingPixels } | undefined {
+    const e = this.e,
+      l = this.selectedPixelLayer();
+    if (!l) return;
+    if (layerLock(e.doc.layers, l.id, 'pixels')) {
+      e.message('Unlock the layer before moving its pixels.');
+      return;
+    }
+    const float = liftSelection(e.doc, e.assets.tiles, l, { preserveAlpha: !!l.background || layerLock(e.doc.layers, l.id, 'transparency'), background: hexRgb(e.background) });
+    if (!float) {
+      e.message('The selected area is empty. Select some of the layer’s pixels to move them.');
+      return;
+    }
+    if (copy) float.remaining = l.pixels!;
+    return { layer: l, float };
+  }
+  /** Show the floating pixels moved by (dx, dy). */
+  private previewFloat() {
+    const m = this.floatMove!;
+    const plain = floatPart(m.layer);
+    const restBounds = gridDocBounds(m.float.remaining);
+    const rest: Layer = restBounds ? { ...plain, id: m.ids.rest, pixels: m.float.remaining, transform: { ...restBounds, rotation: 0 } } : { ...plain, id: m.ids.rest, visible: false };
+    const r = m.float.rect;
+    // The layer transform places the unchanged tiles (no new upload per move).
+    const lifted: Layer = { ...plain, id: m.ids.float, pixels: m.grid, transform: { x: r.x + m.dx, y: r.y + m.dy, width: r.width, height: r.height, rotation: 0 } };
+    this.e.preview(floatingDocument(m.before, m.layer, m.ids.group, rest, lifted));
+    this.e.overlay();
+  }
+  /** Put floating pixels back (or, cancelled, leave the layer as it was). */
+  private endFloat(cancel: boolean) {
+    const m = this.floatMove;
+    if (!m) return;
+    this.floatMove = undefined;
+    hideReadout();
+    this.e.settings.hideSelectionEdges = m.hideEdges;
+    const viewport = this.e.el('#viewport');
+    if (viewport.hasPointerCapture(m.pointer)) viewport.releasePointerCapture(m.pointer);
+    const store = this.e.assets.tiles;
+    let keep = new Set<string>();
+    if (!cancel && (m.dx || m.dy) && this.e.doc === m.before) {
+      const grid = dropFloat(store, m.float, m.float.image, m.float.rect.x + m.dx, m.float.rect.y + m.dy);
+      keep = gridTileIds(grid);
+      const sel = selectionGrid(m.before, store);
+      const { dx, dy } = m;
+      this.e.command(m.float.remaining === m.layer.pixels ? 'Duplicate Selection' : 'Move Selection', (d) => {
+        const l = findLayer(d.layers, m.layer.id);
+        if (!l) return;
+        setLayerPixels(l, grid, d);
+        applySelection(d, sel && { ...sel, x: sel.x + dx, y: sel.y + dy });
+      });
+    }
+    // Tiles made for the move that the layer does not keep, once no render
+    // of the preview reads them any more.
+    const base = gridTileIds(m.layer.pixels);
+    const unused = [...Object.values(m.float.remaining.tiles), ...Object.values(m.grid.tiles)].filter((id) => !base.has(id) && !keep.has(id));
+    const done = () => {
+      for (const id of unused) store.delete(id);
+    };
+    const r = this.e.renderer;
+    if (r) void r.settle().then(() => requestAnimationFrame(() => void r.settle().then(done)));
+    else done();
+    this.e.update();
   }
   bind() {
     const viewport = this.e.el('#viewport');
@@ -204,6 +389,8 @@ export class FreeTransform {
       let hit = picked;
       if (request.needsHit) {
         for (const pick of pickFallbacks) hit ??= pick(request.document, ...p);
+        // Auto-Select: Group picks the outermost group around the layer.
+        if (hit && this.e.settings.autoSelectTarget === 'group') hit = outermostGroup(request.document.layers, hit.id) ?? hit;
         const found = hit;
         if (event.shiftKey && hit) {
           this.e.selectLayer(hit.id, true);
@@ -221,6 +408,38 @@ export class FreeTransform {
           return;
         }
       }
+      // With a selection, dragging inside it moves the selected pixels
+      // (Alt moves a copy).
+      if (!handle && !this.active && this.selectedPixelLayer()) {
+        const sel = selectionGrid(this.e.doc, this.e.assets.tiles);
+        const inside = sel && readMask(this.e.assets.tiles, sel, { x: Math.floor(p[0]), y: Math.floor(p[1]), width: 1, height: 1 }).data[0] > 0;
+        if (inside) {
+          event.preventDefault();
+          const lifted = this.lift(event.altKey);
+          if (!lifted) return;
+          const store = this.e.assets.tiles;
+          this.floatMove = {
+            pointer: event.pointerId,
+            start: p,
+            layer: lifted.layer,
+            float: lifted.float,
+            grid: gridFromImage(store, lifted.float.image, lifted.float.rect.x, lifted.float.rect.y),
+            ids: { group: crypto.randomUUID(), rest: crypto.randomUUID(), float: crypto.randomUUID() },
+            before: this.e.doc,
+            hideEdges: this.e.settings.hideSelectionEdges,
+            dx: 0,
+            dy: 0,
+          };
+          this.e.settings.hideSelectionEdges = true;
+          if (!request.ended) viewport.setPointerCapture(event.pointerId);
+          viewport.focus({ preventScroll: true });
+          this.previewFloat();
+          return;
+        }
+      }
+      // The handles of selected pixels belong to an advanced session; never
+      // let them resize the whole layer (the session may still be loading).
+      if (handle && this.selectedPixelsFrame()) return;
       if (!this.editable()) return;
       const t = this.frame();
       if (!t) return;
@@ -232,6 +451,17 @@ export class FreeTransform {
       if (handle && !this.begin()) return;
       const before = structuredClone(this.document ?? this.e.doc);
       this.moving = undefined;
+      // Alt-drag with the Move tool moves a copy of the layers: the copies
+      // join the document only if the drag moves them (one undo step).
+      let duplicatedFrom: string[] | undefined;
+      if (!handle && !this.active && event.altKey && this.e.tool === 'move') {
+        const roots = selectedRoots(before.layers, this.e.selectedIds);
+        const copies = roots.map(cloneLayer);
+        placeDuplicates(before, roots, copies);
+        placeDuplicateArtboards(before, copies);
+        duplicatedFrom = [...this.e.selectedIds];
+        this.e.selectLayers(copies.map((l) => l.id));
+      }
       this.drag = {
         pointer: event.pointerId,
         start: p,
@@ -239,11 +469,28 @@ export class FreeTransform {
         handle: handle ?? 'move',
         before,
         automatic: !this.active,
+        duplicatedFrom,
       };
       if (!request.ended) viewport.setPointerCapture(event.pointerId);
       viewport.focus({ preventScroll: true });
     };
     const move = (event: PointerEvent, p = point(event)) => {
+      const m = this.floatMove;
+      if (m && m.pointer === event.pointerId) {
+        let dx = Math.round(p[0] - m.start[0]),
+          dy = Math.round(p[1] - m.start[1]);
+        // Shift keeps the move horizontal or vertical.
+        if (event.shiftKey) {
+          if (Math.abs(dx) >= Math.abs(dy)) dy = 0;
+          else dx = 0;
+        }
+        if (dx === m.dx && dy === m.dy) return;
+        m.dx = dx;
+        m.dy = dy;
+        showReadout(this.e, event.clientX, event.clientY, [`ΔX: ${lengthText(this.e, dx, 'x')}`, `ΔY: ${lengthText(this.e, dy, 'y')}`]);
+        this.previewFloat();
+        return;
+      }
       const drag = this.drag;
       if (!drag || drag.pointer !== event.pointerId) return;
       const delta: Point = [p[0] - drag.start[0], p[1] - drag.start[1]];
@@ -253,6 +500,11 @@ export class FreeTransform {
       let next = { ...drag.transform };
       this.guides = {};
       if (drag.handle === 'move') {
+        // Shift keeps the move horizontal or vertical.
+        if (event.shiftKey) {
+          if (Math.abs(delta[0]) >= Math.abs(delta[1])) delta[1] = 0;
+          else delta[0] = 0;
+        }
         next.x += delta[0];
         next.y += delta[1];
         // Alignment guides and View > Snap To targets; Alt moves freely.
@@ -323,6 +575,7 @@ export class FreeTransform {
         this.e.message((error as Error).message);
         return;
       }
+      drag.next = next;
       if (this.session) {
         this.session.draft = doc;
         this.session.frame = next;
@@ -332,19 +585,34 @@ export class FreeTransform {
       this.preview(doc);
     };
     const finish = (event: PointerEvent, cancel = false) => {
+      if (this.floatMove?.pointer === event.pointerId) {
+        this.endFloat(cancel);
+        return;
+      }
       const drag = this.drag;
       if (!drag || drag.pointer !== event.pointerId) return;
-      this.stopDrag();
+      this.stopDrag(!cancel && drag.automatic && !!this.moving);
       this.guides = {};
       if (cancel) {
         if (this.session) {
           this.session.draft = drag.before;
           this.session.frame = drag.transform;
         }
+      } else if (this.session && drag.next && drag.handle !== 'move') {
+        // Group masks follow a scale or rotation once the drag ends (too
+        // costly to resample on every pointer move).
+        const doc = structuredClone(drag.before);
+        try {
+          transformSelection(this.roots(doc), drag.transform, drag.next, this.e.assets.tiles);
+          followLinkedMasks(drag.before, doc);
+          this.session.draft = doc;
+        } catch (error) {
+          this.e.message((error as Error).message);
+        }
       } else if (drag.automatic && this.moving) {
         const doc = this.moving;
         const ids = new Set(this.e.selectedIds);
-        this.e.command('Move layers', (d) => {
+        this.e.command(drag.duplicatedFrom ? 'Duplicate and Move' : 'Move layers', (d) => {
           Object.assign(d, doc);
           afterMove(d, ids);
         });
@@ -441,7 +709,7 @@ export class FreeTransform {
         this.e.busy ||
         !this.e.renderer ||
         this.e.tool !== 'move' ||
-        (event.target as Element).closest('button')
+        (event.target as Element).closest('button,.canvas-ui')
       )
         return;
       const handle = (event.target as Element).closest<SVGElement>('[data-transform-handle]')
@@ -504,8 +772,12 @@ export class FreeTransform {
       html += `<line class="snap-guide" x1="0" x2="${doc.width}" y1="${this.guides.y}" y2="${this.guides.y}" stroke-width="${1 / z}"/>`;
     if (this.guides.smart) html += smartGuidesSvg(e, this.guides.smart);
     // Adjustment layers have no bounds of their own to transform.
-    if (e.tool !== 'move' || !l || !l.visible || l.kind === 'adjustment' || !this.editable()) return html;
-    const t = this.frame(doc);
+    if (e.tool !== 'move' || !l || !l.visible || l.kind === 'adjustment') return html;
+    const pixels = this.selectedPixelsFrame();
+    if (!pixels && !this.editable()) return html;
+    // Move tool > Show Transform Controls off: the frame appears only while transforming.
+    if (!this.active && e.settings.showTransformControls === false) return html;
+    const t = pixels ?? this.frame(doc);
     if (!t) return html;
     const corners = [
       [0, 0],
@@ -541,4 +813,30 @@ export class FreeTransform {
     html += `<line class="transform-frame" x1="${top[0]}" y1="${top[1]}" x2="${rx}" y2="${ry}" stroke-width="${1 / z}"/><g class="transform-handle handle-rotate" data-transform-handle="rotate"><circle class="handle-hit" cx="${rx}" cy="${ry}" r="${10 / z}"/><circle cx="${rx}" cy="${ry}" r="${4 / z}" stroke-width="${1 / z}"/></g>`;
     return html;
   }
+}
+
+/** The outermost group containing a layer (artboards count as canvases, not
+ * groups, so the search continues inside them). */
+export function outermostGroup(layers: Layer[], id: string): Layer | undefined {
+  for (const l of layers) {
+    if (l.kind !== 'group') continue;
+    if (l.artboard) {
+      const inner = outermostGroup(l.children, id);
+      if (inner) return inner;
+      continue;
+    }
+    if (l.id === id || findLayer(l.children, id)) return l;
+  }
+  return undefined;
+}
+
+/** A changed transform proves the document differs; other edits use the full comparison. */
+function geometryChanged(before: Layer[], after: Layer[]): boolean {
+  if (before.length !== after.length) return true;
+  for (let i = 0; i < before.length; i++) {
+    const a = before[i], b = after[i], t = a.transform, u = b.transform;
+    if (a.id !== b.id || t.x !== u.x || t.y !== u.y || t.width !== u.width || t.height !== u.height || t.rotation !== u.rotation
+      || geometryChanged(a.children, b.children)) return true;
+  }
+  return false;
 }

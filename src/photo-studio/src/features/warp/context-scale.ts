@@ -15,7 +15,7 @@ import { resize } from '../../imaging/filters/resample';
 import { contextScale, protectionMap, seamOrder, seamSize, widthPass, type ContextScaleOrders, type SeamAxis } from '../../imaging/warp/seam-carve';
 import { handleUV, type Handle } from '../transform/math';
 import { progressHud } from '../filters/hud';
-import { previewCopy, WarpSession, warpTarget } from './session';
+import { previewCopy, revertRasterized, WarpSession, warpTarget } from './session';
 import { seamOrderJob } from './client';
 
 export { CONTEXT_SCALE_TOOL } from './ids';
@@ -180,7 +180,7 @@ class ContextScaleSession extends WarpSession<Snap> {
     this.s.skin = s.skin;
     if (reanalyze) this.analyze();
   }
-  private get changed() {
+  get changed() {
     const f = this.frame,
       r = this.rect;
     return Math.round(f.x) !== r.x || Math.round(f.y) !== r.y || Math.round(f.width) !== r.width || Math.round(f.height) !== r.height;
@@ -285,14 +285,16 @@ class ContextScaleSession extends WarpSession<Snap> {
     this.on(el, 'cs-w', size('width'));
     this.on(el, 'cs-h', size('height'));
     const amount = (v: string, commit: boolean) => {
-      const n = Math.max(0, Math.min(100, Math.round(Number(v))));
-      if (!Number.isFinite(n)) return;
-      if (commit) this.push();
-      this.s.amount = n;
+      // A cleared or invalid entry keeps the value in use (and shows it again).
+      const typed = Math.max(0, Math.min(100, Math.round(v.trim() === '' ? NaN : Number(v))));
+      const n = Number.isFinite(typed) ? typed : this.s.amount;
       for (const id of ['cs-amount', 'cs-amount-range']) {
         const f = el.querySelector<HTMLInputElement>(`#${id}`);
         if (f && f.value !== String(n)) f.value = String(n);
       }
+      if (n !== typed) return;
+      if (commit) this.push();
+      this.s.amount = n;
       this.refresh(commit);
     };
     this.on(el, 'cs-amount-range', (v) => amount(v, false), 'input');
@@ -438,9 +440,11 @@ export async function startContextScale(e: Editor) {
   const target = await warpTarget(e, 'Context Scale', false);
   if (!target || target.kind !== 'pixel') return;
   if (target.rect.width < 3 || target.rect.height < 3) {
+    if (target.rasterized) revertRasterized(e, target.rasterized);
     e.message('The layer is too small to scale by content.');
     return;
   }
   const s = new ContextScaleSession(e, target.layer.id, target.rect, target.source);
+  s.rasterized = target.rasterized;
   s.begin();
 }

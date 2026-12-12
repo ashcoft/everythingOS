@@ -9,10 +9,12 @@ import { VDocument } from '../../model/document.js';
 import { createGroup, createImage } from '../../model/nodes.js';
 import { nodeBounds, unionRect } from '../../model/geometry.js';
 import { uid } from '../../lib/ids.js';
+import { afterEditorTransaction } from '../../lib/deferred-edit.js';
 import { withProgress } from '../io/progress.js';
 import { placeImported, reportWarnings } from '../io/place.js';
 import { exportRegion, renderRegion } from '../io/raster.js';
 import { collectTextOutlines } from '../io/outlines.js';
+import { textBeyondStandardFonts } from '../io/pdf.js';
 import { bytesToDataUrl, dataUrlToBytes, imageSize, sniffMime } from '../io/image-info.js';
 import { createZip } from '../io/zip.js';
 import { safeFileName } from '../io/deliver.js';
@@ -54,9 +56,11 @@ function families() {
 
 const stem = (name) => String(name || 'Untitled').replace(/^.*[\\/]/, '').replace(/\.[^.]+$/, '');
 
+/** A user-facing error; `what` names the file (null when the caller's message already does). */
 function friendly(err, what) {
   if (err instanceof UserError) return err;
   if (err instanceof PDFError) return new UserError(err.message);
+  if (!what) return new UserError(err?.message || 'The file could not be read.');
   return new UserError(`${what} could not be read. ${err?.message || ''}`.trim());
 }
 
@@ -235,18 +239,20 @@ export async function placeForeign(app, editor, file, kind, opts = {}) {
     throw friendly(err, file.name || 'The file');
   }
   if (!r) return null;
-  // Spot inks the document already has keep their swatch: paints are linked to it.
-  const remap = new Map();
-  for (const sw of r.swatches || []) {
-    const same = (editor.doc.root.swatches || []).find((s) => s.spot && s.name === sw.name);
-    if (same) remap.set(sw.id, same.id);
-  }
-  r = relinkSpots(r, remap);
-  return placeImported(app, editor, r, {
-    point: opts.point,
-    name: r.name || name,
-    select: opts.select !== false,
-    onInsert: (doc) => addDefinitions(doc, (r.swatches || []).filter((s) => !remap.has(s.id)), r.patterns),
+  return afterEditorTransaction(app, editor, () => {
+    // Spot inks the document already has keep their swatch: paints are linked to it.
+    const remap = new Map();
+    for (const sw of r.swatches || []) {
+      const same = (editor.doc.root.swatches || []).find((s) => s.spot && s.name === sw.name);
+      if (same) remap.set(sw.id, same.id);
+    }
+    r = relinkSpots(r, remap);
+    return placeImported(app, editor, r, {
+      point: opts.point,
+      name: r.name || name,
+      select: opts.select !== false,
+      onInsert: (doc) => addDefinitions(doc, (r.swatches || []).filter((s) => !remap.has(s.id)), r.patterns),
+    });
   });
 }
 
@@ -270,7 +276,7 @@ export async function openForeign(app, bytes, { name, format }) {
         pages = choice.pages;
         textMode = choice.textMode;
       }
-      return await withProgress(app, 'Opening PDF', (onProgress) => pdfToDocument(info.doc, { name: docName, pages, families: fams, textMode, onProgress }));
+      return await withProgress(app, 'Opening PDF', (onProgress, signal) => pdfToDocument(info.doc, { name: docName, pages, families: fams, textMode, onProgress, signal }), { cancelable: true });
     }
     if (format === 'eps') {
       await preparePostScript(bytes);
@@ -300,7 +306,8 @@ export async function openForeign(app, bytes, { name, format }) {
     }
     if (format === 'raster') return await openRaster(bytes, docName);
   } catch (err) {
-    throw friendly(err, `"${name}"`);
+    // File > Open reports '"name" could not be imported.' before this message.
+    throw friendly(err, null);
   }
   return null;
 }
@@ -354,9 +361,17 @@ async function flattenSettings(app, doc, ids, name) {
   return opts;
 }
 
-async function outlinesFor(app, doc, ids, wanted) {
-  if (!wanted || !app.textOutlines) return null;
-  const map = await collectTextOutlines(app, doc, ids || doc.root.children);
+/**
+ * Text outlines Map for a region. EPS text kept as text is written with the
+ * standard fonts, which have only Western characters: with `standardFonts`,
+ * type with other characters is outlined anyway.
+ */
+async function outlinesFor(app, doc, ids, wanted, { images = false, standardFonts = false } = {}) {
+  if (!app.textOutlines) return null;
+  const roots = ids || doc.root.children;
+  const pick = wanted ? roots : standardFonts ? textBeyondStandardFonts(doc, roots) : [];
+  if (!pick.length) return null;
+  const map = await collectTextOutlines(app, doc, pick, { images });
   return map.size ? map : null;
 }
 
@@ -371,9 +386,22 @@ export async function renderExport(app, key, editor, region, options = {}) {
   const { rect, ids } = exportRegion(editor, region.rects ? { rect: region.rects[0] } : region);
   if (!rect || !(rect.w > 0) || !(rect.h > 0)) throw new UserError('There is nothing to export.');
   if (key === 'eps') {
-    const outlines = await outlinesFor(app, doc, ids, options.textOutlines !== false);
+    const wanted = options.textOutlines !== false;
+    const outlines = await outlinesFor(app, doc, ids, wanted, {
+      images: true,
+      standardFonts: true,
+    });
     const flatten = await flattenSettings(app, doc, ids, options.flattener);
-    const { text, warnings } = await writeEPS(doc, { rect, ids, level: options.level, colorMode: options.colorMode, outlines, title: options.title, flatten });
+    const { text, warnings } = await writeEPS(doc, {
+      rect,
+      ids,
+      level: options.level,
+      colorMode: options.colorMode,
+      outlines,
+      outlinesWanted: wanted && Boolean(app.textOutlines),
+      title: options.title,
+      flatten,
+    });
     if (warnings.length) app.notify?.([...new Set(warnings)].join(' '), { timeout: 6000 });
     if (options.preview === 'tiff') {
       try {

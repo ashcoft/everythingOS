@@ -14,24 +14,33 @@ const DEFAULTS = {
 
 let cache = null;
 
+/** What is stored now (another tab may have written since this one read). */
+function stored() {
+  try {
+    const v = JSON.parse(localStorage.getItem(KEY) || '{}');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch {
+    return {};
+  }
+}
+
 export function prefs() {
   if (cache) return cache;
-  try {
-    cache = { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) || '{}') };
-  } catch {
-    cache = { ...DEFAULTS };
-  }
+  cache = { ...DEFAULTS, ...stored() };
   return cache;
 }
 
 export function setPref(key, value) {
   prefs()[key] = value;
   try {
-    localStorage.setItem(KEY, JSON.stringify(cache));
+    // Write only this key over what is stored, so a change made in another tab since
+    // (custom shortcuts, preferences) isn't put back by this tab's older copy.
+    localStorage.setItem(KEY, JSON.stringify({ ...stored(), [key]: value }));
   } catch {
     /* private mode or quota: preferences just do not persist */
   }
 }
+
 
 // Theme lives under its own key so index.html can apply it before first paint.
 const THEME_KEY = 'video-studio:theme';
@@ -59,6 +68,8 @@ export function applyTheme(theme = getTheme()) {
   const meta = document.querySelectorAll('meta[name="theme-color"]');
   const color = resolvedTheme(theme) === 'dark' ? '#121212' : '#f4f4f5';
   meta.forEach((m) => m.setAttribute('content', color));
+  // puter.js's <puter-user-menu> (see user-menu.js) follows an explicit Light or Dark; System leaves it to the OS.
+  document.querySelectorAll('puter-user-menu').forEach((m) => (theme === 'light' || theme === 'dark' ? m.setAttribute('theme', theme) : m.removeAttribute('theme')));
   listeners.forEach((fn) => fn(resolvedTheme(theme)));
 }
 
@@ -79,3 +90,12 @@ export function onThemeChange(fn) {
 media?.addEventListener?.('change', () => {
   if (getTheme() === 'system') applyTheme('system');
 });
+
+// Another tab changed preferences or the theme: read the preferences again next time, and
+// switch to the new theme here too.
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (e) => {
+    if (e.key === KEY || e.key === null) cache = null;
+    if (e.key === THEME_KEY || e.key === null) applyTheme();
+  });
+}

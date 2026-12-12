@@ -67,13 +67,19 @@ export function coerce(p, v) {
   const min = p.min ?? -Infinity;
   const max = p.max ?? Infinity;
   n = Math.min(max, Math.max(min, n));
-  return roundToStep(n, p.step, Number.isFinite(min) ? min : 0);
+  // `sig`: kept to that many significant digits instead of snapping to the step
+  // (a Q of 0.7071); the step still sets how far keys and drags move it.
+  if (p.sig) return Math.min(max, Math.max(min, Number(n.toPrecision(p.sig))));
+  // Rounding to the step can leave the range when min is not a whole step (0.1 ms in 1 ms steps).
+  return Math.min(max, Math.max(min, roundToStep(n, p.step, Number.isFinite(min) ? min : 0)));
 }
 
 /** Full, valid values for a definition from partial (or stale) values. Unknown keys are dropped. */
 export function normalizeValues(def, values = {}) {
   const out = {};
-  for (const p of def.params) out[p.id] = coerce(p, values?.[p.id] !== undefined ? values[p.id] : p.default);
+  // `missing(values)` lets a parameter added later choose its value for
+  // settings saved before it existed (undefined: the default).
+  for (const p of def.params) out[p.id] = coerce(p, values?.[p.id] !== undefined ? values[p.id] : (p.missing?.(values || {}) ?? p.default));
   return out;
 }
 
@@ -129,7 +135,8 @@ export function formatValue(p, v) {
   }
   if (unit === 'ms' && Math.abs(v) >= 1000 && !p.keepUnit) return `${(v / 1000).toFixed(2)} s`;
   if (unit === ':1') return `${v.toFixed(d)}:1`;
-  const text = isLog(p) && !p.step ? String(Number(v.toPrecision(3))) : v.toFixed(d);
+  const sig = p.sig || (isLog(p) && !p.step ? 3 : 0);
+  const text = sig ? String(Number(v.toPrecision(sig))) : v.toFixed(d);
   return unit ? `${text} ${unit}` : text;
 }
 
@@ -146,6 +153,19 @@ export function parseValue(p, text) {
   else if (unit === 'ms' && suffix === 's') v *= 1000;
   else if (unit === 's' && suffix === 'ms') v /= 1000;
   return v;
+}
+
+/**
+ * Text a value field starts with when clicked to type: the display text when
+ * it reads back as the value (to its step), else the exact value in the
+ * param's unit (kHz and seconds round, so committing the field unchanged
+ * changed the value).
+ */
+export function editValueText(p, v) {
+  const [n, u] = formatParts(p, v);
+  const text = !u || u === (p.unit || '') ? n : `${n} ${u}`;
+  if (!Number.isFinite(v) || parseValue(p, text) === roundToStep(v, p.step, p.min ?? 0)) return text;
+  return String(Number(v.toPrecision(12)));
 }
 
 // --------------------------------------------------------- linked params

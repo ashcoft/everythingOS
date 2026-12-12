@@ -4,6 +4,7 @@ import { escapeXML } from '../../model/assets';
 import { layerLock } from '../../model/locks';
 import { svg } from '../../app/icons';
 import { formDialog } from '../../ui/dialog';
+import { keepFocus } from '../../ui/keep-focus';
 import {
   defaultBevel, defaultColorOverlay, defaultDropShadow, defaultInnerGlow, defaultInnerShadow, defaultOuterGlow, defaultSatin, defaultStroke,
   type BevelFx, type GlowFx, type GradientOverlayFx, type LayerStyle, type PatternOverlayFx, type SatinFx, type ShadowFx, type StrokeFx,
@@ -93,7 +94,7 @@ export async function openStyleDialog(e: Editor, start?: string) {
   const dialog = document.createElement('dialog');
   dialog.className = 'layer-style-dialog';
   dialog.setAttribute('aria-label', 'Layer Style');
-  dialog.innerHTML = `<form method="dialog"><h2>Layer Style</h2><div class="ls-body"><nav class="ls-list" aria-label="Effects"></nav><div class="ls-panel"><h3 class="ls-title"></h3><div class="ls-fields"></div></div></div><footer class="ls-side dialog-footer"><img class="ls-thumb" alt="Style sample" width="72" height="72" hidden><button type="button" data-new-style>New Style…</button><label class="fx-check"><input type="checkbox" data-preview checked>Preview</label><button type="button" data-cancel>Cancel</button><button type="submit" class="primary" data-ok>OK</button></footer></form>`;
+  dialog.innerHTML = `<form method="dialog" novalidate><h2>Layer Style</h2><div class="ls-body"><nav class="ls-list" aria-label="Effects"></nav><div class="ls-panel"><h3 class="ls-title"></h3><div class="ls-fields"></div></div></div><footer class="ls-side dialog-footer"><img class="ls-thumb" alt="Style sample" width="72" height="72" hidden><button type="button" data-new-style>New Style…</button><label class="fx-check"><input type="checkbox" data-preview checked>Preview</label><button type="button" data-cancel>Cancel</button><button type="submit" class="primary" data-ok>OK</button></footer></form>`;
   e.root.append(dialog);
   const list = dialog.querySelector<HTMLElement>('.ls-list')!;
   const title = dialog.querySelector<HTMLElement>('.ls-title')!;
@@ -124,7 +125,14 @@ export async function openStyleDialog(e: Editor, start?: string) {
       thumb.onload = () => (thumb.hidden = false);
     });
   };
+  // The list is rebuilt on every choice; the keyboard focus stays on the
+  // control used (or the chosen effect), not on the page behind the dialog.
   const renderList = () => {
+    // A control that went away (a deleted effect's buttons) hands the focus
+    // to the chosen effect.
+    keepFocus(list, buildList, () => list.querySelector<HTMLElement>('.ls-item.active .ls-name'));
+  };
+  const buildList = () => {
     const row = (key: string, label: string, opts: { index?: number; sub?: boolean; multi?: boolean } = {}) => {
       const s: Section = key === 'blending' ? { key: 'blending' } : opts.index !== undefined ? { key: key as Multi, index: opts.index } : ({ key } as Section);
       const fx = fxOf(s);

@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
-import { PDFDocument, degrees } from 'pdf-lib';
+import { PDFDocument, PDFName, degrees } from 'pdf-lib';
 import { readFile } from 'node:fs/promises';
-import { inspectPaths } from '../../src/core/path-edit.js';
+import { inspectPaths, pathColorHex } from '../../src/core/path-edit.js';
 import { inspectImages, imageCorners } from '../../src/core/image-edit.js';
 import { createCanvas } from '@napi-rs/canvas';
 
@@ -130,12 +130,16 @@ test('malformed saved drawings are ignored while valid signatures remain usable'
   expect.soft(errors).toEqual([]);
   await expect(dialog.getByRole('button', { name: /^Use saved signature/ })).toHaveCount(2);
   await dialog.getByRole('button', { name: 'Use saved signature 1', exact: true }).click();
-  await expect(page.getByRole('group', { name: 'Edit drawing' })).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
   expect(inspectPaths(await exported(page), 0)).toHaveLength(1);
   expect(JSON.parse(await stored(page))).toEqual({ items: valid });
   await page.getByRole('button', { name: 'Sign', exact: true }).click();
   await dialog.getByRole('button', { name: 'Use saved signature 2: Ada Lovelace' }).click();
-  await expect(page.getByRole('group', { name: 'Edit shape' })).toBeVisible();
+  // The first signature's settings are still showing: wait for the second to be placed, as
+  // Download is unavailable until it is.
+  await expect(page.locator('.path-target')).toHaveCount(2);
+  await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
+  await expect(page.locator('.editor')).toHaveAttribute('aria-busy', 'false');
   expect(inspectPaths(await exported(page), 0)).toHaveLength(2);
   expect(errors).toEqual([]);
 });
@@ -263,7 +267,7 @@ for (const pointer of ['mouse', 'touch']) {
     expect(bounds[3]).toBeLessThanOrEqual(43);
     await dialog.getByLabel('Remember drawn and typed signatures').check();
     await dialog.getByRole('button', { name: 'Place signature', exact: true }).click();
-    await expect(page.getByRole('group', { name: 'Edit drawing' })).toBeVisible();
+    await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
     const signature = JSON.parse(await stored(page)).items[0];
     expect(signature.strokes).toHaveLength(1);
     expect(signature.strokes[0].at(-1)[0]).toBeCloseTo(150, 0);
@@ -314,7 +318,7 @@ for (const secondaryAction of ['moves', 'lifts']) {
     await touch('touchEnd', []);
     await dialog.getByLabel('Remember drawn and typed signatures').check();
     await dialog.getByRole('button', { name: 'Place signature', exact: true }).click();
-    await expect(page.getByRole('group', { name: 'Edit drawing' })).toBeVisible();
+    await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
     const signature = JSON.parse(await stored(page)).items[0];
     expect(signature.strokes).toHaveLength(2);
     for (const [, y] of signature.strokes[0]) expect(Math.abs(y - 40)).toBeLessThan(2);
@@ -394,7 +398,7 @@ test('resizing the signature pad preserves ink proportions and keeps new strokes
   expect(wide[2]).toBeLessThanOrEqual(original.width);
   expect(wide[3]).toBeLessThanOrEqual(original.height);
   await dialog.getByRole('button', { name: 'Place signature', exact: true }).click();
-  await expect(page.getByRole('group', { name: 'Edit drawing' })).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
   const pdfInk = await canvasInkBounds(page.locator('.paper > canvas').first(), {
     width: 400,
     height: 400,
@@ -536,7 +540,7 @@ test('smoothed signature turns fit inside the PDF placement and saved preview', 
     await page.mouse.move(pad.x + x, pad.y + y);
   await page.mouse.up();
   await dialog.getByRole('button', { name: 'Place signature', exact: true }).click();
-  await expect(page.getByRole('group', { name: 'Edit drawing' })).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
 
   const pdfInk = await canvasInkBounds(page.locator('.paper > canvas').first(), {
     width: 400,
@@ -580,7 +584,7 @@ test('a signature dot is visible while drawing, in saved previews, and in the PD
   });
   expect.soft(dot[3]).toBeGreaterThan(128);
   await dialog.getByRole('button', { name: 'Place signature', exact: true }).click();
-  await expect(page.getByRole('group', { name: 'Edit drawing' })).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
   const pdfDot = await page
     .locator('.paper > canvas')
     .first()
@@ -630,10 +634,13 @@ test('a drawn signature lands in the middle as one smooth stroke, selected and r
   await expect(dialog.getByText('Draw your signature here')).toBeHidden();
   await dialog.getByRole('button', { name: 'Place signature' }).click();
   await expect(page.locator('#toast')).toHaveText('Signature added. Drag to move or resize it.');
-  await expect(page.getByRole('group', { name: 'Edit drawing' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Move selected drawing' })).toBeFocused();
+  // A placed signature is named one, not a drawing.
+  await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Move selected signature' })).toBeFocused();
+  await expect(page.locator('.properties-heading h2')).toHaveText('Signature');
+  await expect(page.getByRole('button', { name: 'Delete signature' })).toBeVisible();
   const [path] = inspectPaths(await exported(page), 0);
-  expect(path).toMatchObject({ kind: 'drawing', stroked: true, filled: false });
+  expect(path).toMatchObject({ kind: 'signature', stroked: true, filled: false });
   expect((path.svg.match(/M /g) || []).length).toBe(2);
   expect(path.svg).toContain('C');
   // About a third of the page across, centered.
@@ -718,7 +725,7 @@ for (const name of ['John J', 'josephine johnson', 'Jacqueline Johnson J'])
     };
     await check(dialog.getByLabel('Typed signature preview'), 6);
     await dialog.getByRole('button', { name: 'Place signature', exact: true }).click();
-    await expect(page.getByRole('group', { name: 'Edit shape' })).toBeVisible();
+    await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
     await page.getByRole('button', { name: 'Sign', exact: true }).click();
     await check(
       dialog.getByRole('button', { name: `Use saved signature 1: ${name}` }).locator('canvas'),
@@ -893,9 +900,9 @@ test('a typed signature uses the script font, can be remembered, and comes back 
   await dialog.getByLabel('Signature text').fill('Ada Lovelace');
   await dialog.getByLabel('Remember drawn and typed signatures').check();
   await dialog.getByRole('button', { name: 'Place signature' }).click();
-  await expect(page.getByRole('group', { name: 'Edit shape' })).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
   const [path] = inspectPaths(await exported(page), 0);
-  expect(path).toMatchObject({ kind: 'shape', filled: true, stroked: false });
+  expect(path).toMatchObject({ kind: 'signature', filled: true, stroked: false });
   expect(path.svg).toContain('Z');
   expect(JSON.parse(await stored(page))).toEqual({
     items: [{ type: 'type', text: 'Ada Lovelace' }],
@@ -907,7 +914,7 @@ test('a typed signature uses the script font, can be remembered, and comes back 
   await expect(saved).toBeVisible();
   await expect(dialog.getByLabel('Remember drawn and typed signatures')).toBeChecked();
   await saved.click();
-  await expect(page.getByRole('group', { name: 'Edit shape' })).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
   expect(inspectPaths(await exported(page), 0)).toHaveLength(1);
   // Deleting the last saved signature also clears the device copy.
   await page.getByRole('button', { name: 'Sign', exact: true }).click();
@@ -944,8 +951,8 @@ for (const failure of ['unsupported character', 'font download'])
     failFont = false;
     await dialog.getByLabel('Signature text').fill('Ada Lovelace');
     await dialog.getByRole('button', { name: 'Place signature', exact: true }).click();
-    await expect(page.getByRole('group', { name: 'Edit shape' })).toBeVisible();
-    await expect(page.getByLabel('Shape fill color', { exact: true })).toHaveValue('#2255aa');
+    await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
+    await expect(page.getByLabel('Signature fill color', { exact: true })).toHaveValue('#2255aa');
     expect(inspectPaths(await exported(page), 0)).toHaveLength(1);
     expect(JSON.parse(await stored(page))).toEqual({
       items: [{ type: 'type', text: 'Ada Lovelace' }],
@@ -977,7 +984,7 @@ test('an older unusable saved signature opens its text for correction', async ({
   await dialog.getByRole('button', { name: 'Delete saved signature 1', exact: true }).click();
   await dialog.getByLabel('Signature text').fill('Ada Lovelace');
   await dialog.getByRole('button', { name: 'Place signature', exact: true }).click();
-  await expect(page.getByRole('group', { name: 'Edit shape' })).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
   expect(inspectPaths(await exported(page), 0)).toHaveLength(1);
   expect(JSON.parse(await stored(page))).toEqual({
     items: [{ type: 'type', text: 'Ada Lovelace' }],
@@ -997,7 +1004,7 @@ for (const initiallyRemembered of [false, true])
     await dialog.getByLabel('Signature text').fill('Ada Lovelace');
     await dialog.getByLabel('Remember drawn and typed signatures').setChecked(initiallyRemembered);
     await dialog.getByRole('button', { name: 'Place signature', exact: true }).click();
-    await expect(page.getByRole('group', { name: 'Edit shape' })).toBeVisible();
+    await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
     expect((await stored(page)) !== null).toBe(initiallyRemembered);
 
     await page.getByRole('button', { name: 'Sign', exact: true }).click();
@@ -1055,9 +1062,9 @@ test('on a rotated page the signature reads upright on screen', async ({ page })
     .getByRole('dialog', { name: 'Add signature' })
     .getByRole('button', { name: 'Place signature' })
     .click();
-  await expect(page.getByRole('group', { name: 'Edit drawing' })).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
   // The move handle is wider than tall on screen even though the page is turned.
-  const box = await page.getByRole('button', { name: 'Move selected drawing' }).boundingBox();
+  const box = await page.getByRole('button', { name: 'Move selected signature' }).boundingBox();
   expect(box.width).toBeGreaterThan(box.height * 3);
   // In the PDF itself the stroke runs vertically, so that the turned page shows it level.
   const [path] = inspectPaths(await exported(page), 0);
@@ -1275,4 +1282,244 @@ test('the delete button on a saved signature stays legible on its white card in 
   });
   expect(contrast.icon).toBeGreaterThanOrEqual(4.5);
   expect(contrast.ring).toBeGreaterThanOrEqual(3);
+});
+
+test('Enter places a typed signature', async ({ page }) => {
+  await mockPuter(page);
+  await page.goto('/#library');
+  await openPdf(page, await squarePdf());
+  await page.getByRole('button', { name: 'Sign', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Add signature' });
+  await dialog.getByRole('tab', { name: 'Type' }).click();
+  await dialog.getByLabel('Signature text').fill('Ada Lovelace');
+  await page.keyboard.press('Enter');
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
+  expect(inspectPaths(await exported(page), 0)).toHaveLength(1);
+});
+
+test('unticking Remember forgets the device’s signatures even when the dialog is cancelled', async ({
+  page,
+}) => {
+  await mockPuter(page);
+  await page.goto('/#library');
+  await page.evaluate(() =>
+    localStorage.setItem(
+      'pdf-editor:signatures',
+      JSON.stringify({ items: [{ type: 'type', text: 'Ada Lovelace' }] }),
+    ),
+  );
+  await openPdf(page, await squarePdf());
+  const dialog = page.getByRole('dialog', { name: 'Add signature' });
+  const remember = dialog.getByLabel('Remember drawn and typed signatures');
+  // Unticked and ticked again, nothing changes.
+  await page.getByRole('button', { name: 'Sign', exact: true }).click();
+  await remember.uncheck();
+  await remember.check();
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  expect(JSON.parse(await stored(page))).toEqual({
+    items: [{ type: 'type', text: 'Ada Lovelace' }],
+  });
+  await page.getByRole('button', { name: 'Sign', exact: true }).click();
+  await remember.uncheck();
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(await stored(page)).toBeNull();
+  // This session still offers it; the device no longer does.
+  await page.getByRole('button', { name: 'Sign', exact: true }).click();
+  await expect(remember).not.toBeChecked();
+  await expect(dialog.getByRole('button', { name: /Use saved signature 1/ })).toBeVisible();
+});
+
+test('a saved signature’s delete button covers none of its ink', async ({ page }) => {
+  await mockPuter(page);
+  await page.goto('/#library');
+  await page.evaluate(() =>
+    localStorage.setItem(
+      'pdf-editor:signatures',
+      JSON.stringify({
+        items: [
+          { type: 'type', text: 'Ada Lovelace' },
+          {
+            type: 'draw',
+            strokes: [
+              [
+                [0, 0],
+                [50, 30],
+                [100, 0],
+              ],
+            ],
+          },
+        ],
+      }),
+    ),
+  );
+  await openPdf(page, await squarePdf());
+  await page.getByRole('button', { name: 'Sign', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Add signature' });
+  for (const index of [1, 2]) {
+    const remove = await dialog
+      .getByRole('button', { name: `Delete saved signature ${index}`, exact: true })
+      .boundingBox();
+    const thumb = await dialog
+      .locator('.signature-thumb')
+      .nth(index - 1)
+      .boundingBox();
+    // The drawing ends before the button starts.
+    expect(thumb.x + thumb.width).toBeLessThanOrEqual(remove.x + 0.5);
+  }
+});
+
+test('a typed signature takes the color chosen on the Type tab', async ({ page }) => {
+  await mockPuter(page);
+  await page.goto('/#library');
+  await openPdf(page, await squarePdf());
+  await page.getByRole('button', { name: 'Sign', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Add signature' });
+  await dialog.getByRole('tab', { name: 'Type', exact: true }).click();
+  await dialog.getByLabel('Signature text').fill('Ada Lovelace');
+  // The color is there on the Type tab itself, not only beside the drawing pad.
+  const color = dialog.getByRole('tabpanel').getByLabel('Signature color');
+  await expect(color).toBeVisible();
+  await color.fill('#2255aa');
+  await dialog.getByRole('button', { name: 'Place signature', exact: true }).click();
+  await expect(page.getByRole('group', { name: 'Edit signature' })).toBeVisible();
+  const [path] = inspectPaths(await exported(page), 0);
+  expect(pathColorHex(path.state.fill)).toBe('#2255aa');
+  // Back on the Draw tab, the same color sits beside the pad again.
+  await page.getByRole('button', { name: 'Sign', exact: true }).click();
+  await expect(dialog.getByRole('tabpanel').getByLabel('Signature color')).toBeVisible();
+  await expect(dialog.getByLabel('Signature color')).toHaveValue('#111111');
+});
+
+// A busy page or a fast pen hands over several pointer samples in one event. Only the last of
+// each was kept, so a quick zigzag lost most of its turns and came out as a gentle wave.
+test('every sample of a quick stroke is part of the drawn signature', async ({
+  page,
+  browserName,
+}) => {
+  test.skip(browserName !== 'chromium', 'Coalesced pointer samples as Chromium hands them over.');
+  await mockPuter(page);
+  await page.goto('/');
+  await expect(page.locator('.page-caption')).toHaveText('Page 1 of 1');
+  await page.getByRole('button', { name: 'Sign', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Add signature' });
+  const pad = dialog.locator('.signature-pad');
+  const box = await pad.boundingBox();
+  await page.mouse.move(box.x + 20, box.y + box.height / 2);
+  await page.mouse.down();
+  // The page is busy while the pen zigzags 30 times, so the moves arrive together.
+  await page.evaluate(() =>
+    setTimeout(() => {
+      const start = performance.now();
+      while (performance.now() - start < 400);
+    }),
+  );
+  await page.waitForTimeout(20);
+  await Promise.all(
+    Array.from({ length: 30 }, (_, i) =>
+      page.mouse.move(box.x + 20 + (i + 1) * 8, box.y + box.height / 2 + (i % 2 ? 30 : -30)),
+    ),
+  );
+  await page.mouse.up();
+  await dialog.getByRole('button', { name: 'Place signature', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator('.editor')).toHaveAttribute('aria-busy', 'false');
+  const [path] = inspectPaths(await exported(page), 0);
+  // One curve to each sample: all 30 turns are in the signature.
+  expect(path.source.match(/ c\b/g).length).toBeGreaterThanOrEqual(30);
+});
+
+// A photo of a signature went into the PDF at its full size: 12 megapixels, megabytes of file,
+// for a mark a few inches wide. It is kept at 1500 pixels on its longest side, transparency,
+// orientation and all.
+for (const format of ['png', 'jpeg'])
+  test(`a large uploaded ${format} signature is kept at a sensible size`, async ({ page }) => {
+    await mockPuter(page);
+    await page.goto('/');
+    await expect(page.locator('.page-caption')).toHaveText('Page 1 of 1');
+    const canvas = createCanvas(4000, 2000);
+    const context = canvas.getContext('2d');
+    if (format === 'jpeg') {
+      context.fillStyle = '#fff';
+      context.fillRect(0, 0, 4000, 2000);
+    }
+    context.strokeStyle = '#123';
+    context.lineWidth = 40;
+    context.beginPath();
+    context.moveTo(200, 1600);
+    context.bezierCurveTo(1200, 0, 2400, 2000, 3800, 400);
+    context.stroke();
+    let buffer = canvas.toBuffer(format === 'png' ? 'image/png' : 'image/jpeg');
+    if (format === 'jpeg') {
+      // Taken with the phone on its side: EXIF orientation 6 turns it a quarter clockwise.
+      const exif = Buffer.from(
+        'ffe1002245786966000049492a0008000000010012010300010000000600000000000000',
+        'hex',
+      );
+      buffer = Buffer.concat([buffer.subarray(0, 2), exif, buffer.subarray(2)]);
+    }
+    await page.getByRole('button', { name: 'Sign', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add signature' });
+    await dialog.getByRole('tab', { name: 'Upload', exact: true }).click();
+    await dialog
+      .getByLabel('Signature image file')
+      .setInputFiles({ name: `signature.${format}`, mimeType: `image/${format}`, buffer });
+    await expect(dialog.getByLabel('Uploaded signature preview')).toBeVisible();
+    await dialog.getByRole('button', { name: 'Place signature', exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(page.locator('.editor')).toHaveAttribute('aria-busy', 'false');
+    const [image] = inspectImages(await exported(page), 0);
+    const width = image.object.dict.lookup(PDFName.of('Width')).asNumber(),
+      height = image.object.dict.lookup(PDFName.of('Height')).asNumber();
+    // Upright as the photo is seen: the sideways photo is taller than wide.
+    expect([width, height]).toEqual(format === 'png' ? [1500, 750] : [750, 1500]);
+    const size = [
+      Math.hypot(image.transform[0], image.transform[1]),
+      Math.hypot(image.transform[2], image.transform[3]),
+    ];
+    expect(size[0] > size[1]).toBe(format === 'png');
+    // The transparent background stays transparent.
+    expect(!!image.object.dict.lookup(PDFName.of('SMask'))).toBe(format === 'png');
+  });
+
+// Eight signatures are remembered on the device; within a session the list grew past them, so
+// it showed a ninth that was gone after a reload.
+test('the saved signatures listed are the ones a reload remembers', async ({ page }) => {
+  const names = Array.from({ length: 8 }, (_, i) => `Name ${i + 1}`);
+  await page.addInitScript(
+    (items) => {
+      if (!sessionStorage.getItem('seeded')) {
+        sessionStorage.setItem('seeded', '1');
+        localStorage.setItem('pdf-editor:signatures', JSON.stringify({ items }));
+      }
+    },
+    names.map((text) => ({ type: 'type', text })),
+  );
+  await mockPuter(page);
+  await page.goto('/');
+  await expect(page.locator('.page-caption')).toHaveText('Page 1 of 1');
+  await page.getByRole('button', { name: 'Sign', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Add signature' });
+  const saved = dialog.getByRole('button', { name: /^Use saved signature/ });
+  await expect(saved).toHaveCount(8);
+  await dialog.getByRole('tab', { name: 'Type', exact: true }).click();
+  await dialog.getByLabel('Signature text', { exact: true }).fill('Name 9');
+  await dialog.getByRole('button', { name: 'Place signature', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator('.editor')).toHaveAttribute('aria-busy', 'false');
+  const listed = async () => {
+    await page.getByRole('button', { name: 'Sign', exact: true }).click();
+    await expect(dialog).toBeVisible();
+    const labels = await saved.evaluateAll((buttons) =>
+      buttons.map((b) => b.getAttribute('aria-label').replace(/^Use saved signature \d+: /, '')),
+    );
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    return labels;
+  };
+  const expected = [...names.slice(1), 'Name 9'];
+  expect(await listed()).toEqual(expected);
+  await page.reload();
+  await expect(page.locator('.page-caption')).toHaveText('Page 1 of 1');
+  expect(await listed()).toEqual(expected);
 });

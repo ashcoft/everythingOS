@@ -23,7 +23,7 @@
  */
 import { PRINT_DEFAULTS, normalizePrint } from './print-settings.js';
 import { exportSVG } from './svg-export.js';
-import { printView } from './print.js';
+import { printView, setPrintSvg } from './print.js';
 import { renderRegion } from './raster.js';
 import { colorSettings, INK_NAMES, PROCESS_INKS } from '../prepress/color-management.js';
 import { spotInks, inkUsage, plateView } from '../prepress/separations.js';
@@ -222,7 +222,7 @@ export async function buildPrintOutput(app, editor, pages, st, { outlines = null
           if (url) urls.push(url);
           art = { url };
         } else {
-          art = { svg: exportSVG(printView(doc, st.layers), { rect: t.rect, responsive: true, minify: true, precision: 3, textMode: outlines ? 'outlines' : 'text', outlines, writeIds: false, idPrefix: `p${i}t${k}-` }) };
+          art = { svg: exportSVG(printView(doc, st.layers), { rect: t.rect, responsive: true, minify: true, precision: 3, textMode: outlines ? 'outlines' : 'text', outlines, writeIds: false, scripts: false, idPrefix: `p${i}t${k}-` }) };
         }
         cache.set(key, art);
         onProgress?.(++done);
@@ -230,12 +230,20 @@ export async function buildPrintOutput(app, editor, pages, st, { outlines = null
       const w = num(t.rect.w * t.s);
       const hh = num(t.rect.h * t.s);
       if (art.url) body += `<image href="${art.url}" x="${num(t.x)}" y="${num(t.y)}" width="${w}" height="${hh}" preserveAspectRatio="none"/>`;
-      else if (art.svg) body += art.svg.replace(/^<\?xml[^>]*>\s*/, '').replace(/^<svg\b/, `<svg x="${num(t.x)}" y="${num(t.y)}" width="${w}" height="${hh}" preserveAspectRatio="none" overflow="hidden"`);
+      else if (art.svg && art.at) {
+        // Copies and further tiles reuse the artwork written on its first page, so the
+        // print DOM does not grow by the whole artwork (embedded images included) per sheet.
+        body += `<use href="#${art.id}" x="${num(t.x - art.at.x)}" y="${num(t.y - art.at.y)}" width="${w}" height="${hh}"/>`;
+      } else if (art.svg) {
+        art.id = `vs-print-art-${cache.size}-${k}-${i}`;
+        art.at = { x: t.x, y: t.y };
+        body += art.svg.replace(/^<\?xml[^>]*>\s*/, '').replace(/^<svg\b/, `<svg id="${art.id}" x="${num(t.x)}" y="${num(t.y)}" width="${w}" height="${hh}" preserveAspectRatio="none" overflow="hidden"`);
+      }
     }
     const art = proof ? `<defs><filter id="pp-out-${i}" color-interpolation-filters="sRGB" x="0" y="0" width="100%" height="100%">${proof}</filter></defs><g filter="url(#pp-out-${i})">${body}</g>` : body;
     const mirror = st.emulsion === 'down' ? ` transform="translate(${num(p.w)} 0) scale(-1 1)"` : '';
     const content = `<g${mirror}>${art}${marksMarkup(p.marks || [], plate.name)}</g>`;
-    el.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="${num(p.w)}pt" height="${num(p.h)}pt" viewBox="0 0 ${num(p.w)} ${num(p.h)}">${content}</svg>`;
+    setPrintSvg(el, `<svg xmlns="http://www.w3.org/2000/svg" width="${num(p.w)}pt" height="${num(p.h)}pt" viewBox="0 0 ${num(p.w)} ${num(p.h)}">${content}</svg>`);
     const filters = [];
     if (st.mode === 'composite' && st.color === 'gray') filters.push('grayscale(1)');
     if (st.image === 'negative') filters.push('invert(1)');

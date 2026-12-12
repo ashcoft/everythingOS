@@ -4,21 +4,29 @@
 import { UserError } from '../lib/errors.js';
 import { nodeBounds, rectsIntersect } from '../model/geometry.js';
 
-/** Top-level selectable objects (direct children of unlocked, visible layers). */
+/** Top-level selectable objects (children of unlocked, visible layers and sublayers, never the layers themselves). */
 export function selectableTargets(editor) {
   const { doc } = editor;
   const out = [];
   const root = editor.isolation ? [editor.isolation] : doc.root.children;
   // An isolated single object (path, text...) is the only target.
   const iso = editor.isolation && doc.get(editor.isolation);
-  if (iso && (!iso.children || iso.type === 'compound')) return iso.hidden || iso.locked ? [] : [iso.id];
-  for (const lid of root) {
-    const layer = doc.get(lid);
-    if (!layer || layer.hidden || layer.locked) continue;
-    for (const id of layer.children) {
-      const n = doc.get(id);
-      if (n && !n.hidden && !n.locked) out.push(id);
-    }
+  // Nothing inside an isolated object that was hidden or locked meanwhile (itself or a layer around it).
+  if (iso && (doc.isHidden(iso.id) || doc.isLocked(iso.id))) return [];
+  if (iso && (!iso.children || iso.type === 'compound')) return [iso.id];
+  for (const lid of root) layerObjects(doc, lid, out);
+  return out;
+}
+
+/** Selectable top-level objects of a layer and its visible, unlocked sublayers (appended to `out`). */
+export function layerObjects(doc, layerId, out = []) {
+  const layer = doc.get(layerId);
+  if (!layer || layer.hidden || layer.locked) return out;
+  for (const id of layer.children) {
+    const n = doc.get(id);
+    if (!n || n.hidden || n.locked) continue;
+    if (n.type === 'layer') layerObjects(doc, id, out);
+    else out.push(id);
   }
   return out;
 }
@@ -42,11 +50,21 @@ export function selectInverse(editor) {
   editor.select(selectableTargets(editor).filter((id) => !sel.has(id)));
 }
 
+/** Walk editable artwork in the current isolation scope, skipping hidden or locked subtrees. */
+export function walkSelectable(editor, visit) {
+  const { doc } = editor;
+  const root = editor.isolation || 'root';
+  if (!doc.has(root) || doc.isHidden(root) || doc.isLocked(root)) return;
+  doc.walk((n) => {
+    if (n.hidden || n.locked) return false;
+    return visit(n);
+  }, root);
+}
+
 /** All paintable leaves (paths, compounds, text) that are visible and unlocked. */
 function leaves(editor) {
   const out = [];
-  editor.doc.walk((n) => {
-    if (n.hidden || n.locked) return false;
+  walkSelectable(editor, (n) => {
     if (n.type === 'compound') {
       out.push(n);
       return false;
@@ -64,7 +82,17 @@ const brushKey = (n) => {
   return JSON.stringify(rest);
 };
 
-const paintKey = (p) => (p ? JSON.stringify(p.type === 'solid' ? { t: 'solid', c: p.color.toLowerCase() } : { t: p.type, s: p.stops }) : 'none');
+function paintKey(p) {
+  if (!p) return 'none';
+  if (p.type === 'solid') return JSON.stringify({ t: p.type, c: p.color.toLowerCase() });
+  if (p.type === 'pattern') return JSON.stringify({ t: p.type, id: p.id });
+  if (p.type === 'freeform') return JSON.stringify({
+    t: p.type,
+    points: (p.points || []).map(({ x, y, color, opacity = 1, spread = 0 }) => ({ x, y, color: color.toLowerCase(), opacity, spread })),
+    lines: p.mode === 'lines' ? (p.lines || []) : [],
+  });
+  return JSON.stringify({ t: p.type, s: p.stops });
+}
 
 /** Select > Same > ... `what`: fill | stroke | fillStroke | strokeWeight | opacity | blendMode | appearance | shape */
 export function selectSame(editor, what) {
@@ -94,17 +122,19 @@ export function selectObjects(editor, what) {
     return;
   }
   const out = [];
-  doc.walk((n) => {
-    if (n.hidden || n.locked) return false;
+  walkSelectable(editor, (n) => {
     if (what === 'text' && n.type === 'text') out.push(n.id);
-    if (what === 'clipping' && n.type === 'group' && n.clip && n.children.length) out.push(n.children[n.children.length - 1]);
+    if (what === 'clipping' && n.type === 'group' && n.clip && n.children.length) {
+      const mask = doc.get(n.children[n.children.length - 1]);
+      if (mask && !mask.hidden && !mask.locked) out.push(mask.id);
+    }
     if (what === 'stray' && n.type === 'path' && n.anchors.length === 1) out.push(n.id);
     return true;
   });
   editor.select(out);
 }
 
-/** Next object above/below the current one in stacking order (within its parent). */
+/** Next object above/below the current one in stacking order (within its parent), skipping hidden and locked ones and sublayers. */
 export function selectNext(editor, dir) {
   const { doc } = editor;
   const sel = editor.topSelection();
@@ -112,12 +142,21 @@ export function selectNext(editor, dir) {
   const id = dir > 0 ? sel[sel.length - 1] : sel[0];
   const n = doc.get(id);
   const parent = doc.get(n.parent);
-  const i = parent.children.indexOf(id) + dir;
-  const next = parent.children[i];
-  if (next && !doc.get(next)?.locked) editor.select([next]);
+  const kids = parent.children;
+  for (let i = kids.indexOf(id) + dir; i >= 0 && i < kids.length; i += dir) {
+    const next = doc.get(kids[i]);
+    if (next && !doc.isHidden(next.id) && !doc.isLocked(next.id) && editor.inIsolation(next.id) && next.type !== 'layer') {
+      editor.select([next.id]);
+      return;
+    }
+  }
 }
 
 /** Remember and restore selections (Select > Reselect). */
 export function reselect(editor, last) {
-  if (last) editor.select(last.filter((id) => editor.doc.has(id)));
+  if (!last) return [];
+  const { doc } = editor;
+  const ids = last.filter((id) => doc.has(id) && !doc.isHidden(id) && !doc.isLocked(id) && editor.inIsolation(id));
+  editor.select(ids);
+  return ids;
 }

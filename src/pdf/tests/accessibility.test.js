@@ -291,8 +291,10 @@ describe('accessibility check', () => {
     });
     const edited = await reload(tagged);
     const report = checkAccessibility(edited);
+    // The report offers Autotag, which tags just the added content.
     expect(status(report, 'tagged-content')).toMatchObject({
       status: 'failed',
+      fix: 'tags',
     });
     expect(status(report, 'tagged-annotations')).toMatchObject({
       status: 'failed',
@@ -323,6 +325,99 @@ describe('accessibility check', () => {
     const report = checkAccessibility(await PDFDocument.load(session.bytes));
     expect(status(report, 'tagged-content').status).toBe('failed');
     expect(status(report, 'tagged-content').details.map((detail) => detail.page)).toEqual([1]);
+    // The copy lost its MCIDs, so Autotag can tag it.
+    expect(status(report, 'tagged-content').fix).toBe('tags');
+  });
+
+  it('counts marked content its parent-tree entry declares an Artifact as an artifact', async () => {
+    // Word marks decorative shapes /P <</MCID n>> BDC and gives MCID n an Artifact element that
+    // names the document element as its parent, which does not list it.
+    const build = async (detachedRole) => {
+      const doc = await PDFDocument.create();
+      const page = doc.addPage([300, 300]);
+      const context = doc.context;
+      page.node.set(
+        PDFName.of('Contents'),
+        context.register(
+          context.stream(
+            '/Figure <</MCID 0>> BDC 0 0 1 rg 20 200 100 50 re f EMC\n' +
+              '/P <</MCID 1>> BDC 1 0 0 rg 20 20 100 50 re f EMC',
+          ),
+        ),
+      );
+      const rootRef = context.nextRef();
+      const documentRef = context.nextRef();
+      const figure = context.register(
+        context.obj({
+          Type: 'StructElem',
+          S: 'Figure',
+          P: documentRef,
+          Pg: page.ref,
+          Alt: PDFString.of('Blue box'),
+          K: [0],
+        }),
+      );
+      const detached = context.register(
+        context.obj({ Type: 'StructElem', S: detachedRole, P: documentRef, Pg: page.ref, K: 1 }),
+      );
+      context.assign(
+        documentRef,
+        context.obj({ Type: 'StructElem', S: 'Document', P: rootRef, K: [figure] }),
+      );
+      context.assign(
+        rootRef,
+        context.obj({
+          Type: 'StructTreeRoot',
+          K: [documentRef],
+          ParentTree: { Nums: [0, [figure, detached]] },
+          ...(detachedRole === 'Decoration' ? { RoleMap: { Decoration: 'Artifact' } } : {}),
+        }),
+      );
+      doc.catalog.set(PDFName.of('StructTreeRoot'), rootRef);
+      doc.catalog.set(PDFName.of('MarkInfo'), context.obj({ Marked: true }));
+      page.node.set(PDFName.of('StructParents'), PDFNumber.of(0));
+      return reload(doc);
+    };
+    for (const role of ['Artifact', 'Decoration'])
+      expect(status(checkAccessibility(await build(role)), 'tagged-content').status).toBe('passed');
+    // A detached element of real content still leaves its content out of the tree.
+    const doc = await build('P');
+    expect(status(checkAccessibility(doc), 'tagged-content')).toMatchObject({
+      status: 'failed',
+      details: [{ page: 0, text: '1 untagged item' }],
+      fix: 'tags',
+    });
+    // Autotag gives the orphaned mark an element of its own, leaving the content as it was.
+    const before = await doc.save();
+    expect(autotagDocument(doc)).toMatchObject({ adopted: 1, elements: { P: 1 } });
+    const fixed = await reload(doc);
+    expect(status(checkAccessibility(fixed), 'tagged-content').status).toBe('passed');
+    const [a, b] = [await renderAll(before), await renderAll(await fixed.save())];
+    expect(b.pages[0].pixels.equals(a.pages[0].pixels)).toBe(true);
+    expect(readStructure(fixed).elements.map((e) => e.role)).toEqual(['Document', 'Figure', 'P']);
+  });
+
+  it('tags pages merged in with their marks but without their tags', async () => {
+    // A tool that merges PDFs keeps the second file's marked content but drops its tag tree.
+    const doc = await untaggedPdf();
+    autotagDocument(doc);
+    const tagged = await reload(doc);
+    const combined = await reload(tagged);
+    const [copy] = await combined.copyPages(tagged, [0]);
+    copy.node.delete(PDFName.of('StructParents'));
+    copy.node.delete(PDFName.of('Annots'));
+    combined.addPage(copy);
+    const report = checkAccessibility(combined);
+    expect(status(report, 'tagged-content')).toMatchObject({ status: 'failed', fix: 'tags' });
+    expect(status(report, 'tagged-content').details.map((detail) => detail.page)).toEqual([1]);
+    const elements = readStructure(combined).elements.length;
+    const result = autotagDocument(combined);
+    expect(result.adopted).toBeGreaterThan(0);
+    const fixed = await reload(combined);
+    expect(status(checkAccessibility(fixed), 'tagged-content').status).toBe('passed');
+    expect(readStructure(fixed).elements.length).toBe(elements + result.adopted);
+    // Running it again finds nothing left to tag.
+    expect(autotagDocument(fixed)).toBe(false);
   });
 
   it('reports a figure without alternate text and setFigureAltText fixes it', async () => {
@@ -487,6 +582,34 @@ describe('accessibility check', () => {
     expect(outline[0].dest[1].name).toBe('XYZ');
   });
 
+  it('does not add the same bookmarks twice', async () => {
+    const doc = await untaggedPdf({ pages: 2 });
+    autotagDocument(doc);
+    const tagged = await reload(doc);
+    addBookmarksFromHeadings(tagged);
+    const once = await tagged.save();
+    const again = await PDFDocument.load(once, { updateMetadata: false });
+    expect(() => addBookmarksFromHeadings(again)).toThrow(/already has a bookmark/);
+    const { outline } = await renderAll(once);
+    expect(outline.map((item) => item.title)).toEqual(['Annual Report', 'Chapter 2']);
+  });
+
+  it('adds bookmarks only for the headings that have none', async () => {
+    const doc = await untaggedPdf({ pages: 2 });
+    autotagDocument(doc);
+    const tagged = await reload(doc);
+    addBookmarksFromHeadings(tagged);
+    // The second chapter's bookmark is deleted, the first one's stay.
+    const root = tagged.catalog.lookup(PDFName.of('Outlines'));
+    const first = root.lookup(PDFName.of('First'));
+    first.delete(PDFName.of('Next'));
+    root.set(PDFName.of('Last'), root.get(PDFName.of('First')));
+    addBookmarksFromHeadings(tagged);
+    const { outline } = await renderAll(await tagged.save());
+    expect(outline.map((item) => item.title)).toEqual(['Annual Report', 'Chapter 2']);
+    expect(outline[0].items.map((item) => item.title)).toEqual(['Overview', 'Details']);
+  });
+
   it('refuses bookmarks without headings', async () => {
     const doc = await taggedPdf([['P']]);
     expect(() => addBookmarksFromHeadings(doc)).toThrow(/no tagged headings/);
@@ -574,6 +697,17 @@ describe('accessibility check', () => {
       status: 'failed',
       fix: 'protection',
     });
+  });
+
+  it('keeps the language a PDF declares when autotagging', async () => {
+    const doc = await untaggedPdf();
+    setLanguage(doc, 'fr-CA');
+    // The editor offers the device's language for a PDF that declares none.
+    autotagDocument(doc, { lang: 'en-US' });
+    expect(doc.catalog.lookup(PDFName.of('Lang')).decodeText()).toBe('fr-CA');
+    const untagged = await untaggedPdf();
+    autotagDocument(untagged, { lang: 'en-US' });
+    expect(untagged.catalog.lookup(PDFName.of('Lang')).decodeText()).toBe('en-US');
   });
 
   it('validates title and language and keeps fixes idempotent', async () => {

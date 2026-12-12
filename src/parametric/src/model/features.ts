@@ -1,10 +1,11 @@
 // Feature factories, display names and parameter metadata.
 
 import type {
-  ChamferFeature, CircularPatternFeature, DraftFeature, ExtrudeFeature, Feature, FeatureType, FilletFeature, HoleFeature,
+  AxisRef, ChamferFeature, CircularPatternFeature, DraftFeature, ExtrudeFeature, Feature, FeatureType, FilletFeature, HoleFeature,
   Id, LinearPatternFeature, LoftFeature, MirrorFeature, PartDocument, PlaneFeature, PlaneRef, RevolveFeature, ShellFeature,
   SketchFeature, SweepFeature,
 } from './types';
+import { SURFACE_BASE_NAMES, SURFACE_LABELS, SURFACE_PARAM_FIELDS, isSurfaceFeature, surfaceIcon, surfaceRefs, surfaceSketches } from './surfaces';
 
 export type ParamKind = 'length' | 'angle' | 'count';
 
@@ -43,7 +44,80 @@ export const PARAM_FIELDS: Partial<Record<FeatureType, { path: string; kind: Par
   ],
   plane: [{ path: 'offset', kind: 'length', label: 'Offset' }],
   draft: [{ path: 'angle', kind: 'angle', label: 'Draft angle' }],
+  ...SURFACE_PARAM_FIELDS,
+  baseFlange: [
+    { path: 'sm.thickness', kind: 'length', label: 'Thickness' },
+    { path: 'sm.radius', kind: 'length', label: 'Bend radius' },
+    { path: 'sm.allowanceValue', kind: 'length', label: 'Bend allowance' },
+    { path: 'depth', kind: 'length', label: 'Depth' },
+  ],
+  edgeFlange: [
+    { path: 'length', kind: 'length', label: 'Flange length' },
+    { path: 'angle', kind: 'angle', label: 'Angle' },
+    { path: 'offset1', kind: 'length', label: 'Offset 1' },
+    { path: 'offset2', kind: 'length', label: 'Offset 2' },
+  ],
+  sketchedBend: [{ path: 'angle', kind: 'angle', label: 'Angle' }],
+  hem: [
+    { path: 'length', kind: 'length', label: 'Length' },
+    { path: 'gap', kind: 'length', label: 'Gap' },
+  ],
+  structuralMember: [
+    { path: 'rotation', kind: 'angle', label: 'Rotation angle' },
+    { path: 'gap', kind: 'length', label: 'Gap' },
+    { path: 'gap2', kind: 'length', label: 'Gap between groups' },
+  ],
+  trimExtend: [{ path: 'gap', kind: 'length', label: 'Gap' }],
+  endCap: [
+    { path: 'thickness', kind: 'length', label: 'Thickness' },
+    { path: 'offset', kind: 'length', label: 'Offset' },
+  ],
+  gusset: [
+    { path: 'd1', kind: 'length', label: 'Distance 1' },
+    { path: 'd2', kind: 'length', label: 'Distance 2' },
+    { path: 'd3', kind: 'length', label: 'Distance 3' },
+    { path: 'thickness', kind: 'length', label: 'Thickness' },
+    { path: 'chamfer', kind: 'length', label: 'Chamfer distance' },
+  ],
+  weldBead: [{ path: 'size', kind: 'length', label: 'Bead size' }],
 };
+
+/**
+ * Whether a feature uses a parameter in its current mode (the property panel
+ * hides the ones it does not). A value it does not use, such as Distance 2 of
+ * an equal-distance chamfer, cannot fail it, whatever its expression says.
+ */
+export function paramActive(f: Feature, path: string): boolean {
+  switch (f.type) {
+    case 'extrude':
+      if (path === 'depth') return f.end !== 'throughAll';
+      if (path === 'dir2.depth') return !!f.dir2 && f.end !== 'midPlane' && f.dir2.end !== 'throughAll';
+      // As the panel shows it: an equation ("=Angle") or a positive number turns the draft on.
+      if (path === 'draft') return String(f.draft).trim().startsWith('=') || Number(f.draft) > 0;
+      return true;
+    case 'chamfer':
+      if (path === 'distance2') return f.mode === 'twoDistance';
+      if (path === 'angle') return f.mode === 'distanceAngle';
+      return true;
+    case 'hole':
+      if (path === 'depth') return f.end !== 'throughAll';
+      if (path === 'cbDiameter' || path === 'cbDepth') return f.kind === 'counterbore';
+      if (path === 'csDiameter' || path === 'csAngle') return f.kind === 'countersink';
+      return true;
+    case 'linearPattern':
+      return !path.startsWith('dir2.') || !!f.dir2;
+    case 'baseFlange':
+      return path !== 'sm.allowanceValue' || f.sm.allowance !== 'kFactor';
+    case 'hem':
+      return path !== 'gap' || f.kind === 'open';
+    case 'structuralMember':
+      return path !== 'gap2' || f.trimGroups;
+    case 'gusset':
+      return path !== 'd3' || f.shape === 'polygonal';
+    default:
+      return true;
+  }
+}
 
 const BASE_NAMES: Record<FeatureType, string> = {
   sketch: 'Sketch',
@@ -61,6 +135,16 @@ const BASE_NAMES: Record<FeatureType, string> = {
   sweep: 'Sweep',
   draft: 'Draft',
   import: 'Imported',
+  ...SURFACE_BASE_NAMES,
+  baseFlange: 'Base-Flange',
+  edgeFlange: 'Edge-Flange',
+  sketchedBend: 'Sketched Bend',
+  hem: 'Hem',
+  structuralMember: 'Structural Member',
+  trimExtend: 'Trim/Extend',
+  endCap: 'End Cap',
+  gusset: 'Gusset',
+  weldBead: 'Fillet Bead',
 };
 
 export const FEATURE_LABELS: Record<FeatureType, string> = {
@@ -79,9 +163,20 @@ export const FEATURE_LABELS: Record<FeatureType, string> = {
   sweep: 'Sweep',
   draft: 'Draft',
   import: 'Imported Body',
+  ...SURFACE_LABELS,
+  baseFlange: 'Base Flange/Tab',
+  edgeFlange: 'Edge Flange',
+  sketchedBend: 'Sketched Bend',
+  hem: 'Hem',
+  structuralMember: 'Structural Member',
+  trimExtend: 'Trim/Extend',
+  endCap: 'End Cap',
+  gusset: 'Gusset',
+  weldBead: 'Fillet Bead',
 };
 
 export function featureIcon(f: Feature): string {
+  if (isSurfaceFeature(f)) return surfaceIcon(f);
   switch (f.type) {
     case 'sketch': return 'sketchFeature';
     case 'extrude': return f.cut ? 'extrudeCut' : 'extrude';
@@ -149,10 +244,13 @@ export const newDraft = (id: Id, name: string): DraftFeature => ({ id, name, typ
 
 /** Features that consume a sketch (the sketch is shown nested under them). */
 export function consumedSketches(f: Feature): Id[] {
+  if (isSurfaceFeature(f)) return surfaceSketches(f);
   switch (f.type) {
     case 'extrude':
     case 'revolve':
     case 'hole':
+    case 'baseFlange':
+    case 'sketchedBend':
       return [f.sketch];
     case 'loft':
       return f.profiles;
@@ -163,18 +261,61 @@ export function consumedSketches(f: Feature): Id[] {
   }
 }
 
+/**
+ * Ids of the features that created a named face or edge. Face names start
+ * with the creating feature ("f3:cap1"), patterned and mirrored copies add
+ * "@<pattern>.<n>", and edge names join the names of their faces with "|".
+ */
+export function refFeatureIds(name: string): Id[] {
+  const out: Id[] = [];
+  for (const part of name.split('|')) {
+    const [base, ...copies] = part.replace(/#\d+$/, '').split('@');
+    const i = base.indexOf(':');
+    if (i > 0) out.push(base.slice(0, i));
+    for (const c of copies) { const id = c.split('.')[0]; if (id) out.push(id); }
+  }
+  return out;
+}
+
 /** Ids of features a feature depends on (for delete warnings and ordering). */
 export function dependencies(f: Feature): Id[] {
   const out = new Set<Id>(consumedSketches(f));
-  const visitPlane = (p: PlaneRef | null | undefined) => { if (p?.kind === 'feature') out.add(p.id); };
-  if (f.type === 'sketch') visitPlane(f.plane);
+  const visitName = (name: string) => { for (const id of refFeatureIds(name)) if (id !== f.id) out.add(id); };
+  const visitPlane = (p: PlaneRef | null | undefined) => {
+    if (p?.kind === 'feature') out.add(p.id);
+    else if (p?.kind === 'face') visitName(p.face.name);
+  };
+  const visitAxis = (a: AxisRef | null | undefined) => {
+    if (a?.kind === 'sketchLine') out.add(a.sketch);
+    else if (a?.kind === 'edge') visitName(a.edge.name);
+    else if (a?.kind === 'face') visitName(a.face.name);
+  };
+  if (f.type === 'sketch') {
+    visitPlane(f.plane);
+    // Geometry projected from the model depends on the features that made its edges.
+    for (const e of f.entities) {
+      if (e.ext?.kind === 'edge') visitName(e.ext.edge.name);
+      else if (e.ext?.kind === 'vertex') e.ext.edges.forEach((r) => visitName(r.name));
+    }
+  }
   if (f.type === 'plane') visitPlane(f.ref);
   if (f.type === 'mirror') { visitPlane(f.plane); f.seeds.forEach((s) => out.add(s)); }
-  if (f.type === 'draft') visitPlane(f.neutral);
+  if (f.type === 'draft') { visitPlane(f.neutral); f.faces.forEach((r) => visitName(r.name)); }
   if (f.type === 'linearPattern' || f.type === 'circularPattern') f.seeds.forEach((s) => out.add(s));
-  const axis = f.type === 'revolve' ? f.axis : f.type === 'circularPattern' ? f.axis : null;
-  if (axis?.kind === 'sketchLine') out.add(axis.sketch);
-  if (f.type === 'linearPattern') for (const d of [f.dir1, f.dir2]) if (d?.ref?.kind === 'sketchLine') out.add(d.ref.sketch);
+  if (f.type === 'revolve' || f.type === 'circularPattern') visitAxis(f.axis);
+  if (f.type === 'linearPattern') for (const d of [f.dir1, f.dir2]) visitAxis(d?.ref);
+  if (f.type === 'fillet' || f.type === 'chamfer') { f.edges.forEach((r) => visitName(r.name)); f.faces.forEach((r) => visitName(r.name)); }
+  if (f.type === 'shell') f.faces.forEach((r) => visitName(r.name));
+  if (isSurfaceFeature(f)) surfaceRefs(f, { name: visitName, plane: visitPlane, axis: visitAxis });
+  if (f.type === 'edgeFlange' || f.type === 'hem') f.edges.forEach((r) => visitName(r.name));
+  // Weldments: the layout sketches of members, the members trimmed and the faces picked.
+  if (f.type === 'structuralMember') for (const g of f.groups) for (const s of g.segments) out.add(s.sketch);
+  if (f.type === 'trimExtend') {
+    for (const m of [...f.members, ...f.boundaryMembers]) if (m.feature !== f.id) out.add(m.feature);
+    f.faces.forEach((r) => visitName(r.name));
+  }
+  if (f.type === 'endCap' || f.type === 'gusset') f.faces.forEach((r) => visitName(r.name));
+  if (f.type === 'weldBead') f.edges.forEach((r) => visitName(r.name));
   return [...out];
 }
 

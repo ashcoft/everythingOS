@@ -6,7 +6,7 @@ import type { Editor } from '../../editor';
 import { findCommand } from '../../app/registry';
 import { svg } from '../../app/icons';
 import { escapeXML } from '../../model/assets';
-import type { GeneratedInfo } from '../../model/document';
+import { insertLayerAt, type GeneratedInfo } from '../../model/document';
 import { newPixelLayer } from '../../model/pixel-layer';
 import { gridFromImage } from '../../model/tiles';
 import { relativeTime } from '../../persistence/versions';
@@ -25,9 +25,12 @@ onGenerationsChange(() => {
   revision++;
 });
 
-async function load() {
+async function load(): Promise<GenerationEntry[]> {
   if (!entries) {
-    const list = await generationStore().list().catch(() => [] as GenerationEntry[]);
+    const requestedRevision = revision;
+    const list = await generationStore().list();
+    // A result added/deleted during the read invalidates its cached snapshot.
+    if (revision !== requestedRevision) return load();
     const next = new Map<string, string>();
     for (const x of list) next.set(x.id, urls.get(x.id) ?? (x.thumb ? URL.createObjectURL(x.thumb) : ''));
     for (const [id, u] of urls) if (!next.has(id) && u) URL.revokeObjectURL(u);
@@ -59,7 +62,7 @@ const shortPrompt = (x: GenerationEntry) => {
 // opens the same dialogs).
 function layerKind(x: GenerationEntry): GeneratedInfo['kind'] {
   const d = dialogOf(x);
-  return d === 'generate' || d === 'edit' || d === 'fill' || d === 'expand' || d === 'upscale' ? d : x.kind === 'restore' ? 'edit' : 'generate';
+  return d === 'generate' || d === 'edit' || d === 'fill' || d === 'expand' || d === 'upscale' || d === 'recompose' || d === 'reflection' || d === 'rotate' ? d : x.kind === 'restore' ? 'edit' : 'generate';
 }
 
 /** Where a stored result goes in a document and how it fills that area: the
@@ -94,7 +97,7 @@ export async function placeGeneration(e: Editor, x: GenerationEntry) {
   e.command('Place Generated Image', (d) => {
     const insert = (layers: typeof d.layers): boolean => {
       const i = layers.findIndex((y) => y.id === anchor);
-      if (i >= 0) return (layers.splice(i + 1, 0, l), true);
+      if (i >= 0) return (insertLayerAt(layers, i + 1, l), true);
       return layers.some((y) => insert(y.children));
     };
     if (!anchor || !insert(d.layers)) d.layers.push(l);
@@ -194,6 +197,14 @@ export function mountGenerations(e: Editor, el: HTMLElement) {
   });
   el.addEventListener('click', (ev) => {
     const t = ev.target as HTMLElement;
+    const retry = t.closest<HTMLButtonElement>('[data-gen-retry]');
+    if (retry) {
+      retry.disabled = true;
+      retry.textContent = 'Loading…';
+      el.querySelector<HTMLInputElement>('.gen-search')?.focus({ preventScroll: true });
+      draw(e, el, true);
+      return;
+    }
     const act = t.closest<HTMLElement>('[data-gen-act]')?.dataset.genAct;
     const id = t.closest<HTMLElement>('[data-gen]')?.dataset.gen;
     const x = entries?.find((y) => y.id === id);
@@ -217,10 +228,13 @@ function draw(e: Editor, el: HTMLElement, force: boolean) {
     if (body.dataset.key !== key) return;
     const shown = filterGenerations(list, view);
     body.innerHTML = !list.length
-      ? '<p class="gen-empty">No AI results yet. Images made with Generate Image, Edit with Prompt, AI Fill, AI Expand, the AI layer of Upscale, Portrait &amp; Restore and the Assistant are kept here, in this browser.</p>'
+      ? '<p class="gen-empty">No AI results yet. Images made with Generate Image, Edit with Prompt, AI Fill, AI Expand, the AI layer of Upscale, AI Recompose, Remove Reflections, Rotate Object, Portrait &amp; Restore and the Assistant are kept here, in this browser.</p>'
       : shown.length
         ? `<p class="gen-count muted">${shown.length === list.length ? `${list.length} result${list.length === 1 ? '' : 's'}` : `${shown.length} of ${list.length}`}</p><div class="gen-list" role="list">${shown.map(rowHTML).join('')}</div>`
         : '<p class="gen-empty">No results match.</p>';
     void e;
+  }, () => {
+    if (body.dataset.key !== key) return;
+    body.innerHTML = '<p class="gen-empty" role="alert">Could not load Generation History from this browser. Try again.</p><button type="button" class="secondary" data-gen-retry>Retry</button>';
   });
 }

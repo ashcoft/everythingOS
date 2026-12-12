@@ -45,34 +45,61 @@ async function withResolution(blob, dpi) {
 }
 
 /**
- * Render one page to a PNG or JPEG at `dpi`, with its annotations, for saving as a picture.
- * Rejects with an AbortError when `signal` aborts before the picture is ready.
+ * Render one page to a PNG or JPEG at `dpi`, with its annotations unless `annotations` is
+ * false, for saving as a picture. `layers` is an optional PDF.js optional content
+ * configuration (or a promise of one), such as the Layers panel's choices. With `areas`
+ * ([{ x, y, w, h }] in points from the top left of the page as shown), resolves instead to a
+ * picture of each area, cut from one drawing of the page. Rejects with an AbortError when
+ * `signal` aborts before the picture is ready.
  */
 export async function pageImage(
   pdf,
   index,
-  { dpi = 144, type = 'image/png', quality = 0.9, signal } = {},
+  {
+    dpi = 144,
+    type = 'image/png',
+    quality = 0.9,
+    signal,
+    annotations = true,
+    layers,
+    areas,
+    rotation,
+  } = {},
 ) {
   signal?.throwIfAborted();
   const page = await waitFor(() => pdf.getPage(index + 1), signal);
   signal?.throwIfAborted();
-  const natural = page.getViewport({ scale: 1 });
+  // Turned to `rotation` when given, as an export reads a page whose text runs sideways.
+  const turn = rotation == null ? {} : { rotation };
+  const natural = page.getViewport({ scale: 1, ...turn });
   const scale = Math.min(
     dpi / 72,
     8192 / natural.width,
     8192 / natural.height,
     Math.sqrt(16000000 / (natural.width * natural.height)),
   );
-  const viewport = page.getViewport({ scale });
+  // Areas draw only the part of the page that holds them.
+  const bounds = areas?.length
+    ? {
+        x: Math.min(...areas.map((a) => a.x)),
+        y: Math.min(...areas.map((a) => a.y)),
+        x1: Math.max(...areas.map((a) => a.x + a.w)),
+        y1: Math.max(...areas.map((a) => a.y + a.h)),
+      }
+    : null;
+  const viewport = bounds
+    ? page.getViewport({ scale, offsetX: -bounds.x * scale, offsetY: -bounds.y * scale, ...turn })
+    : page.getViewport({ scale, ...turn });
   const canvas = el('canvas', {
-    width: Math.max(1, Math.ceil(viewport.width)),
-    height: Math.max(1, Math.ceil(viewport.height)),
+    width: Math.max(1, Math.ceil(bounds ? (bounds.x1 - bounds.x) * scale : viewport.width)),
+    height: Math.max(1, Math.ceil(bounds ? (bounds.y1 - bounds.y) * scale : viewport.height)),
   });
   try {
     const task = page.render({
       canvasContext: canvas.getContext('2d'),
       viewport,
-      annotationMode: pdfjs.AnnotationMode.ENABLE,
+      annotationMode: annotations ? pdfjs.AnnotationMode.ENABLE : pdfjs.AnnotationMode.DISABLE,
+      optionalContentConfigPromise: layers,
     });
     const abort = () => task.cancel();
     signal?.addEventListener('abort', abort, { once: true });
@@ -94,6 +121,39 @@ export async function pageImage(
       context.fillRect(0, 0, canvas.width, canvas.height);
       context.restore();
     }
+    if (areas) {
+      const pictures = [];
+      for (const { x, y, w, h } of areas) {
+        const part = el('canvas', {
+          width: Math.max(1, Math.ceil(w * scale)),
+          height: Math.max(1, Math.ceil(h * scale)),
+        });
+        try {
+          part
+            .getContext('2d')
+            .drawImage(
+              canvas,
+              (x - bounds.x) * scale,
+              (y - bounds.y) * scale,
+              part.width,
+              part.height,
+              0,
+              0,
+              part.width,
+              part.height,
+            );
+          const blob = await waitFor(
+            () => new Promise((resolve) => part.toBlob(resolve, type, quality)),
+            signal,
+          );
+          signal?.throwIfAborted();
+          pictures.push(blob && (await waitFor(() => withResolution(blob, scale * 72), signal)));
+        } finally {
+          part.width = part.height = 0;
+        }
+      }
+      return pictures;
+    }
     const blob = await waitFor(
       () => new Promise((resolve) => canvas.toBlob(resolve, type, quality)),
       signal,
@@ -105,15 +165,23 @@ export async function pageImage(
     return picture;
   } finally {
     canvas.width = canvas.height = 0;
+    // PDF.js keeps a drawn page's decoded pictures until told otherwise (printing does so by
+    // itself); saving or reading every page of a scan would otherwise hold all of them.
+    page.cleanup();
   }
 }
 
 /**
  * Render the given pages of a PDF.js document to full-sheet images and hand them to the
  * browser's print command, one page per sheet. Resolves once the print dialog has closed;
- * rejects with an AbortError when `signal` aborts during preparation.
+ * rejects with an AbortError when `signal` aborts during preparation. `layers` is an optional
+ * PDF.js optional content configuration (or a promise of one) for the print intent.
  */
-export async function printPages(pdf, indices, { onProgress, signal, maxDpi = Infinity } = {}) {
+export async function printPages(
+  pdf,
+  indices,
+  { onProgress, signal, maxDpi = Infinity, layers } = {},
+) {
   // Sharp text at a typical printer resolution for ordinary documents; very long documents
   // trade some resolution for memory and time.
   const dpi = Math.min(maxDpi, indices.length <= 50 ? 200 : indices.length <= 200 ? 150 : 96);
@@ -149,6 +217,7 @@ export async function printPages(pdf, indices, { onProgress, signal, maxDpi = In
           viewport,
           intent: 'print',
           annotationMode: pdfjs.AnnotationMode.ENABLE,
+          optionalContentConfigPromise: layers,
         });
         const abort = () => task.cancel();
         signal?.addEventListener('abort', abort, { once: true });

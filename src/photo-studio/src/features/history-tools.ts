@@ -1,10 +1,10 @@
 import type { Editor } from '../editor';
 import { registerCommand, registerTool, contributeMenu } from '../app/registry';
-import { strokeTool } from './paint';
+import { brushFor, strokeTool } from './paint';
 import { findLayer, replaceDocument, type PhotoDocument } from '../model/document';
 import { TILE, tileKey } from '../model/tiles';
 import type { PixelTarget } from './pixels';
-import type { PaintTarget } from '../engine/paint';
+import type { PaintMode, PaintTarget } from '../engine/paint';
 import { formDialog } from '../ui/dialog';
 import type { DocumentSession } from '../app/session';
 
@@ -12,6 +12,8 @@ import type { DocumentSession } from '../app/session';
 // the History Brush paints pixels back from the chosen source state.
 export type Snapshot = { id: string; name: string; doc: PhotoDocument };
 const snapshots = new WeakMap<DocumentSession, Snapshot[]>();
+const sources = new WeakMap<DocumentSession, string>();
+export const historySourceId = (e: Editor) => sources.get(e.session);
 export function sessionSnapshots(e: Editor, s: DocumentSession = e.session) {
   let list = snapshots.get(s);
   if (!list) {
@@ -23,18 +25,24 @@ export function sessionSnapshots(e: Editor, s: DocumentSession = e.session) {
   }
   return list;
 }
-/** Source state for the History Brush: a snapshot, or the opened state. */
+/** Source state for the History Brush: a snapshot, or the opened state
+ * (also once history has dropped the steps after it). */
 export function historySourceDoc(e: Editor): PhotoDocument {
-  const id = e.settings.historySource as string | undefined;
+  const id = historySourceId(e);
   const snap = sessionSnapshots(e).find((s) => s.id === id);
   if (snap) return snap.doc;
-  return e.history.oldest;
+  return e.history.opened;
 }
 function historyTarget(e: Editor, target: PixelTarget): PaintTarget | undefined {
   if (target.kind !== 'pixels') {
     e.message('The History Brush paints on pixel layers.');
     return;
   }
+  return historyPaintTarget(e, target, brushFor('history-brush').mode);
+}
+/** Paints the History Brush source state's pixels of the target layer back
+ * (the History Brush, and the Eraser with Erase to History). */
+export function historyPaintTarget(e: Editor, target: PixelTarget & { kind: 'pixels' }, mode: PaintMode): PaintTarget | undefined {
   const src = findLayer(historySourceDoc(e).layers, target.layer.id);
   if (!src?.pixels) {
     e.message('Could not use the history brush because the history state does not contain a corresponding layer.');
@@ -45,7 +53,8 @@ function historyTarget(e: Editor, target: PixelTarget): PaintTarget | undefined 
   return {
     kind: 'color',
     rgb: [0, 0, 0],
-    mode: 'normal',
+    mode,
+    restore: true,
     source: (x, y, out) => {
       const lx = x - grid.x,
         ly = y - grid.y;
@@ -77,6 +86,10 @@ export function installHistoryTools(e: Editor) {
         const list = sessionSnapshots(e);
         const v = await formDialog('New Snapshot', [{ name: 'name', label: 'Name', value: `Snapshot ${list.length + 1}` }], 'OK');
         if (!v) return;
+        // Capture the visible edit only after it reaches the document. Waiting
+        // concurrently also preserves failures handled by the tool's UI.
+        e.transform.apply();
+        await Promise.all([e.modal?.apply(), e.session.waitForEdits()]);
         list.push({ id: crypto.randomUUID(), name: v.name, doc: e.doc });
         e.dock.update();
       },
@@ -85,9 +98,12 @@ export function installHistoryTools(e: Editor) {
       id: 'history.restore-snapshot',
       label: 'Revert to Snapshot',
       hidden: true,
-      run: (e, arg) => {
+      run: async (e, arg) => {
         const snap = sessionSnapshots(e).find((s) => s.id === arg);
         if (!snap) return;
+        // Keep the completed edit in Undo before replacing its document state.
+        e.transform.apply();
+        await Promise.all([e.modal?.apply(), e.session.waitForEdits()]);
         e.command(`Revert to ${snap.name}`, (d) => replaceDocument(d, snap.doc));
       },
     },
@@ -96,7 +112,8 @@ export function installHistoryTools(e: Editor) {
       label: 'Set History Brush Source',
       hidden: true,
       run: (e, arg) => {
-        e.settings.historySource = arg ? String(arg) : undefined;
+        if (arg) sources.set(e.session, String(arg));
+        else sources.delete(e.session);
         e.dock.update();
       },
     },

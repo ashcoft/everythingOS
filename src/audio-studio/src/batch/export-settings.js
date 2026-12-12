@@ -5,9 +5,10 @@
 import { h } from '../lib/dom.js';
 import { icon } from '../ui/icons.js';
 import { openDialog } from '../ui/dialog.js';
-import { FORMATS, getFormat, COMMON_RATES, usesDither } from '../export/formats.js';
+import { getFormat, COMMON_RATES, usesDither } from '../export/formats.js';
+import { availableFormats } from '../export/dialog.js';
 import { DITHER_MODES } from '../audio/quantize.js';
-import { zipStore } from '../lib/zip.js';
+import { zipStore, zipProblem } from '../lib/zip.js';
 import { downloadBlob } from '../storage/files.js';
 import * as puter from '../storage/puter.js';
 import { uniqueName } from './queue.js';
@@ -21,8 +22,9 @@ export function locationText(s) {
 /** Asks for export settings starting from `s`; resolves the new settings fields, or null. */
 export async function exportSettingsDialog(app, s, { title = 'Batch Export Settings', example: exampleName = 'Interview' } = {}) {
   const sdk = Boolean(puter.sdk());
-  const fmtSel = h('select.select', { 'aria-label': 'Format' }, FORMATS.map((f) => h('option', { value: f.id }, f.label)));
-  fmtSel.value = s.format;
+  const formats = await availableFormats();
+  const fmtSel = h('select.select', { 'aria-label': 'Format' }, formats.map((f) => h('option', { value: f.id }, f.label)));
+  fmtSel.value = formats.some((f) => f.id === s.format) ? s.format : 'wav';
   const rateSel = h('select.select', { 'aria-label': 'Sample rate' });
   const chSel = h('select.select', { 'aria-label': 'Channels' }, h('option', { value: 'source' }, 'Same as source'), h('option', { value: '1' }, 'Mono'), h('option', { value: '2' }, 'Stereo'));
   chSel.value = String(s.channels);
@@ -175,7 +177,11 @@ export async function outputWriter(app, s) {
     },
     async finish(zipName) {
       if (zip.length === 1) downloadBlob(zip[0].blob, zip[0].name);
-      else if (zip.length > 1) {
+      else if (zip.length > 1 && zipProblem(zip.map((z) => ({ name: z.name, size: z.blob.size })))) {
+        // Too much for one ZIP: hand the files over one by one rather than lose them.
+        app.notify(`${zipProblem(zip.map((z) => ({ name: z.name, size: z.blob.size })))} The ${zip.length} files are downloaded separately.`);
+        for (const z of zip) downloadBlob(z.blob, z.name);
+      } else if (zip.length > 1) {
         const files = [];
         for (const z of zip) files.push({ name: z.name, data: new Uint8Array(await z.blob.arrayBuffer()) });
         downloadBlob(zipStore(files), zipName);

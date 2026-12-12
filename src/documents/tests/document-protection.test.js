@@ -3,10 +3,10 @@ import { JSDOM } from 'jsdom';
 import { createHash } from 'node:crypto';
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
 import { DocxPackage } from '../src/engine/docx.js';
-import { TextDocument } from '../src/engine/model.js';
+import { TextDocument, paragraph } from '../src/engine/model.js';
 import { StorySession } from '../src/engine/story-session.js';
 import { digest } from '../src/engine/sha.js';
-import { ENCRYPTION_MATRIX, legacyPasswordKey, legacyKeyText, iteratedHash, bytesToBase64, createPasswordVerifier, verifyPassword, permissionRanges, permissionApplies, protectionGuard, ProtectionError, nextPermissionId } from '../src/engine/protection.js';
+import { ENCRYPTION_MATRIX, legacyPasswordKey, legacyKeyText, iteratedHash, iteratedHashYielding, bytesToBase64, createPasswordVerifier, verifyPassword, permissionRanges, permissionApplies, protectionGuard, ProtectionError, nextPermissionId, protectedSignature } from '../src/engine/protection.js';
 import { permissionMarker } from '../src/engine/docx-permissions.js';
 import { addPermissionRange, removePermissionRanges } from '../src/engine/permission-edits.js';
 import { contentControlRanges } from '../src/engine/content-controls.js';
@@ -84,6 +84,18 @@ describe('password verifier (§17.15.1.29)', () => {
     expect(await verifyPassword('anything', { edit: 'readOnly' })).toBe(true);
     expect(await createPasswordVerifier('')).toBeNull();
   });
+
+  // A check ran its 100,000 rounds in one go, and the page did not respond for about half a second.
+  it('gives the page back while checking or setting a password, with the same hashes', async () => {
+    const yielded = async promise => { let turn = false; setTimeout(() => { turn = true; }, 0); const value = await promise; return [turn, value]; };
+    const [setTurn, verifier] = await yielded(createPasswordVerifier('password', { salt: SALT }));
+    expect(setTurn).toBe(true);
+    expect(verifier.hashValue).toBe('4rOTG/MwYlSJ4565z4hrF8V/7lr1APYteXrflsxTHLojytNOf6N6lINftoVjzehQpL6IZBhd3SdxNAqIXd/mAQ==');
+    expect(await yielded(verifyPassword('password', verifier))).toEqual([true, true]);
+    expect(await yielded(verifyPassword('Password', verifier))).toEqual([true, false]);
+    expect(bytesToBase64(await iteratedHashYielding('password', { salt: SALT, legacy: false }))).toBe('x01qKaF9y9cQwPxHrE46zKhOLAHXLgmWjpZRPwqjkl6tpT1Lq9JXlHzPvHxsy/q0gWkWsUumW+mgF2sVqd4VXQ==');
+    expect(await iteratedHashYielding('élan', { salt: SALT, spinCount: 100 }, { chunk: 7 })).toEqual(iteratedHash('élan', { salt: SALT, spinCount: 100 }));
+  });
 });
 
 describe('protected documents', () => {
@@ -108,6 +120,17 @@ describe('protected documents', () => {
     expect(xml).toMatch(/<w:permStart w:id="7" w:ed="ada@example.com"\/>/);
     const again = await open(strToU8Zip(await save(pkg, model)));
     expect(permissionRanges(again.model.paragraphs).map(r => again.model.text.slice(r.start, r.end))).toEqual(['Open wide', 'For Ada']);
+  });
+
+  it('writes a Japanese or Arabic default language to its own w:lang attribute, keeping the Latin default', async () => {
+    const { pkg, model } = await open(protectedDocx());
+    expect(pkg.reviewSettings.defaultLanguage).toBe('en-GB');
+    pkg.reviewSettings = { ...pkg.reviewSettings, defaultLanguage: 'ja-JP' };
+    let styles = strFromU8((await save(pkg, model))['word/styles.xml']);
+    expect(styles).toMatch(/<w:lang w:val="en-GB" w:eastAsia="ja-JP"\/>/);
+    pkg.reviewSettings = { ...pkg.reviewSettings, defaultLanguage: 'ar-SA' };
+    styles = strFromU8((await save(pkg, model))['word/styles.xml']);
+    expect(styles).toMatch(/<w:lang w:val="en-GB" w:bidi="ar-SA"\/>/);
   });
 
   it('writes protection, write protection, proofing flags, markup view, language and style locks', async () => {
@@ -161,6 +184,24 @@ describe('enforcement', () => {
     expect(tryEdit(s, m => { m.select(0, 3); m.setRunFormat({ bold: true }); })).toBe(false);
   });
 
+  it('lets everyone edit only the table columns a range names (colFirst, colLast)', async () => {
+    const cell = (text, before = '', after = '') => `<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr><w:p>${before}<w:r><w:t>${text}</w:t></w:r>${after}</w:p></w:tc>`;
+    // The first column of both rows is open to everyone (§17.13.7.2); the second column stays protected.
+    const body = `<w:p><w:r><w:t>Before</w:t></w:r></w:p><w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>`
+      + `<w:tr>${cell('A1', '<w:permStart w:id="3" w:edGrp="everyone" w:colFirst="0" w:colLast="0"/>')}${cell('B1')}</w:tr>`
+      + `<w:tr>${cell('A2')}${cell('B2', '', '<w:permEnd w:id="3"/>')}</w:tr></w:tbl><w:p><w:r><w:t>After</w:t></w:r></w:p>`;
+    const { pkg, s, model } = await session(null, {}, body);
+    expect(permissionRanges(model.paragraphs, model.tables).map(r => model.text.slice(r.start, r.end))).toEqual(['A1', 'A2']);
+    expect(tryEdit(s, m => { m.select(m.text.indexOf('A1') + 2); m.replace('!'); })).toBe(true);
+    expect(tryEdit(s, m => { m.select(m.text.indexOf('A2')); m.replace('>'); })).toBe(true);
+    // B1 lies between the range's start and end, but not in its columns.
+    expect(tryEdit(s, m => { m.select(m.text.indexOf('B1') + 1); m.replace('x'); })).toBe(false);
+    expect(tryEdit(s, m => { m.select(m.text.indexOf('B2'), m.text.indexOf('B2') + 2); m.replace(''); })).toBe(false);
+    expect(model.text).toBe('Before\nA1!\nB1\n>A2\nB2\nAfter');
+    const xml = strFromU8((await save(pkg, model))['word/document.xml']);
+    expect(xml).toMatch(/<w:permStart w:id="3" w:edGrp="everyone" w:colFirst="0" w:colLast="0"\/>/);
+  });
+
   it('lets a named editor edit their own range, including new paragraphs', async () => {
     const { s, model } = await session(null, { name: 'Ada', email: 'ADA@example.com' });
     expect(permissionApplies({ ed: 'ada@example.com' }, { email: 'ADA@example.com' })).toBe(true);
@@ -192,6 +233,20 @@ describe('enforcement', () => {
     const { s } = await session({ edit: 'none', formatting: true, enforcement: true });
     expect(tryEdit(s, m => { m.select(0); m.replace('Typed '); })).toBe(true);
     expect(tryEdit(s, m => { m.select(0, 5); m.setRunFormat({ italic: true }); })).toBe(false);
+  });
+
+  // Formatting the document already had somewhere passed: with one word bold, Bold worked on any other text.
+  it('refuses direct formatting the document already has elsewhere under a formatting restriction', async () => {
+    const { s, model } = await session({ edit: 'none', formatting: true, enforcement: true });
+    model.select(0, 5); model.setRunFormat({ bold: true }); model.setParagraphFormat({ alignment: 'center' });
+    const plain = model.text.indexOf('\n') + 1;
+    expect(tryEdit(s, m => { m.select(plain, plain + 4); m.setRunFormat({ bold: true }); })).toBe(false);
+    expect(tryEdit(s, m => { m.select(plain); m.setParagraphFormat({ alignment: 'center' }); })).toBe(false);
+    expect(model.paragraphs[1].runs.some(r => r.bold)).toBe(false);
+    // Typing beside formatted text, and clearing formatting, are still allowed.
+    expect(tryEdit(s, m => { m.select(2); m.replace('ab'); })).toBe(true);
+    expect(tryEdit(s, m => { m.select(0, 7); m.clearDirectTextFormatting(); })).toBe(true);
+    expect(model.paragraphs[0].runs.some(r => r.bold)).toBe(false);
   });
 
   it('allows only form fields (content controls) to change under a forms restriction', async () => {
@@ -239,3 +294,22 @@ describe('enforcement', () => {
     expect(nextPermissionId(paragraphs)).toBe('3');
   });
 });
+
+it('checks a keystroke in a long protected document in about the same time however many regions it has', () => {
+  // 4,000 paragraphs; everyone may edit the start of 20, or of 400, of them.
+  const paragraphs = Array.from({ length: 4000 }, (_, i) => paragraph(`Paragraph ${i} of the agreement, which only some may change.`));
+  const regions = count => { const step = paragraphs.length / count; return Array.from({ length: count }, (_, k) => { let at = 0; for (let i = 0; i < k * step; i++) at += paragraphs[i].runs[0].text.length + 1; return { start: at, end: at + 9 }; }); };
+  // The processor time of the protected-content signature a keystroke's check builds twice (median of five).
+  const time = editable => {
+    const times = [];
+    for (let k = 0; k < 5; k++) { const before = process.cpuUsage(); protectedSignature(paragraphs, editable); const used = process.cpuUsage(before); times.push(used.user + used.system); }
+    return times.sort((a, b) => a - b)[2];
+  };
+  const few = regions(20), many = regions(400);
+  time(few); time(many);
+  // Each character was compared with every region: with 400 regions it took about ten times as long.
+  expect(time(many)).toBeLessThan(3 * time(few));
+  // The regions' text is left out of the signature, whichever way it is worked out.
+  expect(protectedSignature(paragraphs, many)).not.toContain('Paragraph 0 of');
+  expect(protectedSignature(paragraphs, many)).toContain('Paragraph 1 of');
+}, 120000);

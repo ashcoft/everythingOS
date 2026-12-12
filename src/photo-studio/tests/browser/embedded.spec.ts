@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { layer, newDocument } from '../../src/model/document';
-import { boot, compositePixel, historyLabels, idle, menu, openProject, run } from './helpers';
+import { readFileSync } from 'node:fs';
+import { boot, compositePixel, historyLabels, idle, menu, openImage, openProject, run } from './helpers';
 
 async function loadFixture(page: Page) {
   const doc = newDocument(320, 240, 'Poster');
@@ -114,4 +115,40 @@ test('a changed contents tab offers to save when closed, and a distortion stays 
   expect(framed).toEqual({ kind: 'image', frame: true });
   await run(page, 'layer.embed-reset');
   expect(await page.evaluate(() => ({ frame: !!window.photoStudio.layer!.embed?.frame, t: window.photoStudio.layer!.transform }))).toMatchObject({ frame: false, t: { width: 80, height: 60, rotation: 0 } });
+});
+
+test('a GPU adapter request that never answers does not leave the editor busy', async ({ page }) => {
+  await boot(page);
+  await loadFixture(page);
+  // The visible canvas already has its compositor; the private one for the
+  // embedded object asks for a new adapter, which hangs on some machines.
+  await page.evaluate(() => {
+    if (navigator.gpu) navigator.gpu.requestAdapter = () => new Promise(() => {});
+  });
+  await page.evaluate(() => void window.photoStudio.runCommand('layer.embed-convert'));
+  await page.waitForFunction(() => !window.photoStudio.busy, null, { timeout: 30_000 });
+  await idle(page);
+  expect(await page.evaluate(() => window.photoStudio.doc.layers.map((l) => l.kind))).toEqual(['solid', 'image']);
+  expect(await compositePixel(page, 70, 60)).toEqual([0, 0, 255, 255]);
+  expect(await compositePixel(page, 25, 35)).toEqual([255, 0, 0, 255]);
+});
+
+test('placed PSD files and projects are recognized by their contents whatever their extension', async ({ page }) => {
+  await boot(page);
+  await openImage(page, 200, 150);
+  const psd = Array.from(readFileSync('tests/fixtures/layer-order.psd'));
+  const placed = await page.evaluate(async (psd) => {
+    const e = window.photoStudio;
+    const { openFile } = await import('/src/features/files/open.ts');
+    const { serialize } = await import('/src/model/serialization.ts');
+    const project = await serialize(e.doc, e.assets);
+    await openFile(e, new File([new Uint8Array(psd)], 'downloaded.png', { type: 'image/png' }), 'downloaded.png', true);
+    await openFile(e, new File([project], 'project-copy.bin'), 'project-copy.bin', true);
+    return e.doc.layers.map((l) => [l.name, l.kind, !!l.embed]);
+  }, psd);
+  expect(placed).toEqual([
+    ['Background', 'pixel', false],
+    ['downloaded', 'image', true],
+    ['project-copy', 'image', true],
+  ]);
 });

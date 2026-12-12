@@ -12,12 +12,13 @@ import { defineBullet, defineNumberFormat, adjustListIndents, defineMultilevelLi
 import { styleUsage, styleRanges, deleteStyle, styleDeletionBlocker, createStyleFromSelection } from '../engine/style-management.js';
 import { similarFormatCondition, similarFormattingRanges } from '../engine/format-inspection.js';
 import { advancedFind as findAdvanced } from '../engine/advanced-search.js';
+import { hiddenRun } from '../engine/hidden-text.js';
 import { directParagraph, directRun } from '../engine/home-editing.js';
 import { PASTE_MODES, pastePayload, availablePasteModes } from '../engine/paste-modes.js';
 import { fragmentHtml } from '../engine/clipboard-fragment.js';
 import { levelFor } from '../engine/numbering.js';
 import { styleDisplayName } from '../lib/style-names.js';
-import { openFontDialog } from './font-dialog.js';
+import { openFontDialog, selectsEastAsianText, selectsComplexScriptText } from './font-dialog.js';
 import { openParagraphDialog } from './paragraph-dialog.js';
 import { openTabsDialog } from './tabs-dialog.js';
 import { openBordersAndShading } from './borders-shading.js';
@@ -68,7 +69,8 @@ export function createFormatArea({ editor, pkg, error, refresh: refreshChrome = 
     engine.finishComposition();
     const [start, end] = engine.model.range;
     const format = seed ? { ...NULL_RUN, ...seed } : engine.model.runCommandFormatting;
-    return track(openFontDialog({ title, format, sample: engine.model.text.slice(start, end), onClose: capture ? null : later,
+    return track(openFontDialog({ title, format, sample: engine.model.text.slice(start, end), onClose: capture ? null : later, eastAsian: selectsEastAsianText(engine.model.text, [start, end]),
+      complexScript: !capture && selectsComplexScriptText(engine.model.text, [start, end], format),
       ligatures: !capture && !!engine.model.styles?.openTypeFeatures,
       textEffects: capture || readOnly() ? null : () => textEffectsDialog(),
       setDefault: capture || readOnly() ? null : async (patch, fail) => {
@@ -82,9 +84,9 @@ export function createFormatArea({ editor, pkg, error, refresh: refreshChrome = 
       },
       apply: async (patch, fail) => {
         if (capture) { capture(patch); return true; }
-        if (patch.fontAscii) {
-          await prepareCanvasFont(patch.fontAscii);
-          if (documentFontAvailable(patch.fontAscii, engine.model.styles.fontAlternatives) !== true) { fail(new Error(`${patch.fontAscii} could not be loaded on this device. Choose another font.`)); return false; }
+        for (const name of new Set([patch.fontAscii, patch.fontEastAsia, patch.fontCs].filter(Boolean))) {
+          await prepareCanvasFont(name);
+          if (documentFontAvailable(name, engine.model.styles.fontAlternatives) !== true) { fail(new Error(`${name} could not be loaded on this device. Choose another font.`)); return false; }
         }
         if (editor() !== engine) return false;
         return engine.execute(() => engine.model.setRunFormat(patch), fail, undefined, true);
@@ -308,7 +310,8 @@ export function createFormatArea({ editor, pkg, error, refresh: refreshChrome = 
     track(openStyleDialog({ current: engine.model.paragraphStyle || '', onClose: later,
       styles: () => { const m = editor()?.model; return m ? Object.values(m.styles.definitions).filter(s => ['paragraph', 'character'].includes(s.type)) : []; },
       describe: id => describeStyle(editor().model.styles, id), usage: () => styleUsage(editor().model),
-      actions: { readOnly, apply: id => { if (!applyStyle(id)) throw new Error('This document is read only.'); return true; }, modify: modifyStyle, create: newStyle, remove: removeStyle } }));
+      actions: { readOnly, apply: id => { if (!applyStyle(id)) throw new Error('This document is read only.'); return true; }, modify: modifyStyle, create: newStyle, remove: removeStyle,
+        canRemove: id => { const m = editor()?.model; return !!m && !styleDeletionBlocker(m, id); } } }));
   }
   function stylesPane(view = 'styles') {
     if (pane.visible && pane.view === view) { pane.close(); refreshChrome(); focus(); return; }
@@ -342,6 +345,24 @@ export function createFormatArea({ editor, pkg, error, refresh: refreshChrome = 
     return stories;
   };
   const storyParagraphs = (engine, path) => engine.session.models?.get(path)?.paragraphs || engine.pageStories.stories[path].paragraphs;
+  function replaceIn(engine, query, text, options, all) {
+    if (options.scope !== 'headers') {
+      if (options.scope !== 'selection' && engine.session.path !== null) engine.editStory(null);
+      return engine.replaceMatches(query, text, options, all);
+    }
+    if (!all) return engine.session.path === null ? 0 : engine.replaceMatches(query, text, options, false);
+    let total = 0;
+    // Every header and footer changed is one undo step, Replace All.
+    engine.transact(() => {
+      for (const story of searchStories(engine)) {
+        const found = findAdvanced(storyParagraphs(engine, story.path), query, { ...options, ...(options.visibleOnly ? { hidden: hiddenRun } : {}) }, { styles: engine.model.styles, numbering: engine.model.numbering });
+        if (!found.length) continue;
+        if (engine.session.path !== story.path) engine.editStory(story.path, story.page);
+        total += engine.replaceMatches(query, text, options, true);
+      }
+    });
+    return total;
+  }
   const findApi = {
     scopes: () => [['headers', 'Headers and footers']],
     // A match without a story is in the body.
@@ -357,7 +378,7 @@ export function createFormatArea({ editor, pkg, error, refresh: refreshChrome = 
       }
       if (options.scope !== 'headers') return engine.session.body.findMatches(query, options);
       const body = engine.session.body || engine.model;
-      return searchStories(engine).flatMap(story => findAdvanced(storyParagraphs(engine, story.path), query, { ...options, within: undefined }, { styles: body.styles, numbering: body.numbering }).map(m => ({ ...m, story })));
+      return searchStories(engine).flatMap(story => findAdvanced(storyParagraphs(engine, story.path), query, { ...options, within: undefined, ...(options.visibleOnly ? { hidden: hiddenRun } : {}) }, { styles: body.styles, numbering: body.numbering }).map(m => ({ ...m, story })));
     },
     select(match) {
       const engine = editor(); if (!engine) return;
@@ -368,23 +389,14 @@ export function createFormatArea({ editor, pkg, error, refresh: refreshChrome = 
     highlight(matches) { const engine = editor(); engine?.setFindHighlights(matches.filter(m => (m.story?.path ?? null) === engine.session.path)); },
     replace(query, text, options, all) {
       const engine = editor(); if (!engine) return 0;
-      if (options.scope !== 'headers') {
-        if (options.scope !== 'selection' && engine.session.path !== null) engine.editStory(null);
-        return engine.replaceMatches(query, text, options, all);
-      }
-      if (!all) return engine.session.path === null ? 0 : engine.replaceMatches(query, text, options, false);
-      let total = 0;
-      for (const story of searchStories(engine)) {
-        const found = findAdvanced(storyParagraphs(engine, story.path), query, options, { styles: engine.model.styles, numbering: engine.model.numbering });
-        if (!found.length) continue;
-        if (engine.session.path !== story.path) engine.editStory(story.path, story.page);
-        total += engine.replaceMatches(query, text, options, true);
-      }
-      return total;
+      // Named in Undo (Edit › Undo Replace All), as a command chosen from a menu is; a refused one leaves no name.
+      commandsRef().noteCommand?.(all ? 'Replace All' : 'Replace');
+      const revision = engine.session.revision;
+      try { return replaceIn(engine, query, text, options, all); } finally { if (engine.session.revision === revision) commandsRef().noteCommand?.(null); }
     },
     chooseFont: (seed, done) => fontDialog({ title: 'Find Font', seed: Object.fromEntries(Object.entries(seed || {}).filter(([k]) => k in NULL_RUN)), capture: patch => done(fontCondition(patch)) }),
     chooseParagraph: (seed, done) => {
-      const nulls = Object.fromEntries(['alignment', 'outlineLevel', 'indentLeft', 'indentRight', 'firstLine', 'spaceBefore', 'spaceAfter', 'lineRule', 'lineSpacing', 'contextualSpacing', 'mirrorIndents', 'widowControl', 'keepNext', 'keepLines', 'pageBreakBefore', 'suppressLineNumbers', 'suppressAutoHyphens'].map(k => [k, null]));
+      const nulls = Object.fromEntries(['alignment', 'outlineLevel', 'indentLeft', 'indentRight', 'firstLine', 'spaceBefore', 'spaceAfter', 'lineRule', 'lineSpacing', 'contextualSpacing', 'mirrorIndents', 'widowControl', 'keepNext', 'keepLines', 'pageBreakBefore', 'suppressLineNumbers', 'suppressAutoHyphens', 'bidi'].map(k => [k, null]));
       track(openParagraphDialog({ format: { ...nulls, ...seed }, unit: unit(), apply: patch => { done(patch); return true; } }));
     },
     styles: () => { const m = editor()?.model; return m ? [...m.paragraphStyles, ...m.characterStyles].filter(s => !s.error).map(s => ({ id: s.id, name: styleDisplayName(s.name), type: m.styles.definitions[s.id]?.type })) : []; },
@@ -435,7 +447,7 @@ export function createFormatArea({ editor, pkg, error, refresh: refreshChrome = 
     const rect = engine.input.getBoundingClientRect(), root = host();
     if (!root || !rect.width && !rect.height) return;
     const bounds = root.getBoundingClientRect();
-    const button = el('button.paste-options-chip', { type: 'button', 'aria-label': 'Pasted text options', title: 'Pasted text options: keep, merge or drop the formatting', 'aria-haspopup': 'menu', onclick: () => openMenu({ anchor: button, label: 'Paste Options', onClose: () => editor()?.focus(), items: pasteModeItems() }) },
+    const button = el('button.paste-options-chip', { type: 'button', 'aria-label': 'Pasted text options', title: 'Pasted text options: keep, merge or drop the formatting (Ctrl)', 'aria-keyshortcuts': 'Control', 'aria-haspopup': 'menu', onclick: () => openMenu({ anchor: button, label: 'Paste Options', onClose: () => editor()?.focus(), items: pasteModeItems() }) },
       commandIconEl('paste', 16), el('span.ribbon-caret', { 'aria-hidden': 'true' }));
     button.addEventListener('mousedown', e => e.preventDefault());
     button.style.left = `${Math.max(4, Math.min(bounds.width - 48, rect.left - bounds.left + root.scrollLeft + 4))}px`;
@@ -452,6 +464,8 @@ export function createFormatArea({ editor, pkg, error, refresh: refreshChrome = 
     const current = lastPaste, engine = ready();
     if (!current || !engine || current.engine !== engine || current.revision !== engine.session.revision || current.mode === mode) return;
     engine.undo();
+    // The paste made again is named Paste in Undo, as the first was.
+    commandsRef().noteCommand?.('Paste');
     pasteWith(engine, mode, current.data);
     lastPaste = { ...current, mode, revision: engine.session.revision };
     showChip(engine);
@@ -493,11 +507,35 @@ export function createFormatArea({ editor, pkg, error, refresh: refreshChrome = 
     original = engine.pasteData.bind(engine);
     engine.pasteData = (text, html = '') => {
       const before = engine.session.revision;
-      original(text, html);
+      // The paste is named in Undo (Edit › Undo Paste), as a command chosen from a menu is; one that changed nothing
+      // leaves no name for the next edit.
+      commandsRef().noteCommand?.('Paste');
+      try { original(text, html); } finally { if (engine.session.revision === before) commandsRef().noteCommand?.(null); }
       if (engine.session.revision !== before && (text || html)) remember(engine, { text, html }, html ? 'keep' : 'text');
     };
-    engine.input.addEventListener('keydown', e => { if (chip && !['Control', 'Meta', 'Shift', 'Alt'].includes(e.key)) hideChip(); });
-    engine.input.addEventListener('pointerdown', hideChip);
+    // A cut from the keyboard is named Cut in Undo too, as the Edit menu's is, not Typing.
+    const copy = engine.copy.bind(engine);
+    engine.copy = (e, cut) => {
+      if (!cut) return copy(e, cut);
+      const before = engine.session.revision;
+      commandsRef().noteCommand?.('Cut');
+      try { return copy(e, cut); } finally { if (engine.session.revision === before) commandsRef().noteCommand?.(null); }
+    };
+    // Ctrl pressed and let go alone opens the options from the keyboard, as in Word; any other key goes on typing
+    // and puts them away.
+    let soleControl = false;
+    engine.input.addEventListener('keydown', e => {
+      if (e.key === 'Control' && e.repeat) return;
+      soleControl = !!chip && e.key === 'Control' && !e.shiftKey && !e.altKey && !e.metaKey;
+      if (chip && !['Control', 'Meta', 'Shift', 'Alt'].includes(e.key)) hideChip();
+    });
+    engine.input.addEventListener('keyup', e => {
+      const open = soleControl && e.key === 'Control' && chip?.isConnected && !isComposing(e);
+      soleControl = false;
+      if (open) chip.click();
+    });
+    engine.input.addEventListener('blur', () => { soleControl = false; });
+    engine.input.addEventListener('pointerdown', () => { soleControl = false; hideChip(); });
   }
 
   /* ---- Format painter keyboard ---- */

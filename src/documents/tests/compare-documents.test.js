@@ -1,8 +1,8 @@
 import { beforeAll, afterAll, it, expect, describe } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
-import { DocxPackage } from '../src/engine/docx.js';
-import { TextDocument } from '../src/engine/model.js';
+import { DocxPackage, createDocx } from '../src/engine/docx.js';
+import { TextDocument, paragraph } from '../src/engine/model.js';
 import { tokenize, diffSequences, mergeDocuments, finalText, documentAuthor } from '../src/engine/compare.js';
 import { bodyFieldRanges } from '../src/engine/body-fields.js';
 
@@ -79,12 +79,41 @@ describe('edit script', () => {
   });
 });
 
+it('compares two long, very different documents in little time', () => {
+  // A seeded mix of words: the original and the revised documents share none, as when comparing the wrong file.
+  let seed = 1;
+  const pick = words => words[(seed = seed * 16807 % 2147483647) % words.length];
+  const document = (words, n) => { const pkg = createDocx(Array.from({ length: n }, () => paragraph(Array.from({ length: 12 }, () => pick(words)).join(' ') + '.'))); return { paragraphs: pkg.paragraphs, tables: pkg.tables }; };
+  const original = document('alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi'.split(' '), 2000);
+  const revised = document('one two three four five six seven eight nine ten eleven twelve'.split(' '), 2000);
+  const started = performance.now();
+  const result = mergeDocuments(revised, original, { author: 'Rev', date: '2026-02-03T04:05:06Z' });
+  // Every paragraph of one was compared with every paragraph of the other, building both bigram lists each
+  // time: this took about 40 s.
+  expect(performance.now() - started).toBeLessThan(15000);
+  // Each original paragraph is deleted and each revised one inserted (the last two share the final mark).
+  expect(result.paragraphs).toHaveLength(3999);
+  expect(result.stats.paragraphs).toBe(4000);
+  expect(result.stats.inserted).toBe(revised.paragraphs.reduce((n, p) => n + finalText(p).length, 0));
+}, 120000);
+
 describe('compare documents', () => {
   it('marks word changes in a paragraph, deletions before insertions', async () => {
     const { model } = await compare(p('The quick brown fox.'), p('The quick red fox jumps.'));
     expect(model.text).toBe('The quick brownred fox jumps.');
     expect(changes(model)).toEqual([['del', 'brown'], ['ins', 'red'], ['ins', ' jumps']]);
     expect(model.revisions.every(r => r.author === 'Rev')).toBe(true);
+  });
+
+  it('marks the changed words of Chinese, Japanese and Thai text, which has no spaces between words', async () => {
+    // Each sentence was one word: changing one word in it marked the whole sentence deleted and inserted again.
+    expect(changes((await compare(p('我喜欢吃苹果。'), p('我喜欢吃香蕉。'))).model)).toEqual([['del', '苹果'], ['ins', '香蕉']]);
+    const japanese = changes((await compare(p('私は東京に行きます。'), p('私は大阪に行きます。'))).model);
+    expect(japanese.map(([, text]) => text).join('').length).toBeLessThan(8);
+    expect(japanese.some(([type, text]) => type === 'del' && text.includes('東京'))).toBe(true);
+    const thai = changes((await compare(p('ฉันชอบกินข้าว'), p('ฉันชอบกินผลไม้'))).model);
+    expect(thai.some(([, text]) => text.includes('ฉันชอบ'))).toBe(false);
+    expect(tokenize('Word 文字').map(t => t.text)).toEqual(['Word', ' ', '文字']);
   });
 
   it('compares by character when asked', async () => {
@@ -123,6 +152,19 @@ describe('compare documents', () => {
     const { model } = await compare(table([['A', 'B'], ['C', 'D']]) + p('End'), table([['A', 'B']]) + p('End'));
     expect(model.text).toBe('A\nB\nC\nD\nEnd');
     expect(changes(model)).toEqual([['del', 'C\nD\n']]);
+  });
+
+  // A column the revised table no longer has vanished from the comparison, which then reported no change at all.
+  it('keeps the text of a column only the original has, as deleted text in the row\'s last cell', async () => {
+    const { model, result } = await compare(p('x') + table([['a', 'b', 'c'], ['d', 'e', 'f']]) + p('y'), p('x') + table([['a', 'b'], ['d', 'e']]) + p('y'));
+    expect(model.text).toBe('x\na\nb\nc\nd\ne\nf\ny');
+    expect(changes(model)).toEqual([['del', '\nc'], ['del', '\nf']]);
+    expect(result.tables[0].rows.map(row => row.cells.length)).toEqual([2, 2]);
+    const cells = new Map(); for (const q of model.paragraphs.filter(x => x.cellId)) cells.set(q.cellId, [...(cells.get(q.cellId) || []), q.runs.map(r => r.text).join('')]);
+    expect([...cells.values()]).toEqual([['a'], ['b', 'c'], ['d'], ['e', 'f']]);
+    const accepted = new TextDocument(model.paragraphs, model.pageSettings, model.numbering, model.styles, model.tables, model.assets);
+    accepted.resolveRevisions(true);
+    expect(accepted.text).toBe('x\na\nb\nd\ne\ny');
   });
 
   it('accepts to the revised text and rejects to the original when the last paragraphs change', async () => {
@@ -191,6 +233,22 @@ it('keeps the comment, bookmark and field of a last paragraph that joins a remov
   }
 });
 
+// The other document's text copied in where a comment started went inside it: in Compare a comment on "red", which
+// replaced "brown", came out on "brownred". A comment stays on its own words, and a point comment stays a point.
+it.each(['compare', 'combine'])('%s leaves a comment on its own words beside copied text', async mode => {
+  const original = await open(docx(p('The quick brown fox.') + p('Last one here.'))), revised = await open(docx(p('The quick red fox.') + p('Last one there.')));
+  const [base, other] = mode === 'compare' ? [revised, original] : [original, revised];
+  const doc = new TextDocument(base.paragraphs, base.pageSettings, base.numbering, base.styles, base.tables, base.assets, { comments: [] });
+  const word = mode === 'compare' ? ['red', 'there'] : ['brown', 'here'], at = w => doc.text.indexOf(w);
+  doc.addComment({ author: 'A', text: 'one', range: [at(word[0]), at(word[0]) + word[0].length] });
+  doc.addComment({ author: 'A', text: 'two', range: [at(word[1]), at(word[1]) + word[1].length] });
+  doc.addComment({ author: 'A', text: 'point', range: [at(word[1]), at(word[1])] });
+  const result = mergeDocuments({ paragraphs: doc.paragraphs, tables: base.tables }, { paragraphs: other.paragraphs, tables: other.tables }, { mode, author: 'Rev' });
+  const model = new TextDocument(result.paragraphs, base.pageSettings, base.numbering, base.styles, result.tables, base.assets, { comments: doc.comments });
+  expect(model.text).toBe('The quick brownred fox.\nLast one herethere.');
+  expect(model.commentList.map(c => [c.text, model.text.slice(c.start, c.end)]).sort()).toEqual([['one', word[0]], ['point', ''], ['two', word[1]]]);
+});
+
 describe('combine documents', () => {
   it('keeps the original with its changes and adds the copy\'s differences', async () => {
     const original = await open(docx(p('Shared start.') + p('Removed later.'))), copy = await open(docx(p('Shared start, extended.') + '<w:p><w:ins w:id="5" w:author="Bea" w:date="2026-01-05T00:00:00Z"><w:r><w:t>Tracked by Bea.</w:t></w:r></w:ins></w:p>'));
@@ -221,4 +279,33 @@ it('names the author from a core properties part stored under another name', asy
   delete parts['docProps/core.xml'];
   parts['_rels/.rels'] = strToU8(strFromU8(parts['_rels/.rels']).replace('Target="docProps/core.xml"', `Target="/${path}"`));
   expect(documentAuthor(parts)).toBe('Grace Hopper');
+});
+
+// Paragraphs only in the other document were copied without their list: in Compare, a list item the revised copy
+// removed came back unnumbered when its deletion was rejected; in Combine, an item it added was unnumbered when
+// accepted. Where the result's numbering has the list (versions of one document share theirs) it is kept.
+describe('list items', () => {
+  const build = async texts => {
+    const d = new TextDocument(texts.map(t => paragraph(t)));
+    d.select(0, d.text.length); d.toggleList('bullet');
+    return DocxPackage.open(new Uint8Array(await createDocx(d.paragraphs).export(d.paragraphs, d.pageSettings, d.numbering, d.styles, d.tables, d.assets).arrayBuffer()));
+  };
+  const lists = d => d.paragraphs.map(p => p.list ? p.list.numId : null);
+  it.each(['compare', 'combine'])('keeps the list of an item only one version has (%s), through save and reopen', async mode => {
+    const original = await build(['One', 'Two', 'Three']), revised = await build(['One', 'Three', 'Four']);
+    const [base, other] = mode === 'combine' ? [original, revised] : [revised, original];
+    const result = mergeDocuments({ paragraphs: base.paragraphs, tables: base.tables }, { paragraphs: other.paragraphs, tables: other.tables }, { mode, author: 'Rev', numbering: base.numbering });
+    const bytes = new Uint8Array(await base.export(result.paragraphs, base.pageSettings, base.numbering, base.styles, result.tables, base.assets).arrayBuffer());
+    const numId = original.paragraphs[0].list.numId;
+    for (const [accept, text] of [[true, 'One\nThree\nFour'], [false, 'One\nTwo\nThree']]) {
+      const pkg = await DocxPackage.open(bytes), d = new TextDocument(pkg.paragraphs, pkg.pageSettings, pkg.numbering, pkg.styles, pkg.tables, pkg.assets);
+      expect(lists(d)).toEqual([numId, numId, numId, numId]);
+      d.resolveRevisions(accept);
+      expect(d.text).toBe(text);
+      expect(lists(d)).toEqual([numId, numId, numId]);
+    }
+    // Without the numbering, as before: the copy is not numbered.
+    const plain = mergeDocuments({ paragraphs: base.paragraphs, tables: base.tables }, { paragraphs: other.paragraphs, tables: other.tables }, { mode, author: 'Rev' });
+    expect(plain.paragraphs.filter(p => !p.list)).toHaveLength(1);
+  });
 });

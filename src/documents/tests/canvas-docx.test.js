@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { createDocx, DocxPackage, W } from '../src/engine/docx.js';
 import { TextDocument, paragraph } from '../src/engine/model.js';
 import { partsBlob } from '../src/engine/package-design.js';
+import { convertTableToText } from '../src/engine/table-editing.js';
 
 let dom;
 beforeAll(() => {
@@ -122,7 +123,7 @@ describe('DOCX paragraph formatting', () => {
     const styles = strToU8(`<w:styles xmlns:w="${W}"><w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:before="60" w:after="160" w:line="276" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:styleId="Base" w:default="1"><w:pPr><w:jc w:val="center"/><w:spacing w:before="120"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Child"><w:basedOn w:val="Base"/><w:pPr><w:spacing w:after="240"/></w:pPr></w:style></w:styles>`);
     const input = await fixture('<w:p><w:pPr><w:pStyle w:val="Child"/><w:spacing w:before="0"/><w:ind w:left="100"/><w:jc w:val="right"/><w:rPr><w:color w:val="123456"/></w:rPr></w:pPr><w:r><w:t>First</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p>', { 'word/styles.xml': styles, 'customXml/item.xml': strToU8('<preserved/>') });
     const pkg = await DocxPackage.open(input), doc = new TextDocument(pkg.paragraphs);
-    expect(doc.paragraphs[0].format).toEqual({ paragraphBorders: {}, paragraphShading: 'auto', contextualSpacing: false, outlineLevel: 9, keepNext: false, keepLines: false, widowControl: true, indentLeft: 100, indentRight: 0, firstLine: 0, tabs: [], pageBreakBefore: false, alignment: 'right', spaceBefore: 0, spaceAfter: 12, lineRule: 'auto', lineSpacing: 1.15, mirrorIndents: false, suppressLineNumbers: false, suppressAutoHyphens: false });
+    expect(doc.paragraphs[0].format).toEqual({ paragraphBorders: {}, paragraphShading: 'auto', contextualSpacing: false, outlineLevel: 9, keepNext: false, keepLines: false, widowControl: true, indentLeft: 100, indentRight: 0, firstLine: 0, tabs: [], pageBreakBefore: false, alignment: 'right', spaceBefore: 0, spaceAfter: 12, lineRule: 'auto', lineSpacing: 1.15, mirrorIndents: false, suppressLineNumbers: false, suppressAutoHyphens: false, bidi: false });
     expect(doc.paragraphs[1].format).toMatchObject({ alignment: 'center', spaceBefore: 6, spaceAfter: 8 });
     doc.select(0, doc.text.length); doc.setParagraphFormat({ alignment: 'left', spaceBefore: 12, lineSpacing: 2 });
     const output = unzipSync(await bytes(pkg.export(doc.paragraphs)));
@@ -161,7 +162,7 @@ describe('DOCX paragraph formatting', () => {
   it.each([
     '<w:spacing w:beforeAutospacing="invalid"/>', '<w:spacing w:beforeLines="5001"/>',
     '<w:spacing w:line="bad"/>', '<w:spacing w:before="-20"/>',
-    '<w:jc w:val="thaiDistribute"/>',
+    '<w:jc w:val="mediumKashida"/>',
   ])('rejects unsupported effective formatting: %s', async properties => {
     await expect(DocxPackage.open(await fixture(`<w:p><w:pPr>${properties}</w:pPr><w:r><w:t>One</w:t></w:r></w:p>`))).rejects.toMatchObject({ name: 'UnsupportedDocumentError' });
   });
@@ -236,13 +237,14 @@ describe('OOXML run-format conformance', () => {
   });
   it('deflates every picture when stored pictures would exceed the open limit', async () => {
     // Random bytes exactly where the compressibility samples look, padding between them.
-    const picture = new Uint8Array(24 * 1024 * 1024), sample = 1 << 15;
+    // Past the 64 MB open limit (MAX_PACKAGE_BYTES) when stored.
+    const picture = new Uint8Array(66 * 1024 * 1024), sample = 1 << 15;
     let seed = 88675123;
     for (const at of [0, (picture.length - sample) >> 1, picture.length - sample]) for (let i = at; i < at + sample; i++) { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; picture[i] = seed & 255; }
     const output = await bytes((await DocxPackage.open(await fixture('<w:p><w:r><w:t>Hello</w:t></w:r></w:p>', { 'word/media/scan.png': picture }))).export());
     expect(output.length).toBeLessThan(1024 * 1024);
     expect((await DocxPackage.open(output)).readOnly).not.toBe(true);
-  });
+  }, 60000);
 });
 
 describe('documents without a final paragraph', () => {
@@ -278,5 +280,18 @@ describe('documents without a final paragraph', () => {
     const body = new DOMParser().parseFromString(strFromU8(unzipSync(await bytes(pkg.export(doc.paragraphs, doc.pageSettings, doc.numbering, doc.styles, doc.tables)))['word/document.xml']), 'application/xml').getElementsByTagNameNS(W, 'body')[0];
     expect([...body.children].map(n => n.localName)).toEqual(['p', 'tbl', 'sectPr']);
     expect(body.textContent).toBe('Annual ReportCell');
+  });
+
+  it('saves the added final paragraph once the table it followed is gone', async () => {
+    const table = '<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>One</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Two</w:t></w:r></w:p></w:tc></w:tr></w:tbl>';
+    const pkg = await DocxPackage.open(styled(`<w:p><w:r><w:t>Report</w:t></w:r></w:p>${table}`));
+    const doc = new TextDocument(pkg.paragraphs, pkg.pageSettings, pkg.numbering, pkg.styles, pkg.tables, pkg.assets);
+    // The table's rows become paragraphs; the empty paragraph after them stays, as the editor shows it.
+    doc.select(doc.text.indexOf('One'));
+    expect(convertTableToText(doc, { separator: 'tab' })).toBe(true);
+    expect(doc.paragraphs.map(p => p.runs.map(r => r.text).join(''))).toEqual(['Report', 'One', 'Two', '']);
+    const saved = await bytes(pkg.export(doc.paragraphs, doc.pageSettings, doc.numbering, doc.styles, doc.tables));
+    const reopened = await DocxPackage.open(saved);
+    expect(reopened.paragraphs.map(p => p.runs.map(r => r.text).join(''))).toEqual(['Report', 'One', 'Two', '']);
   });
 });

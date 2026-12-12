@@ -12,10 +12,12 @@
  * rendered bitmap with the view delta and schedule a crisp re-render once
  * the gesture settles.
  */
-import { drawArtwork, drawNode, LayerPool, imageEvents } from './draw.js';
+import { drawArtwork, drawNode, dependsOnBackdrop, LayerPool, imageEvents } from './draw.js';
 import { drawOverlay } from './overlay.js';
 import { multiply, invert } from '../lib/matrix.js';
 import { liveDef } from '../model/live.js';
+import { hasAppearanceStack } from '../model/appearance.js';
+import { selectionBounds, transformRect } from '../model/geometry.js';
 
 const SETTLE_MS = 140;
 
@@ -72,9 +74,11 @@ export class CanvasView {
       editor.on('view', () => this.viewChanged()),
       editor.on('selection', () => this.invalidateOverlay()),
       editor.on('overlay', () => this.invalidateOverlay()),
-      editor.on('view-options', () => this.invalidate()),
+      editor.on('view-options', () => this.#invalidateCachedArtwork()),
+      imageEvents.on('ready', (consumers) => {
+        if (consumers.has(editor.doc.assets)) this.#invalidateCachedArtwork();
+      }),
     ];
-    imageEvents.onReady = () => this.invalidate();
     this.resize();
   }
 
@@ -93,6 +97,8 @@ export class CanvasView {
     const w = Math.max(1, Math.round(rect.width));
     const h = Math.max(1, Math.round(rect.height));
     const view = this.editor.view;
+    // A hidden tab has no size: keep its view as it is for when the tab is shown again.
+    if ((!rect.width || !rect.height) && view.width > 1) return;
     const first = !this.editor.viewInitialized;
     if (view.width === w && view.height === h && view.dpr === dpr && !first) return;
     // Keep the document point at the center fixed while the canvas resizes.
@@ -105,10 +111,18 @@ export class CanvasView {
       c.style.height = `${h}px`;
     }
     this.layerPool.resize(this.art.width, this.art.height);
-    if (first && w > 10 && h > 10) {
+    // The first fit can come before the chrome around the canvas (rulers, status bar, panels) is laid out:
+    // until the view is zoomed or moved, fit again when the canvas resizes.
+    const fitted = this.autoFit;
+    const untouched = fitted && center && view.zoom === fitted.zoom && view.rotation === fitted.rotation && Math.hypot(center.x - fitted.x, center.y - fitted.y) * view.zoom < 0.5;
+    if ((first || untouched) && w > 10 && h > 10) {
       this.editor.viewInitialized = true;
       this.editor.fitArtboard();
-    } else if (center) view.centerOn(center.x, center.y);
+      this.autoFit = { ...view.toDoc(w / 2, h / 2), zoom: view.zoom, rotation: view.rotation };
+    } else if (center) {
+      view.centerOn(center.x, center.y);
+      if (!untouched) this.autoFit = null;
+    }
     this.snapshot = null;
     this.invalidate();
     // Rulers and other view-dependent chrome follow the new size.
@@ -118,6 +132,16 @@ export class CanvasView {
   /** Re-read theme colors (theme switch, document preferences). */
   refreshColors() {
     this.colorCache = null;
+    this.#invalidateCachedArtwork();
+  }
+
+  /** Rendering inputs changed: cached artwork and pan snapshots are stale. */
+  #invalidateCachedArtwork() {
+    this.interaction = null;
+    this.previewCache = null;
+    this.snapshot = null;
+    this.fastMode = false;
+    clearTimeout(this.settleTimer);
     this.invalidate();
   }
 
@@ -187,6 +211,8 @@ export class CanvasView {
     // While a drag edits a few objects inside an open transaction, keep the
     // unchanged artwork below and above them as bitmaps and redraw only the
     // objects in between: dragging stays cheap in very large documents.
+    // Pixel Preview rasterizes current geometry rather than the deferred drag bitmap.
+    if (editor.dragPreview && opts.pixelPreview) editor.dragPreview.session.useLivePreview();
     if (editor.dragPreview && !opts.pixelPreview && this.#drawDragPreview(editor.dragPreview)) {
       this.#postArt();
       this.lastRenderMs = performance.now() - t0;
@@ -240,7 +266,7 @@ export class CanvasView {
   }
 
   /** Paint the scene (or a slice of it) into a context with the view transform. */
-  #paint(ctx, { background = false, borders = false, leafFilter = null, clear = true } = {}) {
+  #paint(ctx, { background = false, borders = false, leafFilter = null, clear = true, offset = null, viewRect = undefined } = {}) {
     const { editor } = this;
     const { view, doc } = editor;
     const dpr = view.dpr;
@@ -250,8 +276,12 @@ export class CanvasView {
     if (background) {
       ctx.fillStyle = colors.pasteboard;
       ctx.fillRect(0, 0, this.art.width, this.art.height);
-    } else if (clear) ctx.clearRect(0, 0, this.art.width, this.art.height);
+    } else if (clear) ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
     const m = multiply([dpr, 0, 0, dpr, 0, 0], view.matrix);
+    if (offset) {
+      m[4] -= offset.x;
+      m[5] -= offset.y;
+    }
     ctx.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
     if (background && opts.artboards) {
       const tg = doc.root.transparencyGrid;
@@ -265,7 +295,7 @@ export class CanvasView {
     }
     if (background && opts.grid && !opts.gridInFront) drawGrid(ctx, editor, colors);
     let artOpts = {
-      viewRect: view.visibleRect(4),
+      viewRect: viewRect === undefined ? view.visibleRect(4) : viewRect,
       outline: opts.mode === 'outline',
       hairline: 1 / view.zoom,
       outlineColor: '#000000',
@@ -300,14 +330,32 @@ export class CanvasView {
     }
   }
 
-  #layerCanvas(key) {
+  #layerCanvas(key, width = this.art.width, height = this.art.height) {
     let c = this.interactionCanvases?.[key];
-    if (!c || c.width !== this.art.width || c.height !== this.art.height) {
+    if (!c || c.width !== width || c.height !== height) {
       // Regular canvases stay GPU-backed, so blitting them each frame is cheap.
-      c = Object.assign(document.createElement('canvas'), { width: this.art.width, height: this.art.height });
+      c = Object.assign(document.createElement('canvas'), { width, height });
       this.interactionCanvases = { ...(this.interactionCanvases || {}), [key]: c };
     }
     return c;
+  }
+
+  /** A transparent slice cannot preserve blending against pixels below it. */
+  #hasBackdropBlend(order, from) {
+    if (this.editor.viewOptions.mode === 'outline') return false;
+    const { doc, viewOptions } = this.editor;
+    let found = false;
+    doc.walk((n) => {
+      if (found || n.hidden) return false;
+      // A layer appearance can paint around all its children, across the slice.
+      if ((order.get(n.id) ?? 0) >= from || (n.type === 'layer' && hasAppearanceStack(n))) {
+        found = dependsOnBackdrop(doc, n, viewOptions.overprint);
+        return false;
+      }
+      // These draw as one unit; their source children are not independent leaves.
+      if (n.type === 'compound' || liveDef(n)) return false;
+    });
+    return found;
   }
 
   /**
@@ -319,7 +367,8 @@ export class CanvasView {
   #drawDragPreview(pv) {
     const { doc, view } = this.editor;
     let cache = this.previewCache;
-    const valid = cache && cache.session === pv.session && cache.size === pv.ids.size && cache.width === this.art.width && cache.height === this.art.height && matEq(cache.matrix, view.matrix);
+    // Alt mid-drag restarts the session on copies: a new id map, so the originals join the static artwork.
+    const valid = cache && cache.session === pv.session && cache.ids === pv.ids && cache.width === this.art.width && cache.height === this.art.height && matEq(cache.matrix, view.matrix);
     if (!valid) {
       const order = doc.paintOrder();
       const moving = pv.ids;
@@ -333,14 +382,34 @@ export class CanvasView {
         hi = Math.max(hi, o);
       }
       if (!Number.isFinite(lo)) return false;
+      let first = lo;
+      for (const id of pv.session.ids) first = Math.min(first, order.get(id) ?? lo);
+      if (this.#hasBackdropBlend(order, first)) {
+        pv.session.useLivePreview();
+        return false;
+      }
       const isMoving = (id) => moving.has(id) || moving.has(doc.get(id)?.parent);
+      // Capture the entire selection, including pixels outside the viewport that
+      // can enter it during the drag. Keep the allocation bounded to one viewport
+      // (at least 1 MP); exceptionally large artwork uses the exact live path.
+      const bounds = selectionBounds(doc, pv.session.ids, true);
+      if (!bounds) return false;
+      const D = multiply([view.dpr, 0, 0, view.dpr, 0, 0], view.matrix);
+      const device = transformRect(bounds, D);
+      const origin = { x: Math.floor(device.x) - 1, y: Math.floor(device.y) - 1 };
+      const width = Math.ceil(device.x + device.w) - origin.x + 1;
+      const height = Math.ceil(device.y + device.h) - origin.y + 1;
+      if (!Number.isFinite(width * height) || width > 8192 || height > 8192 || width * height > Math.max(1024 * 1024, this.art.width * this.art.height)) {
+        pv.session.useLivePreview();
+        return false;
+      }
       const below = this.#layerCanvas('pv-below');
       const above = this.#layerCanvas('pv-above');
-      const mov = this.#layerCanvas('pv-moving');
+      const mov = this.#layerCanvas('pv-moving', width, height);
       this.#paint(below.getContext('2d'), { background: true, leafFilter: (id) => !isMoving(id) && (order.get(id) ?? 0) < lo });
       this.#paint(above.getContext('2d'), { borders: true, leafFilter: (id) => !isMoving(id) && (order.get(id) ?? 0) > hi });
-      this.#paint(mov.getContext('2d'), { leafFilter: (id) => isMoving(id) });
-      cache = this.previewCache = { session: pv.session, size: pv.ids.size, width: this.art.width, height: this.art.height, matrix: view.matrix.slice(), order, lo, hi, below, above, mov, isMoving };
+      this.#paint(mov.getContext('2d'), { leafFilter: (id) => isMoving(id), offset: origin, viewRect: null });
+      cache = this.previewCache = { session: pv.session, ids: pv.ids, width: this.art.width, height: this.art.height, matrix: view.matrix.slice(), order, lo, hi, below, above, mov, origin, isMoving };
     }
     const ctx = this.actx;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -359,7 +428,7 @@ export class CanvasView {
     const T = multiply(D, multiply(pv.matrix, invert(D)));
     ctx.setTransform(T[0], T[1], T[2], T[3], T[4], T[5]);
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(cache.mov, 0, 0);
+    ctx.drawImage(cache.mov, cache.origin.x, cache.origin.y);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.drawImage(cache.above, 0, 0);
     return true;
@@ -381,10 +450,10 @@ export class CanvasView {
         if (n.textWrap || n.threadNext || n.threadPrev) return false;
         const parent = n.parent ? doc.get(n.parent) : null;
         if (parent?.type === 'compound') n = parent;
-        // Isolated ancestors (opacity, blending, effects, clipping) composite as a unit: no split.
+        // Isolated ancestors (opacity, blending, effects, masks, knockout) composite as a unit: no split.
         // Opacity mask art edited in place masks an object below it: redraw everything.
         for (const a of doc.ancestors(n.id)) {
-          if ((a.opacity ?? 1) < 1 || (a.blendMode && a.blendMode !== 'normal') || a.effects?.length || a.clip || a.maskEdit) return false;
+          if ((a.opacity ?? 1) < 1 || (a.blendMode && a.blendMode !== 'normal') || a.effects?.length || a.clip || a.maskEdit || a.isolate || a.knockout || (a.opacityMask && !a.opacityMask.disabled)) return false;
           // Live artwork made from a changing object redraws with it.
           if (liveDef(a) && order.has(a.id)) lo = Math.min(lo, order.get(a.id));
         }
@@ -393,7 +462,7 @@ export class CanvasView {
         lo = Math.min(lo, o);
         hi = Math.max(hi, o);
       }
-      if (!Number.isFinite(lo)) return false;
+      if (!Number.isFinite(lo) || this.#hasBackdropBlend(order, hi + 1)) return false;
       const below = this.#layerCanvas('below');
       const above = this.#layerCanvas('above');
       this.#paint(below.getContext('2d'), { background: true, leafFilter: (id) => (order.get(id) ?? 0) < lo });
@@ -481,13 +550,21 @@ function drawGrid(ctx, editor, colors) {
   ctx.lineWidth = 1 / view.zoom;
   const x0 = Math.floor(r.x / step) * step;
   const y0 = Math.floor(r.y / step) * step;
+  // Lines are counted, not stepped by adding to a coordinate: far from the origin the step can be
+  // lost in float precision and such a loop never ends. Lines are at least 6 px apart, so the cap
+  // only matters there.
+  const most = Math.ceil(Math.hypot(view.width, view.height) / 6) + 2;
+  const nx = Math.min(Math.floor((r.x + r.w - x0) / step), most);
+  const ny = Math.min(Math.floor((r.y + r.h - y0) / step), most);
   if (editor.prefs?.get('gridStyle') === 'dots') {
     // Dots at the gridline crossings (larger on major lines).
     const px = 1 / view.zoom;
     ctx.fillStyle = colors.grid;
-    for (let x = x0; x <= r.x + r.w; x += step) {
+    for (let i = 0; i <= nx; i++) {
+      const x = x0 + i * step;
       const mx = Math.abs(x / major - Math.round(x / major)) < 1e-6;
-      for (let y = y0; y <= r.y + r.h; y += step) {
+      for (let j = 0; j <= ny; j++) {
+        const y = y0 + j * step;
         const big = mx && Math.abs(y / major - Math.round(y / major)) < 1e-6;
         const d = (big ? 3 : 1.5) * px;
         ctx.fillRect(x - d / 2, y - d / 2, d, d);
@@ -498,13 +575,15 @@ function drawGrid(ctx, editor, colors) {
   }
   for (const pass of ['minor', 'major']) {
     ctx.beginPath();
-    for (let x = x0; x <= r.x + r.w; x += step) {
+    for (let i = 0; i <= nx; i++) {
+      const x = x0 + i * step;
       const isMajor = Math.abs(x / major - Math.round(x / major)) < 1e-6;
       if ((pass === 'major') !== isMajor) continue;
       ctx.moveTo(x, r.y);
       ctx.lineTo(x, r.y + r.h);
     }
-    for (let y = y0; y <= r.y + r.h; y += step) {
+    for (let j = 0; j <= ny; j++) {
+      const y = y0 + j * step;
       const isMajor = Math.abs(y / major - Math.round(y / major)) < 1e-6;
       if ((pass === 'major') !== isMajor) continue;
       ctx.moveTo(r.x, y);
@@ -517,30 +596,81 @@ function drawGrid(ctx, editor, colors) {
   ctx.restore();
 }
 
-/** Pixel Preview: re-render the canvas through a 72-ppi pixel grid at the current zoom. */
+/**
+ * Where Pixel Preview's pixels fall on the art canvas (device pixels): one
+ * block of `s` device pixels per point, starting at (x0, y0) on a document
+ * pixel boundary so each block is one 72-ppi pixel of the artwork; `w` x `h`
+ * blocks cover the canvas. Null when a pixel is not larger than a device
+ * pixel. A rotated view samples blocks along the screen axes.
+ */
+export function pixelPreviewGrid(view, width, height) {
+  const s = view.zoom * view.dpr;
+  if (s <= 1) return null;
+  const upright = !(view.rotation % 360);
+  // The device position of the document origin, folded into one block (off the canvas to the left/top).
+  const o = upright ? view.toScreen(0, 0) : { x: 0, y: 0 };
+  const x0 = ((((o.x * view.dpr) % s) + s) % s) - (upright ? s : 0);
+  const y0 = ((((o.y * view.dpr) % s) + s) % s) - (upright ? s : 0);
+  return { s, x0, y0, w: Math.ceil((width - x0) / s), h: Math.ceil((height - y0) / s) };
+}
+
+const pixelCanvases = [];
+/** Scratch canvas `i` of at least w x h for Pixel Preview (kept between frames), cleared. */
+function pixelCanvas(i, w, h) {
+  let c = pixelCanvases[i];
+  if (!c || c.width < w || c.height < h) {
+    const cw = Math.max(w, c?.width || 0);
+    const ch = Math.max(h, c?.height || 0);
+    c = pixelCanvases[i] =
+      typeof OffscreenCanvas !== 'undefined'
+        ? new OffscreenCanvas(cw, ch)
+        : Object.assign(document.createElement('canvas'), { width: cw, height: ch });
+  }
+  const t = c.getContext('2d');
+  t.setTransform(1, 0, 0, 1, 0, 0);
+  t.clearRect(0, 0, w, h);
+  t.imageSmoothingEnabled = true;
+  t.imageSmoothingQuality = 'low';
+  return c;
+}
+
+/**
+ * Pixel Preview: re-render the canvas through a 72-ppi pixel grid at the
+ * current zoom. Each pixel is the average of its block of the full render
+ * (as an export antialiases): the block is resampled to a power-of-two size
+ * and halved, each halving averaging exact 2 x 2 squares, so no color leaks
+ * into the neighboring pixels the way a single smoothed downscale does.
+ */
 function drawPixelPreview(ctx, canvas, view, grid = true) {
-  if (view.zoom <= 1) return;
-  const w = Math.ceil(canvas.width / (view.zoom * view.dpr));
-  const h = Math.ceil(canvas.height / (view.zoom * view.dpr));
-  const tmp = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h });
-  const t = tmp.getContext('2d');
-  t.imageSmoothingQuality = 'high';
-  t.drawImage(canvas, 0, 0, w, h);
+  const g = pixelPreviewGrid(view, canvas.width, canvas.height);
+  if (!g) return;
+  const { s, x0, y0, w, h } = g;
+  let size = 2 ** Math.min(12, Math.ceil(Math.log2(s) - 1e-9));
+  let tmp = pixelCanvas(0, w * size, h * size);
+  tmp.getContext('2d').drawImage(canvas, x0, y0, w * s, h * s, 0, 0, w * size, h * size);
+  for (let i = 1; size > 1; i++) {
+    const [nw, nh] = [(w * size) / 2, (h * size) / 2];
+    const next = pixelCanvas(i % 2, nw, nh);
+    next.getContext('2d').drawImage(tmp, 0, 0, w * size, h * size, 0, 0, nw, nh);
+    tmp = next;
+    size /= 2;
+  }
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(tmp, 0, 0, w, h, 0, 0, w * view.zoom * view.dpr, h * view.zoom * view.dpr);
-  // The pixel grid shows above 600% zoom.
+  ctx.drawImage(tmp, 0, 0, w, h, x0, y0, w * s, h * s);
+  // The pixel grid shows above 600% zoom, on the pixel edges.
   if (grid && view.zoom >= 6) {
-    const s = view.zoom * view.dpr;
     ctx.beginPath();
     for (let i = 1; i < w; i++) {
-      ctx.moveTo(Math.round(i * s) + 0.5, 0);
-      ctx.lineTo(Math.round(i * s) + 0.5, canvas.height);
+      const x = Math.round(x0 + i * s) + 0.5;
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, canvas.height);
     }
     for (let j = 1; j < h; j++) {
-      ctx.moveTo(0, Math.round(j * s) + 0.5);
-      ctx.lineTo(canvas.width, Math.round(j * s) + 0.5);
+      const y = Math.round(y0 + j * s) + 0.5;
+      ctx.moveTo(0, y);
+      ctx.lineTo(canvas.width, y);
     }
     ctx.strokeStyle = 'rgba(128, 128, 128, 0.35)';
     ctx.lineWidth = 1;

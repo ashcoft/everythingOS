@@ -7,7 +7,7 @@ import type { Editor } from '../../editor';
 import type { CanvasPointer } from '../../app/pointer';
 import { svg } from '../../app/icons';
 import { findLayer } from '../../model/document';
-import { setLayerPixels } from '../../model/pixel-layer';
+import { carryMask, setLayerPixels } from '../../model/pixel-layer';
 import { gridFromImage } from '../../model/tiles';
 import type { IRect, RGBA8 } from '../../imaging/types';
 import { applyMat3, homography, mat3Invert, warpImage, type Mat3, type Point } from '../../imaging/filters/warp';
@@ -373,18 +373,25 @@ class PerspectiveWarpSession extends WarpSession<Snap> {
         R = mesh.rows;
       const at = (i: number, j: number) => ({ x: P[(j * C + i) * 2], y: P[(j * C + i) * 2 + 1] });
       const quad: Quad = [at(0, 0), at(C - 1, 0), at(C - 1, R - 1), at(0, R - 1)];
-      void commitFrame(this.e, id, quad, mesh, 'Perspective Warp').catch((error: unknown) => this.e.message(error instanceof Error ? error.message : String(error)));
-      return;
+      return commitFrame(this.e, id, quad, mesh, 'Perspective Warp').catch((error: unknown) => this.e.message(error instanceof Error ? error.message : String(error)));
     }
     const out = this.outRect(1),
       map = this.map(1, 1);
     const image = out && map ? warpImage(this.source, out.width, out.height, map, { method: 'bicubic', offsetX: out.x, offsetY: out.y }) : undefined;
+    const before = this.layer;
     this.end(restoreTool);
     const store = this.e.assets.tiles;
     const grid = image && out ? gridFromImage(store, image, out.x, out.y) : gridFromImage(store, { width: 1, height: 1, data: new Uint8ClampedArray(4) });
+    // A linked layer mask is warped with the pixels.
+    const mask =
+      before?.maskGrid && !before.maskUnlinked
+        ? carryMask(store, before.maskGrid, this.bounds, (img) => (out && map ? { image: warpImage(img, out.width, out.height, map, { method: 'bilinear', offsetX: out.x, offsetY: out.y }), x: out.x, y: out.y } : undefined))
+        : undefined;
     this.e.command('Perspective Warp', (d) => {
       const l = findLayer(d.layers, id);
-      if (l) setLayerPixels(l, grid, d);
+      if (!l) return;
+      setLayerPixels(l, grid, d);
+      if (mask) l.maskGrid = mask;
     });
   }
   /** The warp as a bilinear mesh over the source: document positions of an
@@ -432,6 +439,7 @@ export async function startPerspectiveWarp(e: Editor) {
   const l = target.layer;
   if (target.kind === 'pixel') {
     const s = new PerspectiveWarpSession(e, l.id, 'pixel', translate(target.rect.x, target.rect.y), target.rect);
+    s.rasterized = target.rasterized;
     s.begin();
     s.setSource(target.source);
     return;

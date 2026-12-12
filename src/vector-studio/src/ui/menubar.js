@@ -7,6 +7,13 @@
 import { h } from '../lib/dom.js';
 import { icon } from './icons.js';
 
+/**
+ * A pointer entering because it touched down there: a finger, or a pen that
+ * cannot hover (it enters as it lands, with its tip pressed). Its tap opens
+ * menus with the click instead.
+ */
+const landed = (e) => e.pointerType === 'touch' || (e.pointerType === 'pen' && e.buttons > 0);
+
 /** Resolve a menu spec into concrete entries for the current app state. */
 export function resolveItems(app, spec) {
   const out = [];
@@ -125,7 +132,11 @@ export function openMenu(app, items, { x, y, anchor, onClose, parentMenu = null,
     row._item = item;
     if (isSub) {
       const openSub = (focusFirst) => {
-        if (submenu?.row === row) return;
+        if (submenu?.row === row) {
+          // Already open from hovering: the keyboard moves into it.
+          if (focusFirst) submenu.focusFirst();
+          return;
+        }
         closeSub();
         const r = row.getBoundingClientRect();
         row.setAttribute('aria-expanded', 'true');
@@ -139,7 +150,15 @@ export function openMenu(app, items, { x, y, anchor, onClose, parentMenu = null,
         });
         submenu.row = row;
       };
-      row.addEventListener('pointerenter', () => openSub(false));
+      // Hovering opens the submenu and keeps focus on its row, so Right or Enter moves into it.
+      // A touch, or a pen that cannot hover, opens it with the tap instead: opened
+      // as the finger lands, the submenu (which covers its menu on a phone) took
+      // the tap and opened the row under the finger too.
+      row.addEventListener('pointerenter', (e) => {
+        if (landed(e)) return;
+        row.focus();
+        openSub(false);
+      });
       row.addEventListener('click', () => openSub(true));
       row._open = openSub;
     } else {
@@ -197,12 +216,24 @@ export function openMenu(app, items, { x, y, anchor, onClose, parentMenu = null,
         e.preventDefault();
         close('escape');
         if (parentMenu) parentMenu.refocus();
+        else {
+          // Back to the button that opened the menu (or what had focus before a context menu).
+          const back = anchor?.isConnected ? anchor : returnFocus;
+          if (back?.isConnected && back !== document.body) back.focus({ preventScroll: true });
+        }
         break;
-      case 'Tab':
-        e.preventDefault();
+      case 'Tab': {
+        // Close the menus and put focus back on the menu's button without
+        // preventing the key: Tab then moves on from there, as the menubar
+        // pattern asks (focus used to drop to the page).
+        let root = api;
+        while (root.parentMenu) root = root.parentMenu;
+        const back = root.anchor?.isConnected ? root.anchor : root.returnFocus;
         close('tab');
         parentMenu?.closeAll?.();
+        if (back?.isConnected && back !== document.body) back.focus({ preventScroll: true });
         break;
+      }
       case 'Enter':
       case ' ':
         e.preventDefault();
@@ -248,7 +279,20 @@ export function openMenu(app, items, { x, y, anchor, onClose, parentMenu = null,
   // `above`: open upward from y (menus anchored to the status bar).
   let top = above ? Math.max(4, (y ?? 0) - mh) : y ?? 0;
   if (left + mw > vw - 4) left = parentMenu ? Math.max(4, left - mw - (parentMenu.el.offsetWidth - 4)) : Math.max(4, vw - mw - 4);
-  if (top + mh > vh - 4) top = Math.max(4, vh - mh - 4);
+  if (top + mh > vh - 4) {
+    // A menu dropping from its button never covers the button (moved over
+    // the menu bar it would open whatever lands under the pointer): it
+    // scrolls below the button, or opens above it when there is more room.
+    if (anchor && !above) {
+      const a = anchor.getBoundingClientRect();
+      const below = vh - top - 4;
+      const aboveRoom = a.top - 8;
+      if (aboveRoom > below) {
+        top = Math.max(4, a.top - 4 - mh);
+        if (mh > aboveRoom) menu.style.maxHeight = `${aboveRoom}px`;
+      } else menu.style.maxHeight = `${below}px`;
+    } else top = Math.max(4, vh - mh - 4);
+  }
   menu.style.left = `${left}px`;
   menu.style.top = `${top}px`;
 
@@ -257,6 +301,7 @@ export function openMenu(app, items, { x, y, anchor, onClose, parentMenu = null,
     close,
     parentMenu,
     returnFocus,
+    anchor,
     child: null,
     refocus: () => {
       const r = submenu?.row;
@@ -267,12 +312,13 @@ export function openMenu(app, items, { x, y, anchor, onClose, parentMenu = null,
       close('activate');
       parentMenu?.closeAll?.();
     },
+    focusFirst: () => (focusable()[0] || menu).focus(),
     onNavigate: null,
   };
   if (parentMenu) parentMenu.child = api;
   if (focus === 'first') (focusable()[0] || menu).focus();
   else if (focus === 'last') (focusable().slice(-1)[0] || menu).focus();
-  else menu.focus({ preventScroll: true });
+  else if (!parentMenu) menu.focus({ preventScroll: true });
   return api;
 }
 
@@ -283,9 +329,13 @@ export function createMenubar(app, menus) {
   let open = null;
   let openIndex = -1;
 
+  // One tab stop (roving tabindex): the menu last opened or moved to.
+  const rove = (i) => buttons.forEach((b, j) => (b.tabIndex = j === i ? 0 : -1));
+
   const openAt = (i, focus = 'first') => {
     if (open) open.close('switch');
     const btn = buttons[i];
+    rove(i);
     const r = btn.getBoundingClientRect();
     openIndex = i;
     btn.setAttribute('aria-expanded', 'true');
@@ -324,15 +374,16 @@ export function createMenubar(app, menus) {
         'aria-expanded': 'false',
         tabindex: i === 0 ? '0' : '-1',
         onclick: () => (open && openIndex === i ? open.close('toggle') : openAt(i)),
-        onpointerenter: () => {
-          if (open && openIndex !== i) openAt(i, 'none');
+        // Moving across the bar switches menus; a touch or a pen switches with its tap (opened
+        // as it landed, the menu was then closed again by the tap's click).
+        onpointerenter: (e) => {
+          if (open && openIndex !== i && !landed(e)) openAt(i, 'none');
         },
         onkeydown: (e) => {
           if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
             e.preventDefault();
             const next = (i + (e.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
-            buttons.forEach((b) => (b.tabIndex = -1));
-            buttons[next].tabIndex = 0;
+            rove(next);
             buttons[next].focus();
           } else if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
@@ -372,8 +423,23 @@ export function applicableItems(items) {
 }
 
 /** Canvas context menu: it lists only what applies right now. */
+/** The context menu on screen, if any. */
+let openContext = null;
+
 export function contextMenu(app, spec, x, y, label = 'Context menu') {
+  // A new context menu replaces the open one. A tap elsewhere closes it, but a
+  // pen's side button clicked in the air sends no tap, so its menus would stack.
+  openContext?.close('replace');
   const items = applicableItems(resolveItems(app, spec));
   if (!items.length) return null;
-  return openMenu(app, items, { x, y, label });
+  const menu = openMenu(app, items, {
+    x,
+    y,
+    label,
+    onClose: () => {
+      if (openContext === menu) openContext = null;
+    },
+  });
+  openContext = menu;
+  return menu;
 }

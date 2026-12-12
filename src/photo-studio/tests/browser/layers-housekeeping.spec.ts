@@ -60,6 +60,44 @@ test('linked layers move together and unlink again', async ({ page }) => {
   expect(await position(page, 'Blue')).toEqual([230, 140]);
 });
 
+test('Align leaves a linked layer whose position is locked where it is', async ({ page }) => {
+  await addBox(page, 'Red', '#ff0000', { x: 20, y: 20, width: 40, height: 30 });
+  await addBox(page, 'Blue', '#0000ff', { x: 200, y: 120, width: 40, height: 30 });
+  await page.evaluate(() => {
+    const e = window.photoStudio;
+    e.command('Link and lock', (d) => {
+      for (const l of d.layers.slice(1)) l.linkGroup = 'pair';
+      d.layers.find((l) => l.name === 'Blue')!.protection = {
+        transparency: false,
+        composite: false,
+        position: true,
+      };
+    });
+    e.selectLayers([e.doc.layers.find((l) => l.name === 'Red')!.id]);
+  });
+  const steps = (await historyLabels(page)).length;
+  await run(page, 'layer.align-left');
+  await expect(page.locator('#status')).toContainText('Unlock');
+  expect(await position(page, 'Red')).toEqual([20, 20]);
+  expect(await position(page, 'Blue')).toEqual([200, 120]);
+  expect((await historyLabels(page)).length).toBe(steps);
+});
+
+test('deleting one of two linked layers unlinks the other; undo links both again', async ({ page }) => {
+  await addBox(page, 'Red', '#ff0000', { x: 20, y: 20, width: 40, height: 30 });
+  await addBox(page, 'Blue', '#0000ff', { x: 200, y: 120, width: 40, height: 30 });
+  await page.locator('#layers').getByRole('button', { name: 'Red', exact: true }).click();
+  await page.locator('#layers').getByRole('button', { name: 'Blue', exact: true }).click({ modifiers: ['Shift'] });
+  await run(page, 'layer.link');
+  await expect(page.locator('#layers .link-badge')).toHaveCount(2);
+  await page.locator('#layers').getByRole('button', { name: 'Blue', exact: true }).click();
+  await run(page, 'layer.delete');
+  expect(await page.evaluate(() => window.photoStudio.doc.layers.find((l) => l.name === 'Red')!.linkGroup)).toBeUndefined();
+  await expect(page.locator('#layers .link-badge')).toHaveCount(0);
+  await undo(page);
+  await expect(page.locator('#layers .link-badge')).toHaveCount(2);
+});
+
 test('paste into masks the pasted pixels by the selection, unlinked', async ({ page }) => {
   await addBox(page, 'Red', '#ff0000', { x: 0, y: 0, width: 60, height: 60 });
   await selectRect(page, { x: 0, y: 0, width: 60, height: 60 });
@@ -98,6 +136,45 @@ test('paste into masks the pasted pixels by the selection, unlinked', async ({ p
   expect(await compositePixel(page, 125, 70)).toEqual([255, 0, 0, 255]);
 });
 
+// Paste, Paste Into and Paste Outside used to record a separate Deselect
+// step, so one Undo left the pasted layer in place.
+test('each paste is one undo step', async ({ page }) => {
+  await addBox(page, 'Red', '#ff0000', { x: 0, y: 0, width: 60, height: 60 });
+  await selectRect(page, { x: 0, y: 0, width: 60, height: 60 });
+  await run(page, 'edit.copy');
+  for (const id of ['edit.paste', 'edit.paste-into', 'edit.paste-outside']) {
+    await selectRect(page, { x: 150, y: 50, width: 40, height: 40 });
+    const before = await historyLabels(page);
+    await run(page, id);
+    expect(await layerNames(page)).toEqual(['Background', 'Red', 'Layer 1']);
+    expect(await page.evaluate(() => window.photoStudio.doc.selection)).toBeNull();
+    expect((await historyLabels(page)).length).toBe(before.length + 1);
+    await undo(page);
+    expect(await layerNames(page)).toEqual(['Background', 'Red']);
+    expect(await page.evaluate(() => window.photoStudio.doc.selection)).toEqual({ x: 150, y: 50, width: 40, height: 40 });
+  }
+});
+
+// Hide Layers on a mix of shown and hidden layers toggled each one, so the
+// hidden layers appeared instead of every selected layer being hidden.
+test('Hide Layers hides every selected layer, then shows them all', async ({ page }) => {
+  await addBox(page, 'Red', '#ff0000', { x: 0, y: 0, width: 20, height: 20 });
+  await addBox(page, 'Blue', '#0000ff', { x: 30, y: 0, width: 20, height: 20 });
+  const visible = () => page.evaluate(() => window.photoStudio.doc.layers.map((l) => l.visible));
+  await page.evaluate(() => {
+    const e = window.photoStudio;
+    e.command('Hide Blue', (d) => (d.layers[2].visible = false));
+    e.selectLayers(e.doc.layers.slice(1).map((l) => l.id));
+    e.update();
+  });
+  await run(page, 'layer.hide');
+  expect(await visible()).toEqual([true, false, false]);
+  expect((await historyLabels(page)).at(-1)).toBe('Hide Layers');
+  await run(page, 'layer.hide');
+  expect(await visible()).toEqual([true, true, true]);
+  expect((await historyLabels(page)).at(-1)).toBe('Show Layers');
+});
+
 test('background layer, isolation, hidden layers and find', async ({ page }) => {
   await page.evaluate(async () => {
     const e = window.photoStudio;
@@ -126,4 +203,21 @@ test('background layer, isolation, hidden layers and find', async ({ page }) => 
   await page.locator('#viewport').focus();
   await page.keyboard.press('ControlOrMeta+Alt+Shift+F');
   await expect(page.locator('.layer-filter-text')).toBeFocused();
+});
+
+test('a duplicate of the Background is an ordinary layer', async ({ page }) => {
+  await page.evaluate(async () => {
+    const e = window.photoStudio;
+    const { makeBackground } = await import('/src/model/housekeeping.ts');
+    e.command('Make Background', (d) => makeBackground(d.layers[0]));
+    e.selected = e.doc.layers[0].id;
+  });
+  await idle(page);
+  await run(page, 'layer.duplicate');
+  const layers = await page.evaluate(() => window.photoStudio.doc.layers.map((l) => ({ background: !!l.background, position: !!l.protection?.position, transparency: !!l.protection?.transparency })));
+  expect(layers).toEqual([
+    { background: true, position: true, transparency: true },
+    { background: false, position: false, transparency: false },
+  ]);
+  await expect(page.locator('#layers .layer-row.background-layer')).toHaveCount(1);
 });

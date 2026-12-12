@@ -34,7 +34,7 @@
 import { h } from '../lib/dom.js';
 import { hotNumber, select, knob } from '../ui/controls.js';
 import { icon } from '../ui/icons.js';
-import { paramType, toPosition, fromPosition, formatValue, formatParts, parseValue, coerce, scaleTicks } from './params.js';
+import { paramType, toPosition, fromPosition, formatValue, formatParts, parseValue, coerce, scaleTicks, editValueText } from './params.js';
 import { envelopeControl, curveControl } from './editors.js';
 import { meterStrip } from './meters-ui.js';
 
@@ -74,10 +74,10 @@ function numberControl(p, getValues, onSet, { vertical = false } = {}) {
   });
   if (vertical) slider.setAttribute('aria-orientation', 'vertical');
   const parts = (v) => formatParts(p, v);
-  const editText = (v) => {
-    const [n, u] = formatParts(p, v);
-    return !u || u === (p.unit || '') ? n : `${n} ${u}`;
-  };
+  const editText = (v) => editValueText(p, v);
+  // A log value is scrubbed as a slider position snapped to 0.0025; a typed
+  // value is kept as typed instead of snapping to the nearest position.
+  let typed = null;
   const hot = log
     ? hotNumber({
         value: toPosition(p, getValues()[p.id]),
@@ -88,10 +88,20 @@ function numberControl(p, getValues, onSet, { vertical = false } = {}) {
         pixelsPerStep: 0.75,
         format: (x) => formatValue(p, fromPosition(p, x)),
         parts: (x) => parts(fromPosition(p, x)),
-        editText: (x) => editText(fromPosition(p, x)),
-        parse: (s) => toPosition(p, parseValue(p, s)),
+        // The value itself, not its rounded slider position.
+        editText: () => editText(getValues()[p.id]),
+        parse: (s) => {
+          typed = parseValue(p, s);
+          return toPosition(p, typed);
+        },
         onInput: (x) => onSet(p.id, fromPosition(p, x)),
-        onChange: (x) => onSet(p.id, fromPosition(p, x)),
+        onChange: (x) => {
+          const v = Number.isFinite(typed) ? typed : fromPosition(p, x);
+          typed = null;
+          onSet(p.id, v);
+          // Typing the current value changes nothing, so show it again unsnapped.
+          hot.setValue(toPosition(p, getValues()[p.id]));
+        },
         defaultValue: toPosition(p, p.default),
       })
     : hotNumber({
@@ -142,7 +152,7 @@ function radioGroup(p, getValues, onSet) {
  * One param's control. Returns { cells: [label, control, value?], kind, show(values, from), setDisabled }.
  * `cells` fill a three-column grid row (kind 'row') or span it (kind 'wide').
  */
-export function paramControl(p, getValues, onSet, { doc = null, range = null, smooth } = {}) {
+export function paramControl(p, getValues, onSet, { doc = null, range = null, smooth, linear = null } = {}) {
   const type = paramType(p);
   const label = p.label || p.id;
   if (type === 'bool') {
@@ -161,8 +171,20 @@ export function paramControl(p, getValues, onSet, { doc = null, range = null, sm
     const smoothNow = () => Boolean(smooth?.(getValues()));
     const env =
       type === 'curve'
-        ? curveControl({ param: p, value: getValues()[p.id], onChange: (points) => onSet(p.id, points), smooth: smoothNow })
-        : envelopeControl({ param: p, value: getValues()[p.id], onChange: (points) => onSet(p.id, points), doc, range, smooth: smoothNow });
+        ? curveControl({ param: p, value: getValues()[p.id], onChange: (points) => onSet(p.id, points), smooth: smoothNow, linear })
+        : envelopeControl({
+            param: p,
+            value: getValues()[p.id],
+            onChange: (points) => onSet(p.id, points),
+            doc,
+            range,
+            // `ticks`: levels the definition labels (unity gain...); a selection labels its times.
+            yTicks: p.ticks || null,
+            ...envelopeTimes(doc, range),
+            smooth: smoothNow,
+            // A definition's own drawing (the spline its process applies).
+            render: p.render ? (points, n) => p.render(points, n, getValues()) : null,
+          });
     const show = (v, from) => {
       if (from !== p.id) env.setPoints(v[p.id]);
       else env.redraw();
@@ -237,6 +259,10 @@ export function sectionGroups(params) {
  * Returns { el, refresh(values, from) }; onSet(id, value) reports changes.
  */
 export function paramControls(def, getValues, onSet, { doc = null, range = null, smooth, params = def.params, sections = null, layout = def.layout || {}, onReadout = null } = {}) {
+  // A Scale choice with a Linear option (FFT Filter) switches frequency curves to a linear axis.
+  const scaleP = def.params.find((q) => q.id === 'scale' && q.options?.some((o) => o.label === 'Linear'));
+  const linearValue = scaleP?.options.find((o) => o.label === 'Linear').value;
+  const linear = scaleP ? () => String(getValues().scale) === String(linearValue) : null;
   const refreshers = [];
   const toggles = [];
   const built = new Map();
@@ -249,7 +275,7 @@ export function paramControls(def, getValues, onSet, { doc = null, range = null,
 
   function rowsFor(list, grid) {
     for (const p of list) {
-      const c = paramControl(p, getValues, onSet, { doc, range, smooth });
+      const c = paramControl(p, getValues, onSet, { doc, range, smooth, linear });
       if (c.kind === 'row') grid.append(h('div.fx-row', c.cells));
       else grid.append(h(`div.fx-row.${c.kind}`, c.cells));
       refreshers.push((v, from) => {
@@ -284,6 +310,20 @@ export function paramControls(def, getValues, onSet, { doc = null, range = null,
     }
     if ((layout.vertical || []).includes(name)) {
       const strip = h('div.fx-vsliders');
+      // Sliders that share one range get a labelled scale at the left of the row.
+      const nums = rest.filter((p) => paramType(p) === 'number');
+      if (nums.length > 1 && nums.every((p) => p.min === nums[0].min && p.max === nums[0].max && p.scale === nums[0].scale)) {
+        const { major } = scaleTicks(nums[0], { maxLabels: 7 });
+        strip.append(
+          h(
+            'div.fx-vaxis',
+            { 'aria-hidden': 'true' },
+            h('div.fx-vlabel', nums[0].unit || ''),
+            h('div.fx-scale.v', h('div.fx-vaxis-labels', major.map((t) => h('span.fx-vaxis-label', { style: { bottom: `${(t.x * 100).toFixed(3)}%` } }, t.label)))),
+            h('div.fx-value'),
+          ),
+        );
+      }
       for (const p of rest) {
         if (paramType(p) !== 'number') continue;
         const c = verticalControl(p, getValues, onSet);
@@ -372,7 +412,8 @@ export function paramControls(def, getValues, onSet, { doc = null, range = null,
 
   const el = h('div.fx-controls', table);
   const placed = new Set();
-  const cols = (layout.columns || []).map((names) => names.filter((n) => built.has(n)));
+  // A column whose frames a custom view took over (all their params hidden) drops out.
+  const cols = (layout.columns || []).map((names) => names.filter((n) => built.has(n))).filter((c) => c.length);
   if (cols.some((c) => c.length)) {
     el.append(
       h(
@@ -404,4 +445,14 @@ export function paramControls(def, getValues, onSet, { doc = null, range = null,
   };
   refresh(getValues(), null);
   return { el, refresh };
+}
+
+/** Time labels for an envelope drawn across `range` of `doc`: the grid ticks and each point's time. */
+function envelopeTimes(doc, range) {
+  const rate = doc?.sampleRate;
+  if (!rate || !range || range[1] <= range[0]) return {};
+  const at = (t) => (range[0] + t * (range[1] - range[0])) / rate;
+  const text = (s) => (s < 60 ? `${s.toFixed(s < 10 ? 2 : 1)} s` : `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`);
+  const xTicks = [0.25, 0.5, 0.75];
+  return { xTicks, xTickLabels: xTicks.map((t) => text(at(t))), xLabel: (t) => text(at(t)) };
 }

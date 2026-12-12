@@ -4,6 +4,7 @@
  * track management, copying attributes between clips and keyframe easing.
  * Mixed into the main actions object (see actions.js).
  */
+import { resetContentTiming } from '../model/inherited-motion.js';
 import { US, timecode } from '../lib/time.js';
 import { uid } from '../lib/ids.js';
 import { announce, h } from '../lib/dom.js';
@@ -29,7 +30,7 @@ export const ATTRIBUTE_GROUPS = [
   { id: 'transform', label: 'Position, scale and rotation', keys: ['transform'], kf: ['x', 'y', 'scale', 'rotation', 'sx', 'sy'], types: ['video', 'image', 'text', 'sticker', 'avatar'] },
   { id: 'opacity', label: 'Opacity and blend mode', keys: ['opacity', 'blend'], kf: ['opacity'], types: ['video', 'image', 'text', 'sticker', 'avatar'] },
   { id: 'crop', label: 'Crop', keys: ['crop'], types: ['video', 'image'] },
-  { id: 'mask', label: 'Masks', keys: ['mask', 'masks', 'maskUse'], kfPrefix: 'mask', types: ['video', 'image'] },
+  { id: 'mask', label: 'Masks', keys: ['mask', 'masks', 'maskUse', 'maskSpace'], kfPrefix: 'mask', types: ['video', 'image'] },
   { id: 'picture', label: 'Motion blur, noise, relight and canvas', keys: ['motionBlur', 'denoise', 'relight', 'canvas'], kfPrefix: 'relight.', types: ['video', 'image'] },
   { id: 'chroma', label: 'Chroma key', keys: ['chroma'], types: ['video', 'image'] },
   { id: 'enhance', label: 'Enhance quality', keys: ['enhance'], kfPrefix: 'enhance.', types: ['video', 'image'] },
@@ -49,7 +50,7 @@ export const ATTRIBUTE_GROUPS = [
 ];
 
 /** Optional clip fields an attribute paste may create on a clip that lacks them. */
-const OPTIONAL_KEYS = ['mask', 'masks', 'motionBlur', 'denoise', 'relight', 'enhance', 'canvas', 'chroma', 'cutout', 'removal', 'retouch', 'faceShape', 'bodyShape', 'makeup', 'hairColor', 'colorTarget', 'maskUse', 'grade', 'audioFx', 'keepPitch', 'bubble', 'textFx', 'effects', 'smoothSlow', 'stylize'];
+const OPTIONAL_KEYS = ['mask', 'masks', 'maskSpace', 'motionBlur', 'denoise', 'relight', 'enhance', 'canvas', 'chroma', 'cutout', 'removal', 'retouch', 'faceShape', 'bodyShape', 'makeup', 'hairColor', 'colorTarget', 'maskUse', 'grade', 'audioFx', 'keepPitch', 'bubble', 'textFx', 'effects', 'smoothSlow', 'stylize'];
 /** Optional fields only video clips carry (their group also covers audio clips). */
 const VIDEO_ONLY_KEYS = ['smoothSlow'];
 
@@ -86,11 +87,13 @@ export function applyAttributes(clip, captured, groupIds, sourceDuration) {
     const g = ATTRIBUTE_GROUPS.find((x) => x.id === id);
     const entry = captured.groups[id];
     if (!g || !entry || !g.types.includes(clip.type)) continue;
+    if (id === 'mask' && entry.values.masks && !entry.values.maskSpace) delete clip.maskSpace;
     for (const [k, v] of Object.entries(entry.values)) {
       // Fields that only make sense for one clip type are not created on another.
       if (!(k in clip) && !OPTIONAL_KEYS.includes(k)) continue;
       if (VIDEO_ONLY_KEYS.includes(k) && clip.type !== 'video') continue;
       clip[k] = structuredClone(v);
+      resetContentTiming(clip, k);
     }
     if (g.speed && entry.speed) speed = entry.speed;
     if (clip.keyframes) {
@@ -107,6 +110,9 @@ export function applyAttributes(clip, captured, groupIds, sourceDuration) {
   }
   return speed;
 }
+
+/** Names of MARKER_COLORS, in their order, for screen readers and tooltips. */
+const MARKER_COLOR_NAMES = ['Yellow', 'Red', 'Green', 'Blue', 'Purple', 'Cyan', 'Pink', 'White'];
 
 export function createOrganizeActions(ctx) {
   const { store } = ctx;
@@ -247,14 +253,30 @@ export function createOrganizeActions(ctx) {
       let color = m.color;
       const name = h('input.input', { type: 'text', value: m.label || '', maxlength: 200, placeholder: 'Marker name', 'aria-label': 'Marker name' });
       const note = h('textarea.input.marker-note', { rows: 4, maxlength: 2000, placeholder: 'Notes', 'aria-label': 'Notes' }, m.note || '');
-      const swatches = h('div.marker-swatches', { role: 'radiogroup', 'aria-label': 'Color' }, MARKER_COLORS.map((c) => {
-        const b = h('button.marker-swatch', { type: 'button', role: 'radio', 'aria-checked': String(c === color), 'aria-label': c, style: { '--swatch': c } });
-        b.addEventListener('click', () => {
-          color = c;
-          swatches.querySelectorAll('.marker-swatch').forEach((x) => x.setAttribute('aria-checked', String(x === b)));
+      // Named, not read out as "#f5b83d"; one tab stop, with the arrow keys moving between colors.
+      const pick = (b, c) => {
+        color = c;
+        swatches.querySelectorAll('.marker-swatch').forEach((x) => {
+          x.setAttribute('aria-checked', String(x === b));
+          x.tabIndex = x === b ? 0 : -1;
         });
+      };
+      const swatches = h('div.marker-swatches', { role: 'radiogroup', 'aria-label': 'Color' }, MARKER_COLORS.map((c, i) => {
+        const b = h('button.marker-swatch', { type: 'button', role: 'radio', 'aria-checked': String(c === color), 'aria-label': MARKER_COLOR_NAMES[i] || c, title: MARKER_COLOR_NAMES[i] || c, tabindex: c === color || (!MARKER_COLORS.includes(color) && i === 0) ? '0' : '-1', style: { '--swatch': c } });
+        b.addEventListener('click', () => pick(b, c));
         return b;
       }));
+      swatches.addEventListener('keydown', (e) => {
+        const all = [...swatches.querySelectorAll('.marker-swatch')];
+        const at = all.indexOf(document.activeElement);
+        const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+        if (at < 0 || (!step && e.key !== 'Home' && e.key !== 'End')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const to = e.key === 'Home' ? 0 : e.key === 'End' ? all.length - 1 : (at + step + all.length) % all.length;
+        all[to].focus();
+        pick(all[to], MARKER_COLORS[to]);
+      });
       const del = h('button.btn.danger', { type: 'button' }, 'Delete');
       const cancel = h('button.btn', { type: 'button' }, 'Cancel');
       const save = h('button.btn.primary', { type: 'button' }, 'Save');
@@ -275,6 +297,7 @@ export function createOrganizeActions(ctx) {
         d.close();
       });
       name.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Enter') save.click();
       });
     },
@@ -418,10 +441,11 @@ export function createOrganizeActions(ctx) {
         return null;
       }
       let made = null;
-      store.update('Create compound clip', (p) => {
+      const ok = store.update('Create compound clip', (p) => {
         made = createCompound(p, T.expandGroups(p, ids), store.opts);
         return Boolean(made);
       });
+      if (!ok) made = null;
       if (made) {
         store.select(made.id);
         announce(`${made.name} created`);
@@ -440,6 +464,11 @@ export function createOrganizeActions(ctx) {
       }
     },
     openCompound(id = store.selected?.clip.id) {
+      const f = id && T.findClip(store.project, id);
+      if (f?.clip.type === 'compound' && f.track.locked) {
+        toast('Unlock the track to edit this compound clip.', { kind: 'info' });
+        return;
+      }
       ctx.player?.pause?.();
       if (store.openCompound(id)) announce(`Editing ${store.compoundName}. Use Back to return.`);
     },

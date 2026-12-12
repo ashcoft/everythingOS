@@ -10,6 +10,7 @@ import { setDocumentResolution } from '../../model/text-layer';
 import { homography, type Point } from '../../imaging/filters/warp';
 import { compose, inscribedSize, rectifiedSize, rotateM, straightenAngle, toPixels, translate, type LengthUnit, type Quad } from './math';
 import { refocusAfterChoice } from './focus';
+import { closeShieldPopover, openShieldPopover, shieldMarkup } from './crop-shield';
 
 type Box = { cx: number; cy: number; w: number; h: number; angle: number };
 type Drag =
@@ -19,6 +20,9 @@ type Drag =
   | { kind: 'resize'; handle: string; start: Point; box: Box }
   | { kind: 'straighten'; start: Point; end: Point };
 let box: Box | undefined;
+// The document (session and size) the box was laid out on: undo, redo or a
+// switch to another document puts a fresh box on the canvas shown.
+let boxDoc: { session: unknown; width: number; height: number } | undefined;
 let drag: Drag | undefined;
 let straighten = false;
 const RAD = Math.PI / 180;
@@ -68,6 +72,18 @@ function ratioOf(e: Editor): number | undefined {
   return undefined;
 }
 const fullBox = (e: Editor): Box => ({ cx: e.doc.width / 2, cy: e.doc.height / 2, w: e.doc.width, h: e.doc.height, angle: 0 });
+function resetBox(e: Editor): Box {
+  boxDoc = { session: e.session, width: e.doc.width, height: e.doc.height };
+  return (box = fullBox(e));
+}
+/** The crop box, reset when the document under it changed size or identity. */
+function currentBox(e: Editor): Box | undefined {
+  if (box && (boxDoc?.session !== e.session || boxDoc.width !== e.doc.width || boxDoc.height !== e.doc.height)) {
+    drag = undefined;
+    resetBox(e);
+  }
+  return box;
+}
 const untouched = (e: Editor) => !!box && box.angle === 0 && Math.abs(box.w - e.doc.width) < 1e-6 && Math.abs(box.h - e.doc.height) < 1e-6 && Math.abs(box.cx - e.doc.width / 2) < 1e-6 && Math.abs(box.cy - e.doc.height / 2) < 1e-6;
 export function boxCorners(b: Box): Quad {
   const c = Math.cos(b.angle * RAD),
@@ -124,10 +140,12 @@ export function resizeBox(b0: Box, handle: string, delta: Point, ratio: number |
 
 function syncFields(e: Editor) {
   const el = e.root.querySelector('#crop-size');
+  const box = currentBox(e);
   if (el && box) el.textContent = `${Math.round(box.w)} × ${Math.round(box.h)} px${box.angle ? `, ${Math.round(box.angle * 10) / 10}°` : ''}`;
 }
 function constrainToRatio(e: Editor) {
   const r = ratioOf(e);
+  const box = currentBox(e);
   if (!box || !r) return;
   // Keep the area roughly the same while matching the ratio.
   const area = box.w * box.h;
@@ -141,46 +159,61 @@ function constrainToRatio(e: Editor) {
 }
 
 async function commitCrop(e: Editor) {
-  if (!box) return;
+  if (!currentBox(e)) return;
   // Canvas transforms and resampling load with the first crop.
   const [{ transformCanvasBy, trimGrid }, { resampleDocument, resolveMethod }] = await Promise.all([import('./layer-ops'), import('./image-size')]);
-  if (!box) return;
+  const b = currentBox(e);
+  if (!b) return;
   const s = settings(e);
-  const w = Math.max(1, Math.round(box.w)),
-    h = Math.max(1, Math.round(box.h));
+  const w = Math.max(1, Math.round(b.w)),
+    h = Math.max(1, Math.round(b.h));
   if (w > 8192 || h > 8192 || w * h > 24_000_000) {
     e.message('Crop size must be 8192 pixels or less per side and 24 megapixels or less.');
     return;
   }
-  const b = box;
-  if (Math.abs(b.angle) < 1e-9) {
-    const r = { x: Math.round(b.cx - b.w / 2), y: Math.round(b.cy - b.h / 2), width: w, height: h };
-    const store = e.assets.tiles;
-    e.command('Crop', (d) => {
-      cropDocument(d, r);
-      d.selection = null;
-      d.selectionMask = null;
-      if (!s.deleteCropped) return;
-      for (const l of allLayers(d.layers)) {
-        if (l.kind !== 'pixel' || !l.pixels) continue;
-        commitPixelTranslation(l);
-        l.pixels = trimGrid(store, l.pixels, { x: 0, y: 0, width: d.width, height: d.height });
-        syncPixelTransform(l, d);
-      }
-    });
-  } else {
-    // Turn the image so the box becomes upright, then keep the box.
-    const m = compose(translate(w / 2, h / 2), rotateM(-b.angle), translate(-b.cx, -b.cy));
-    await transformCanvasBy(e, 'Crop', m, w, h, { trim: s.deleteCropped });
+  // W x H x Resolution resamples after cropping: check that size up front so
+  // the crop is not left half done.
+  const ppi = s.resUnit === 'PPCM' ? s.res * 2.54 : s.res;
+  const target = s.preset === 'whr' && s.tw > 0 && s.th > 0 ? { width: Math.max(1, Math.round(toPixels(s.tw, s.tunit, ppi, w))), height: Math.max(1, Math.round(toPixels(s.th, s.tunit, ppi, h))) } : undefined;
+  if (target && (target.width > 8192 || target.height > 8192 || target.width * target.height > 24_000_000)) {
+    e.message('The crop’s width and height must come to 8192 pixels or less per side and 24 megapixels or less at this resolution.');
+    return;
   }
-  if (s.preset === 'whr' && s.tw > 0 && s.th > 0) {
-    const ppi = s.resUnit === 'PPCM' ? s.res * 2.54 : s.res;
-    const tw = Math.max(1, Math.round(toPixels(s.tw, s.tunit, ppi, w))),
-      th = Math.max(1, Math.round(toPixels(s.th, s.tunit, ppi, h)));
-    if (tw !== e.doc.width || th !== e.doc.height) resampleDocument(e, tw, th, resolveMethod('automatic', e.doc.width, e.doc.height, tw, th), ppi, s.resUnit);
-    else e.command('Image Size', (d) => setDocumentResolution(d, { horizontalResolution: s.res, horizontalResolutionUnit: s.resUnit, widthUnit: s.resUnit === 'PPCM' ? 'Centimeters' : 'Inches', verticalResolution: s.res, verticalResolutionUnit: s.resUnit, heightUnit: s.resUnit === 'PPCM' ? 'Centimeters' : 'Inches' }));
+  // Committing the untouched box changes nothing: no empty Crop step.
+  if (untouched(e) && !s.deleteCropped && !target) return;
+  // Resampling to W x H x Resolution belongs to the crop: one undo step.
+  const history = e.history;
+  const mark = target ? history.mark() : undefined;
+  try {
+    if (Math.abs(b.angle) < 1e-9) {
+      const r = { x: Math.round(b.cx - b.w / 2), y: Math.round(b.cy - b.h / 2), width: w, height: h };
+      const store = e.assets.tiles;
+      e.command('Crop', (d) => {
+        cropDocument(d, r);
+        d.selection = null;
+        d.selectionMask = null;
+        if (!s.deleteCropped) return;
+        for (const l of allLayers(d.layers)) {
+          if (l.kind !== 'pixel' || !l.pixels) continue;
+          commitPixelTranslation(l);
+          l.pixels = trimGrid(store, l.pixels, { x: 0, y: 0, width: d.width, height: d.height });
+          syncPixelTransform(l, d);
+        }
+      });
+    } else {
+      // Turn the image so the box becomes upright, then keep the box.
+      const m = compose(translate(w / 2, h / 2), rotateM(-b.angle), translate(-b.cx, -b.cy));
+      await transformCanvasBy(e, 'Crop', m, w, h, { trim: s.deleteCropped });
+    }
+    if (target) {
+      const { width: tw, height: th } = target;
+      if (tw !== e.doc.width || th !== e.doc.height) resampleDocument(e, tw, th, resolveMethod('automatic', e.doc.width, e.doc.height, tw, th), ppi, s.resUnit);
+      else e.command('Image Size', (d) => setDocumentResolution(d, { horizontalResolution: s.res, horizontalResolutionUnit: s.resUnit, widthUnit: s.resUnit === 'PPCM' ? 'Centimeters' : 'Inches', verticalResolution: s.res, verticalResolutionUnit: s.resUnit, heightUnit: s.resUnit === 'PPCM' ? 'Centimeters' : 'Inches' }));
+    }
+  } finally {
+    if (mark) history.squash(mark, 'Crop');
   }
-  box = fullBox(e);
+  resetBox(e);
   e.fit();
   e.update();
 }
@@ -240,6 +273,11 @@ async function commitPerspective(e: Editor) {
     return;
   }
   const q = orderQuad(quad);
+  // A dented or flat outline has no plane to straighten (the outline turns red).
+  if (!isConvex(q)) {
+    e.message('The corners must form a convex four-sided shape; drag them to the corners of the plane.');
+    return;
+  }
   const s = (e.settings.perspectiveCrop as { w?: number; h?: number } | undefined) ?? {};
   const auto = rectifiedSize(q);
   const w = s.w && s.w > 0 ? Math.round(s.w) : auto.width,
@@ -273,13 +311,14 @@ export const cropTool: Tool = {
   group: 'crop',
   cursor: () => (straighten ? 'crosshair' : 'default'),
   activate: (e) => {
-    box = fullBox(e);
+    resetBox(e);
     straighten = false;
   },
   deactivate: () => {
     box = undefined;
     drag = undefined;
     straighten = false;
+    closeShieldPopover();
   },
   options: (e) => {
     const s = settings(e);
@@ -290,8 +329,10 @@ export const cropTool: Tool = {
     else
       html += `<input id="crop-rw" type="number" min="0" step="any" value="${s.rw || ''}" placeholder="W" aria-label="Ratio width" ${s.preset === 'original' ? 'disabled' : ''}><button class="icon-button" data-crop-action="swap" title="Swap width and height" aria-label="Swap width and height">${svg('arrow-left-right', 14)}</button><input id="crop-rh" type="number" min="0" step="any" value="${s.rh || ''}" placeholder="H" aria-label="Ratio height" ${s.preset === 'original' ? 'disabled' : ''}>`;
     html += `<button data-crop-action="clear" title="Clear the ratio">Clear</button><span class="divider"></span>`;
-    html += `<button class="toggle" data-crop-action="straighten" aria-pressed="${straighten}" title="Draw a line along the horizon or a vertical edge to level the image">${svg('ruler', 14)} Straighten</button>`;
-    html += `<label>Overlay <select id="crop-overlay">${CROP_OVERLAYS.map(([id, l]) => `<option value="${id}" ${s.overlay === id ? 'selected' : ''}>${l}</option>`).join('')}</select></label>`;
+    // W x H x Resolution needs the room: Straighten shows its icon only there.
+    html += `<button class="toggle" data-crop-action="straighten" aria-pressed="${straighten}" aria-label="Straighten" title="Straighten: draw a line along the horizon or a vertical edge to level the image">${svg('ruler', 14)}${whr ? '' : ' Straighten'}</button>`;
+    html += `<label title="Overlay"><span class="sr-only">Overlay</span><select id="crop-overlay">${CROP_OVERLAYS.map(([id, l]) => `<option value="${id}" ${s.overlay === id ? 'selected' : ''}>${l}</option>`).join('')}</select></label>`;
+    html += `<button type="button" class="icon-button" id="crop-settings" aria-haspopup="dialog" title="Crop settings: how the cropped area is shown" aria-label="Crop settings">${svg('settings', 15)}</button>`;
     html += `<label class="transform-setting" title="When off, pixels outside the crop stay on their layers"><input id="crop-delete" type="checkbox" ${s.deleteCropped ? 'checked' : ''}>Delete Cropped Pixels</label>`;
     html += `<span class="hint" id="crop-size"></span><span class="divider"></span><button data-command="crop.reset" class="icon-button" title="Reset the crop box" aria-label="Reset crop">${svg('rotate-ccw', 16)}</button><button data-command="crop.cancel" class="icon-button" title="Cancel crop (Escape)" aria-label="Cancel crop">${svg('ban', 16)}</button><button data-command="crop.commit" class="icon-button transform-apply" title="Commit crop (Enter)" aria-label="Commit crop">${svg('check', 16)}</button>`;
     return html;
@@ -329,7 +370,8 @@ export const cropTool: Tool = {
     });
     num('crop-tw', (v) => (s.tw = v));
     num('crop-th', (v) => (s.th = v));
-    num('crop-res', (v) => (s.res = v || 72));
+    // A cleared resolution is not reset to 72: the field shows the one in use.
+    num('crop-res', (v) => (s.res = v || s.res));
     el.querySelector<HTMLSelectElement>('#crop-tunit')?.addEventListener('change', (ev) => (s.tunit = (ev.target as HTMLSelectElement).value as LengthUnit));
     el.querySelector<HTMLSelectElement>('#crop-resunit')?.addEventListener('change', (ev) => (s.resUnit = (ev.target as HTMLSelectElement).value as 'PPI' | 'PPCM'));
     el.querySelector<HTMLSelectElement>('#crop-overlay')?.addEventListener('change', (ev) => {
@@ -337,6 +379,7 @@ export const cropTool: Tool = {
       e.overlay();
     });
     el.querySelector<HTMLInputElement>('#crop-delete')?.addEventListener('change', (ev) => (s.deleteCropped = (ev.target as HTMLInputElement).checked));
+    el.querySelector<HTMLButtonElement>('#crop-settings')?.addEventListener('click', (ev) => openShieldPopover(e, ev.currentTarget as HTMLElement));
     el.querySelectorAll<HTMLButtonElement>('[data-crop-action]').forEach((b) =>
       b.addEventListener('click', () => {
         const a = b.dataset.cropAction;
@@ -346,6 +389,7 @@ export const cropTool: Tool = {
             [s.rw, s.rh] = [s.rh, s.rw];
             if (s.preset !== 'free' && s.preset !== 'original') s.preset = 'free';
           }
+          const box = currentBox(e);
           if (box && !ratioOf(e)) [box.w, box.h] = [box.h, box.w];
           rerender();
         } else if (a === 'clear') {
@@ -361,7 +405,7 @@ export const cropTool: Tool = {
     syncFields(e);
   },
   pointerDown: (e, p) => {
-    box ??= fullBox(e);
+    const box = currentBox(e) ?? resetBox(e);
     const at = { x: p.x, y: p.y };
     if (straighten) {
       drag = { kind: 'straighten', start: at, end: at };
@@ -437,14 +481,14 @@ export const cropTool: Tool = {
     return false;
   },
   overlay: (e) => {
-    if (!box) return '';
-    const z = e.zoom,
-      b = box;
+    const b = currentBox(e);
+    if (!b) return '';
+    const z = e.zoom;
     const W = e.doc.width,
       H = e.doc.height,
       pad = Math.max(W, H) * 4;
     const corners = boxCorners(b);
-    let html = `<path class="crop-shade" fill-rule="evenodd" d="M${-pad} ${-pad}H${W + pad}V${H + pad}H${-pad}Z M${corners.map((c) => `${c.x} ${c.y}`).join('L')}Z"/>`;
+    let html = shieldMarkup(e, `M${-pad} ${-pad}H${W + pad}V${H + pad}H${-pad}Z M${corners.map((c) => `${c.x} ${c.y}`).join('L')}Z`, !!drag && drag.kind !== 'straighten');
     const overlayKind = settings(e).overlay;
     html += `<g transform="translate(${b.cx} ${b.cy}) rotate(${b.angle})">`;
     if (overlayKind !== 'none') html += `<path class="crop-grid-lines" d="${overlayLines(overlayKind, b.w, b.h, z)}" stroke-width="${0.8 / z}"/>`;
@@ -477,13 +521,20 @@ export const perspectiveCropTool: Tool = {
   options: (e) => {
     const s = (e.settings.perspectiveCrop as { w?: number; h?: number; grid?: boolean } | undefined) ?? {};
     const auto = quad.length === 4 ? rectifiedSize(orderQuad(quad)) : undefined;
-    return `<label>W <input id="pc-w" type="number" min="0" step="1" value="${s.w || ''}" placeholder="${auto?.width ?? 'auto'}"> px</label><label>H <input id="pc-h" type="number" min="0" step="1" value="${s.h || ''}" placeholder="${auto?.height ?? 'auto'}"> px</label><label class="transform-setting"><input id="pc-grid" type="checkbox" ${s.grid !== false ? 'checked' : ''}>Show Grid</label><span class="hint">${quad.length < 4 ? `Click ${4 - quad.length} more corner${quad.length === 3 ? '' : 's'}, or drag a rectangle.` : 'Drag corners to match the plane, then press Enter.'}</span><span class="divider"></span><button data-command="perspective-crop.cancel" class="icon-button" title="Cancel (Escape)" aria-label="Cancel perspective crop">${svg('ban', 16)}</button><button data-command="perspective-crop.commit" class="icon-button transform-apply" title="Commit (Enter)" aria-label="Commit perspective crop" ${quad.length === 4 ? '' : 'disabled'}>${svg('check', 16)}</button>`;
+    return `<label>W <input id="pc-w" type="number" min="0" step="1" value="${s.w || ''}" placeholder="${auto?.width ?? 'auto'}"> px</label><label>H <input id="pc-h" type="number" min="0" step="1" value="${s.h || ''}" placeholder="${auto?.height ?? 'auto'}"> px</label><button type="button" data-pc-action="front" title="Use the size of the current image" ${e.hasDocument ? '' : 'disabled'}>Front Image</button><button type="button" data-pc-action="clear" title="Clear the size: the crop keeps the shape of the plane" ${s.w || s.h ? '' : 'disabled'}>Clear</button><label class="transform-setting"><input id="pc-grid" type="checkbox" ${s.grid !== false ? 'checked' : ''}>Show Grid</label><span class="hint">${quad.length < 4 ? `Click ${4 - quad.length} more corner${quad.length === 3 ? '' : 's'}, or drag a rectangle.` : 'Drag corners to match the plane, then press Enter.'}</span><span class="divider"></span><button data-command="perspective-crop.cancel" class="icon-button" title="Cancel (Escape)" aria-label="Cancel perspective crop">${svg('ban', 16)}</button><button data-command="perspective-crop.commit" class="icon-button transform-apply" title="Commit (Enter)" aria-label="Commit perspective crop" ${quad.length === 4 && isConvex(orderQuad(quad)) ? '' : 'disabled'}>${svg('check', 16)}</button>`;
   },
   bindOptions: ({ e, el }) => {
     refocusAfterChoice(e, el);
     const s = ((e.settings.perspectiveCrop as Record<string, unknown> | undefined) ??= {}) as { w?: number; h?: number; grid?: boolean };
     e.settings.perspectiveCrop = s;
     el.querySelector<HTMLInputElement>('#pc-w')?.addEventListener('change', (ev) => (s.w = Math.max(0, Math.round(Number((ev.target as HTMLInputElement).value) || 0))));
+    el.querySelectorAll<HTMLButtonElement>('[data-pc-action]').forEach((b) =>
+      b.addEventListener('click', () => {
+        if (b.dataset.pcAction === 'front') [s.w, s.h] = [e.doc.width, e.doc.height];
+        else s.w = s.h = 0;
+        e.options();
+      }),
+    );
     el.querySelector<HTMLInputElement>('#pc-h')?.addEventListener('change', (ev) => (s.h = Math.max(0, Math.round(Number((ev.target as HTMLInputElement).value) || 0))));
     el.querySelector<HTMLInputElement>('#pc-grid')?.addEventListener('change', (ev) => {
       s.grid = (ev.target as HTMLInputElement).checked;
@@ -575,7 +626,7 @@ export const cropCommands: Command[] = [
     hidden: true,
     recordable: false,
     run: (e) => {
-      box = fullBox(e);
+      resetBox(e);
       straighten = false;
       e.options();
       e.overlay();
@@ -587,7 +638,7 @@ export const cropCommands: Command[] = [
     hidden: true,
     recordable: false,
     run: (e) => {
-      box = fullBox(e);
+      resetBox(e);
       e.options();
       e.overlay();
     },

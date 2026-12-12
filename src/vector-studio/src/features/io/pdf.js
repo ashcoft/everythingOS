@@ -11,7 +11,7 @@
  *   layers with opacity or blending become transparency-group form XObjects.
  * - Gradients: axial/radial shadings with stitching functions (fills paint
  *   the shading inside a clip; strokes use a shading pattern). Stop opacity
- *   is approximated by the average stop opacity.
+ *   that varies across a fill or stroke is a soft mask.
  * - Freeform gradients: fills draw the blend as an image inside the shape
  *   (turned with the object); strokes and type paint with a tiling pattern
  *   holding the same image.
@@ -40,7 +40,13 @@
  */
 import { gradientGeometry, nodeBounds, visualBounds, rectsIntersect, inflate } from '../../model/geometry.js';
 import { textPieces, decoRects } from './text-segments.js';
-import { segmentCount, segmentPoints, isLine } from '../../model/bezier.js';
+import {
+  segmentCount,
+  segmentPoints,
+  isLine,
+  zeroLength,
+  capsShowDots,
+} from '../../model/bezier.js';
 import { hexToRgb } from '../../lib/color.js';
 import { dataUrlToBytes, sniffMime, jpegInfo } from './image-info.js';
 import { nodeArrowOutlines, strokedAnchors, effectiveDash, outlineSubpaths } from './outlines.js';
@@ -49,10 +55,11 @@ import { rasterEffects } from '../../render/effects.js';
 import { renderRegion } from './raster.js';
 import { multiply } from '../../lib/matrix.js';
 import { renderSubpaths, isElliptical, radialFrame } from './geometry-helpers.js';
-import { exportView } from './export-view.js';
+import { exportView, frozenDocument } from './export-view.js';
 import { exportWriters } from './hooks.js';
 import { layoutContent } from './print-layout.js';
 import { securityHandler, encryptStream, newDocumentId } from './pdf-crypto.js';
+import { privateStreamDict, pieceInfoEntry } from '../files/container.js';
 import { transformBetween } from '../icc/profiles.js';
 import { spotTint } from '../prepress/separations.js';
 import { averageColor, freeformFrame, frameFractionMatrix, freeformPixels } from '../paint/freeform.js';
@@ -79,6 +86,28 @@ export function pdfText(s) {
 
 // WinAnsi code points for the 0x80-0x9f range.
 const WIN_ANSI_EXTRA = { 0x20ac: 0x80, 0x201a: 0x82, 0x192: 0x83, 0x201e: 0x84, 0x2026: 0x85, 0x2020: 0x86, 0x2021: 0x87, 0x2c6: 0x88, 0x2030: 0x89, 0x160: 0x8a, 0x2039: 0x8b, 0x152: 0x8c, 0x17d: 0x8e, 0x2018: 0x91, 0x2019: 0x92, 0x201c: 0x93, 0x201d: 0x94, 0x2022: 0x95, 0x2013: 0x96, 0x2014: 0x97, 0x2dc: 0x98, 0x2122: 0x99, 0x161: 0x9a, 0x203a: 0x9b, 0x153: 0x9c, 0x17e: 0x9e, 0x178: 0x9f };
+
+/** Whether the standard fonts text falls back to (WinAnsi-encoded) have every character of `s`. */
+export function standardFontsCover(s) {
+  for (const ch of String(s)) {
+    const cp = ch.codePointAt(0);
+    if (!(cp < 0x80 || (cp >= 0xa0 && cp <= 0xff) || WIN_ANSI_EXTRA[cp] != null)) return false;
+  }
+  return true;
+}
+
+/** Ids of the visible type under `rootIds` with characters the standard fonts lack. */
+export function textBeyondStandardFonts(doc, rootIds) {
+  const out = [];
+  const visit = (id) => {
+    const n = doc.get(id);
+    if (!n || n.hidden) return;
+    if (n.type === 'text' && !standardFontsCover(n.text)) out.push(n.id);
+    for (const c of n.children || []) visit(c);
+  };
+  for (const id of rootIds) visit(id);
+  return out;
+}
 
 /** Text for a WinAnsi-encoded Type 1 font as a literal string (unmappable characters become '?'). */
 function winAnsiString(s) {
@@ -394,15 +423,15 @@ class PDFRenderer {
     return id;
   }
 
-  /** Function object for gradient stops (exponential or stitching). */
-  stopFunction(stops) {
+  /** Function object for gradient stops (exponential or stitching); `values` gives a stop's color components. */
+  stopFunction(stops, values = (st) => this.colorValues(st.color)) {
     const s = [...stops].sort((a, b) => a.offset - b.offset).map((x) => ({ ...x, offset: Math.max(0, Math.min(1, x.offset)) }));
     if (s[0].offset > 0) s.unshift({ ...s[0], offset: 0 });
     if (s[s.length - 1].offset < 1) s.push({ ...s[s.length - 1], offset: 1 });
     for (let i = 1; i < s.length; i++) if (s[i].offset <= s[i - 1].offset) s[i].offset = Math.min(1, s[i - 1].offset + 1e-4);
-    const col = (hex) => `[${this.colorValues(hex).map((v) => pdfNum(v)).join(' ')}]`;
+    const col = (st) => `[${values(st).map((v) => pdfNum(v)).join(' ')}]`;
     const fns = [];
-    for (let i = 0; i + 1 < s.length; i++) fns.push(`<< /FunctionType 2 /Domain [0 1] /C0 ${col(s[i].color)} /C1 ${col(s[i + 1].color)} /N 1 >>`);
+    for (let i = 0; i + 1 < s.length; i++) fns.push(`<< /FunctionType 2 /Domain [0 1] /C0 ${col(s[i])} /C1 ${col(s[i + 1])} /N 1 >>`);
     if (fns.length === 1) return fns[0];
     const bounds = s.slice(1, -1).map((x) => pdfNum(x.offset, 5));
     return `<< /FunctionType 3 /Domain [0 1] /Functions [${fns.join(' ')}] /Bounds [${bounds.join(' ')}] /Encode [${fns.map(() => '0 1').join(' ')}] >>`;
@@ -412,12 +441,13 @@ class PDFRenderer {
    * Shading object for a gradient paint: { id, frame }. Elliptical radial
    * gradients are defined around the origin and placed by `frame` (a
    * matrix to concatenate before painting), like the canvas renderer.
+   * With `alpha`, the shading is gray: the stops' opacities (for a soft mask).
    */
-  shadingFor(paint, node) {
+  shadingFor(paint, node, alpha = false) {
     const b = nodeBounds(this.doc, node) || { x: 0, y: 0, w: 1, h: 1 };
     const g = gradientGeometry(paint, b);
     // Midpoints become extra stops: PDF functions interpolate linearly.
-    const fn = this.stopFunction(expandStops(paint.stops));
+    const fn = this.stopFunction(expandStops(paint.stops), alpha ? (st) => [Math.max(0, Math.min(1, st.opacity ?? 1))] : undefined);
     let frame = null;
     let coords;
     if (paint.type === 'radial' && isElliptical(paint)) {
@@ -432,7 +462,7 @@ class PDFRenderer {
       const fo = focalPoint(paint, g, 1);
       coords = `[${this.f(g.x1 + fo.x)} ${this.f(g.y1 + fo.y)} ${this.f(fo.r)} ${this.f(g.x1)} ${this.f(g.y1)} ${this.f(Math.max(g.r, 1e-4))}]`;
     } else coords = `[${this.f(g.x1)} ${this.f(g.y1)} ${this.f(g.x2)} ${this.f(g.y2)}]`;
-    const body = `<< /ShadingType ${paint.type === 'radial' ? 3 : 2} /ColorSpace ${this.spaceRef} /Coords ${coords} /Function ${fn} /Extend [true true] >>`;
+    const body = `<< /ShadingType ${paint.type === 'radial' ? 3 : 2} /ColorSpace ${alpha ? '/DeviceGray' : this.spaceRef} /Coords ${coords} /Function ${fn} /Extend [true true] >>`;
     let id = this.shadingCache.get(body);
     if (!id) {
       id = this.w.add(body);
@@ -445,6 +475,38 @@ class PDFRenderer {
   shadeOps(res, paint, node) {
     const sh = this.shadingFor(paint, node);
     return `${sh.frame ? `${sh.frame.map((v) => this.f(v)).join(' ')} cm\n` : ''}/${res.name(res.shading, 'Sh', sh.id)} sh\n`;
+  }
+
+  /**
+   * A gradient fill whose stops differ in opacity: a luminosity soft mask
+   * holding the same shading in gray (each stop's opacity as its level)
+   * inside `clip`. Returns an ExtGState id, or null when the opacity is the
+   * same everywhere (it then goes into the constant alpha) or PDF/X-1a
+   * forbids transparency.
+   */
+  gradientMask(paint, node, clip) {
+    if (!varyingAlpha(paint) || this.opts.pdfx === 'x1a') return null;
+    const b = inflate(nodeBounds(this.doc, node) || { x: 0, y: 0, w: 1, h: 1 }, 1);
+    const res = new Resources();
+    const sh = this.shadingFor(paint, node, true);
+    const ops = `${clip}${sh.frame ? `${sh.frame.map((v) => this.f(v)).join(' ')} cm\n` : ''}/${res.name(res.shading, 'Sh', sh.id)} sh\n`;
+    const group = this.w.addStream(`/Type /XObject /Subtype /Form /BBox [${this.f(b.x)} ${this.f(b.y)} ${this.f(b.x + b.w)} ${this.f(b.y + b.h)}] /Group << /S /Transparency /CS /DeviceGray >> /Resources ${this.w.add(res.dict())} 0 R`, ops);
+    return this.w.add(`<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G ${group} 0 R >> >>`);
+  }
+
+  /**
+   * The same for a gradient stroke: the mask strokes the path (`state`
+   * sets its width, caps, joins and dashes) with the gray shading.
+   */
+  strokeMask(paint, node, state, path) {
+    const b = inflate(visualBounds(this.doc, node) || nodeBounds(this.doc, node) || { x: 0, y: 0, w: 1, h: 1 }, (node.strokeWidth || 0) * 2 + 1);
+    const res = new Resources();
+    const sh = this.shadingFor(paint, node, true);
+    const m = sh.frame || [1, 0, 0, 1, 0, 0];
+    const pat = this.w.add(`<< /Type /Pattern /PatternType 2 /Shading ${sh.id} 0 R /Matrix [${m.map((v) => this.f(v)).join(' ')}] >>`);
+    const ops = `${state}/Pattern CS /${res.name(res.pattern, 'P', pat)} SCN\n${path}S\n`;
+    const group = this.w.addStream(`/Type /XObject /Subtype /Form /BBox [${this.f(b.x)} ${this.f(b.y)} ${this.f(b.x + b.w)} ${this.f(b.y + b.h)}] /Group << /S /Transparency /CS /DeviceGray >> /Resources ${this.w.add(res.dict())} 0 R`, ops);
+    return this.w.add(`<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G ${group} 0 R >> >>`);
   }
 
   gradientAlpha(paint) {
@@ -609,13 +671,18 @@ class PDFRenderer {
 
   // ---- geometry ----
 
-  pathOps(subpaths) {
+  /** Path construction operators; with `caps` a zero-length subpath is a tiny segment so its caps paint. */
+  pathOps(subpaths, caps = false) {
     const f = (v) => this.f(v);
     let out = '';
     for (const sp of subpaths) {
       const a = sp.anchors;
       if (!a.length) continue;
       out += `${f(a[0].x)} ${f(a[0].y)} m\n`;
+      if (caps && zeroLength(a)) {
+        out += `${f(a[0].x + Math.max(0.001, Math.abs(a[0].x) * 5e-7))} ${f(a[0].y)} l\n`;
+        continue;
+      }
       const n = segmentCount(a, sp.closed);
       for (let i = 0; i < n; i++) {
         const c = segmentPoints(a, i);
@@ -643,11 +710,16 @@ class PDFRenderer {
   /** Draw fill and stroke of a shape-like geometry with a node's paint. */
   paintGeometry(ctx, node, subpaths, { evenOdd = false, fill = node.fill, stroke = node.strokeWidth > 0 ? node.stroke : null, strokeAlign = 'center', arrows = [], strokeSubpaths = null } = {}) {
     const res = ctx.res;
-    const path = this.pathOps(subpaths);
+    const caps = Boolean(stroke) && capsShowDots(node);
+    const path = this.pathOps(subpaths, caps);
     if (!path) return;
     const op = node.opacity ?? 1;
-    const fa = op * this.paintAlpha(fill);
-    const sa = op * this.paintAlpha(stroke);
+    // Stop opacities that vary across a gradient go into a soft mask instead of the constant alpha.
+    const masks = (p) => (p?.type === 'linear' || p?.type === 'radial') && varyingAlpha(p) && this.opts.pdfx !== 'x1a';
+    const fillMasked = masks(fill);
+    const strokeMasked = masks(stroke);
+    const fa = op * (fillMasked ? 1 : this.paintAlpha(fill));
+    const sa = op * (strokeMasked ? 1 : this.paintAlpha(stroke));
     let out = 'q\n';
     const gs = this.extGState(fill ? fa : 1, stroke ? sa : 1, node.blendMode, node);
     if (gs) out += `/${res.name(res.ext, 'GS', gs)} gs\n`;
@@ -660,7 +732,8 @@ class PDFRenderer {
         if (!img) return `${this.colorOps(res, averageColor(fill))}\n${path}${evenOdd ? 'f*' : 'f'}\n`;
         return `q\n${path}${W} n\n${img.m.map((v) => this.f(v)).join(' ')} cm\n/${res.name(res.xobject, 'Im', img.id)} Do\nQ\n`;
       }
-      return `q\n${path}${W} n\n${this.shadeOps(res, fill, node)}Q\n`;
+      const mask = fillMasked ? this.gradientMask(fill, node, `${path}${W} n\n`) : null;
+      return `q\n${mask ? `/${res.name(res.ext, 'GS', mask)} gs\n` : ''}${path}${W} n\n${this.shadeOps(res, fill, node)}Q\n`;
     };
     const strokeColor = () => {
       if (stroke.type === 'solid') return `${this.colorOps(res, stroke, true)}\n`;
@@ -671,8 +744,13 @@ class PDFRenderer {
       const pat = this.w.add(`<< /Type /Pattern /PatternType 2 /Shading ${sh.id} 0 R /Matrix [${m.map((v) => this.f(v)).join(' ')}] >>`);
       return `/Pattern CS /${res.name(res.pattern, 'P', pat)} SCN\n`;
     };
-    const strokePath = strokeSubpaths ? this.pathOps(strokeSubpaths) : path;
-    const doStroke = (scale = 1) => (stroke ? `${this.strokeState(node, scale)}${strokeColor()}${strokePath}S\n` : '');
+    const strokePath = strokeSubpaths ? this.pathOps(strokeSubpaths, caps) : path;
+    const doStroke = (scale = 1) => {
+      if (!stroke) return '';
+      const ops = `${this.strokeState(node, scale)}${strokeColor()}${strokePath}S\n`;
+      const mask = strokeMasked ? this.strokeMask(stroke, node, this.strokeState(node, scale), strokePath) : null;
+      return mask ? `q\n/${res.name(res.ext, 'GS', mask)} gs\n${ops}Q\n` : ops;
+    };
     const closedShape = subpaths.every((s) => s.closed);
     if (stroke && strokeAlign !== 'center' && closedShape) {
       out += doFill();
@@ -752,11 +830,26 @@ class PDFRenderer {
 
   text(ctx, node) {
     const runs = this.opts.outlines?.get(node.id);
-    if (runs?.length) {
+    if (runs?.length || runs?.images?.length) {
+      if (!this.opts.outlinesWanted) {
+        this.warnings.add('Type with characters the standard fonts lack was converted to outlines.');
+      }
       for (const r of runs) this.paintGeometry(ctx, { ...node, fill: r.fill, stroke: r.stroke, strokeWidth: r.strokeWidth }, r.subpaths, { fill: r.fill, stroke: r.strokeWidth > 0 ? r.stroke : null });
+      // Characters the font has no outlines for, as the canvas draws them.
+      for (const im of runs.images || []) {
+        const id = this.pixelsXObject(im);
+        const gs = this.extGState(node.opacity ?? 1, 1, node.blendMode, node);
+        const m = [im.m[0], im.m[1], -im.m[2], -im.m[3], im.m[4] + im.m[2], im.m[5] + im.m[3]];
+        ctx.ops.push(`q\n${gs ? `/${ctx.res.name(ctx.res.ext, 'GS', gs)} gs\n` : ''}${m.map((v) => this.f(v)).join(' ')} cm\n/${ctx.res.name(ctx.res.xobject, 'Im', id)} Do\nQ\n`);
+      }
       return;
     }
     if (this.opts.outlinesWanted) this.warnings.add('Text was written with a standard font because outlines are not available.');
+    if (!standardFontsCover(node.text)) {
+      this.warnings.add(
+        'Some characters are not in the standard fonts and show as "?". Convert the text to outlines to keep them.',
+      );
+    }
     const res = ctx.res;
     const { mode, items } = textPieces(node);
     if (!items.length) return;
@@ -789,9 +882,10 @@ class PDFRenderer {
         out += `BT\n/${font} ${this.f(it.size)} Tf\n${fill && stroke ? 2 : stroke ? 1 : 0} Tr\n${tc ? `${this.f(tc)} Tc\n` : ''}${this.f(hs)} 0 0 ${this.f(-vs)} ${this.f(x)} ${this.f(y)} Tm\n${winAnsiString(it.str)} Tj\nET\n`;
       }
       for (const [rx, ry, rw, rh, paint] of decoRects(st, it.size, it.deco)) {
-        // Bars in their own color set it for themselves.
-        if (paint) out += `q\n${this.colorOps(res, solid(paint))}\n${this.f(rx)} ${this.f(ry)} ${this.f(rw)} ${this.f(rh)} re f\nQ\n`;
-        else if (fill) out += `${this.f(rx)} ${this.f(ry)} ${this.f(rw)} ${this.f(rh)} re f\n`;
+        const re = `${this.f(rx)} ${this.f(ry)} ${this.f(rw)} ${this.f(rh)} re`;
+        // Bars in their own color set it for themselves; the others are painted like the glyphs.
+        if (paint) out += `q\n${this.colorOps(res, solid(paint))}\n${re} f\nQ\n`;
+        else if (fill || stroke) out += `${re} ${fill && stroke ? 'B' : fill ? 'f' : 'S'}\n`;
       }
       out += 'Q\n';
     }
@@ -884,7 +978,7 @@ class PDFRenderer {
       for (const k of kids.slice(0, -1)) await this.node(ctx, k);
       ctx.ops.push('Q\n');
       if (!mask.hidden && mask.stroke && mask.strokeWidth > 0 && (mask.type === 'path' || mask.type === 'compound')) {
-        this.paintGeometry(ctx, { ...mask, opacity: 1 }, this.subpathsOf(mask), { fill: null });
+        this.paintGeometry(ctx, { ...mask, opacity: 1 }, this.subpathsOf(mask), { fill: null, strokeAlign: mask.strokeAlign || 'center' });
       }
       return;
     }
@@ -951,7 +1045,9 @@ class PDFRenderer {
   async group(ctx, node) {
     const op = node.opacity ?? 1;
     const blend = BLEND_PDF[node.blendMode];
-    if ((op >= 1 && !blend) || this.opts.pdfx === 'x1a') {
+    // Isolate Blending and Knockout Group need a transparency group of their own, like on the canvas.
+    const own = node.type === 'group' && (node.isolate || node.knockout);
+    if ((op >= 1 && !blend && !own) || this.opts.pdfx === 'x1a') {
       if (op < 1 || blend) this.warnings.add('Some transparency could not be flattened and prints opaque.');
       await this.children(ctx, node);
       return;
@@ -962,7 +1058,7 @@ class PDFRenderer {
     if (!inner.ops.length) return;
     const b = inflate(visualBounds(this.doc, node) || ctx.cull, 2);
     const resId = this.w.add(inner.res.dict());
-    const form = this.w.addStream(`/Type /XObject /Subtype /Form /BBox [${this.f(b.x)} ${this.f(b.y)} ${this.f(b.x + b.w)} ${this.f(b.y + b.h)}] /Group << /S /Transparency /CS ${this.spaceRef} /I true >> /Resources ${resId} 0 R`, inner.ops.join(''));
+    const form = this.w.addStream(`/Type /XObject /Subtype /Form /BBox [${this.f(b.x)} ${this.f(b.y)} ${this.f(b.x + b.w)} ${this.f(b.y + b.h)}] /Group << /S /Transparency /CS ${this.spaceRef} /I true${node.knockout ? ' /K true' : ''} >> /Resources ${resId} 0 R`, inner.ops.join(''));
     const res = ctx.res;
     const gs = this.extGState(op, op, node.blendMode);
     ctx.ops.push(`q\n${gs ? `/${res.name(res.ext, 'GS', gs)} gs\n` : ''}/${res.name(res.xobject, 'Fm', form)} Do\nQ\n`);
@@ -1217,6 +1313,12 @@ const PROCESS_BARS = {
   '#404040': [0, 0, 0, 0.75],
 };
 
+/** True when a gradient's stops differ in opacity. */
+function varyingAlpha(paint) {
+  const ops = (paint?.stops || []).map((st) => st.opacity ?? 1);
+  return ops.some((o) => Math.abs(o - ops[0]) > 1e-3);
+}
+
 function makeCanvas(w, h) {
   if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(w, h);
   return Object.assign(document.createElement('canvas'), { width: w, height: h });
@@ -1342,11 +1444,13 @@ async function decodePixels(asset) {
  *   outputIntent    { name, bytes, n } (or just a name): the printing condition
  *   pdfx            'x1a' | 'x4': PDF/X identification, trim boxes, no
  *                   annotations or thumbnails, strict flattening (X-1a)
+ * and `document`: the document data a saved .ai file carries (files/container.js).
  * Returns { bytes: Uint8Array, warnings: string[] }.
  */
 export async function writePDF(source, pages, opts = {}) {
-  // Freeform fills are drawn natively (as images inside their shapes).
-  const doc = exportView(source, { native: ['freeform'] });
+  // Freeform fills are drawn natively (as images inside their shapes). Pages are written
+  // between other tasks: they all show the document as it was when the export started.
+  const doc = exportView(frozenDocument(source), { native: ['freeform'] });
   const w = new PDFWriter({ compress: opts.compress !== false, version: opts.version || '1.7' });
   w.id = newDocumentId();
   let encrypt = null;
@@ -1380,7 +1484,9 @@ export async function writePDF(source, pages, opts = {}) {
   // The XMP dates match the information dictionary's (ISO 8601, UTC, whole seconds).
   const isoDate = `${d.toISOString().slice(0, 19)}Z`;
   const metadata = opts.pdfx === 'x4' ? ` /Metadata ${w.addStream('/Type /Metadata /Subtype /XML', xmpPacket({ title, version: 'PDF/X-4', date: isoDate, id: w.id, instance: newDocumentId() }), { compress: false })} 0 R` : '';
-  w.set(catalog, `<< /Type /Catalog /Pages ${pagesId} 0 R${ocProps}${intent}${metadata} >>`);
+  // A saved document: the editable data rides along as the application's private data.
+  const piece = opts.document && !encrypt ? ` ${pieceInfoEntry(w.addStream(privateStreamDict(w.id), opts.document, { compress: false }), date)}` : '';
+  w.set(catalog, `<< /Type /Catalog /Pages ${pagesId} 0 R${ocProps}${intent}${metadata}${piece} >>`);
   // File Info metadata (doc.root.info) fills the document information dictionary.
   const list = (v) => (Array.isArray(v) ? v.join('; ') : v);
   const extra = [['Author', list(meta.author)], ['Subject', meta.description], ['Keywords', list(meta.keywords)]].filter(([, v]) => v).map(([k, v]) => `/${k} ${pdfText(v)} `).join('');

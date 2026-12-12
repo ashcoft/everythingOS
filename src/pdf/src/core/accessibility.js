@@ -977,15 +977,33 @@ export function checkAccessibility(doc, { textContents, access } = {}) {
   {
     const untagged = [],
       unreadable = [];
+    let autotaggable = false;
     // Marked content counts as tagged only when an element of the tag tree claims it; a copied
     // page keeps its MCIDs but no element points at them, so readers skip its content.
     const claimed = new Set();
     for (const element of structure?.elements || [])
       for (const { page, mcid, stream } of element.mcids)
         if (!stream) claimed.add(`${page ?? '*'}:${mcid}`);
+    // Marked content whose parent-tree entry is an Artifact element (as Word writes decorative
+    // shapes: the element names its parent but no element lists it) is an artifact, not content
+    // left out of the tree.
+    let parentTree;
+    const declaredArtifact = (index, mcid) => {
+      if (!structure) return false;
+      parentTree ??= readNumberTree(doc, structure.root.get(N('ParentTree')));
+      const key = numberOf(pages[index].node.lookup(N('StructParents')));
+      const owners = lookup(doc, parentTree.get(key));
+      const owner = owners instanceof PDFArray ? lookup(doc, owners.get(mcid)) : null;
+      return (
+        owner instanceof PDFDict && structure.role(nameOf(owner.lookup(N('S')))) === 'Artifact'
+      );
+    };
     // A tag tree too large to read whole cannot say what it leaves out.
     const unclaimed = (index, mcid) =>
-      !structure?.truncated && !claimed.has(`${index}:${mcid}`) && !claimed.has(`*:${mcid}`);
+      !structure?.truncated &&
+      !claimed.has(`${index}:${mcid}`) &&
+      !claimed.has(`*:${mcid}`) &&
+      !declaredArtifact(index, mcid);
     scans.forEach((scan, index) => {
       if (scan.error) {
         unreadable.push({
@@ -994,10 +1012,14 @@ export function checkAccessibility(doc, { textContents, access } = {}) {
         });
         return;
       }
-      const count = scan.items.filter(
+      const left = scan.items.filter(
         (item) =>
           !item.artifact && (item.mcid === undefined ? !item.tagged : unclaimed(index, item.mcid)),
-      ).length;
+      );
+      const count = left.length;
+      // Autotag tags content outside any marks, and gives orphaned marks elements, in a tagged
+      // document too.
+      if (!scan.irregular && count) autotaggable = true;
       if (count)
         untagged.push({
           page: index,
@@ -1015,7 +1037,7 @@ export function checkAccessibility(doc, { textContents, access } = {}) {
             ? 'Some pages could not be read; check them in the Tags panel of another tool.'
             : 'All content is tagged or marked as an artifact.',
         [...untagged, ...unreadable],
-        untagged.length ? (tagged ? undefined : 'tags') : undefined,
+        untagged.length && (!tagged || autotaggable) ? 'tags' : undefined,
       ),
     );
   }
@@ -1746,6 +1768,27 @@ export const normalizeRect = ([a, b, c, d]) => [
   Math.max(b, d),
 ];
 
+/** "page ref|title" of every bookmark that goes to a page of this document. */
+function outlineTargets(doc, root) {
+  const targets = new Set();
+  const seen = new Set();
+  const pending = [root?.get?.(N('First'))];
+  while (pending.length && seen.size < 100000) {
+    const ref = pending.pop();
+    const item = lookup(doc, ref);
+    if (!(item instanceof PDFDict) || seen.has(item)) continue;
+    seen.add(item);
+    const action = get(item, 'A');
+    const dest =
+      get(item, 'Dest') ?? (nameOf(get(action, 'S')) === 'GoTo' ? get(action, 'D') : null);
+    const page = dest instanceof PDFArray ? dest.get(0) : null;
+    const title = clean(textOf(get(item, 'Title')));
+    if (page instanceof PDFRef && title) targets.add(`${page}|${title}`);
+    pending.push(item.get(N('Next')), item.get(N('First')));
+  }
+  return targets;
+}
+
 /**
  * Bookmarks from the H1–H6 headings in the tag tree, nested by level, each opening the top of
  * its heading. Added after any existing bookmarks. Returns false when nothing was added.
@@ -1785,6 +1828,11 @@ export function addBookmarksFromHeadings(doc) {
   if (!entries.length) return false;
   let rootRef = doc.catalog.get(N('Outlines'));
   let root = lookup(doc, rootRef);
+  // Choosing the fix again, or on a file whose bookmarks miss a few headings, adds only the
+  // headings without one: the others are not listed a second time.
+  const listed = outlineTargets(doc, root);
+  const missing = entries.filter((entry) => !listed.has(`${pages[entry.page].ref}|${entry.title}`));
+  if (!missing.length) throw new Error('Every tagged heading already has a bookmark.');
   if (!(root instanceof PDFDict)) {
     root = doc.context.obj({ Type: 'Outlines' });
     rootRef = doc.context.register(root);
@@ -1796,7 +1844,7 @@ export function addBookmarksFromHeadings(doc) {
   // Children per node as lists of { ref, dict, kids }, linked when complete.
   const top = { ref: rootRef, dict: root, kids: [] };
   const stack = [{ level: 0, node: top }];
-  for (const entry of entries) {
+  for (const entry of missing) {
     while (stack.length > 1 && stack.at(-1).level >= entry.level) stack.pop();
     const parent = stack.at(-1).node;
     const top_ = entry.bounds ? entry.bounds[3] : null;

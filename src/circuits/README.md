@@ -1,5 +1,7 @@
 # Circuits
 
+**Live app:** [circuits.puter.com](https://circuits.puter.com/)
+
 Circuits is a free, open-source alternative to Altium Designer for schematic capture and printed circuit board layout, running in the browser on [Puter](https://developer.puter.com). Draw schematics, check them, lay out and route boards, pour copper, run design rule checks, look at the board in 3D, and export Gerber and drill files for manufacturing. Projects are stored in your own Puter cloud, or in your browser when you are not signed in.
 
 > Circuits is in early alpha. Check fabrication files with a Gerber viewer before ordering boards.
@@ -43,8 +45,8 @@ The WebAssembly kernel is committed prebuilt at `src/kernel/kernel.wasm`, so bui
 
 ## Storage
 
-Signed-in users' projects are `.circuits` files (JSON) in the app's folder of their Puter storage, and can be opened from or saved anywhere in it. Signed out, projects stay in the browser's private file storage. Preferences are a single small key-value entry. Projects can always be downloaded and opened from the device.
+Signed-in users' projects are `.circuits` files (JSON) in the app's folder of their Puter storage, and can be opened from or saved anywhere in it. Signed out, projects stay in the browser's private file storage. Preferences are a single small key-value entry. Projects can always be downloaded and opened from the device. On the Puter desktop, double-click a `.circuits` or KiCad file (or use Open with) to open it in Circuits, or drag files onto the app from a Puter folder window or your computer.
 
 ## License
 
-This repository, including all its contents, sub-projects, modules, and components, is licensed under [MIT](../../LICENSE) unless explicitly stated otherwise. Third-party libraries included in this repository may be subject to their own licenses.
+This app, including all its contents, modules, and components, is licensed under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). Third-party libraries included in this app may be subject to their own licenses.

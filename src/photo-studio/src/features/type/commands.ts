@@ -20,7 +20,7 @@ import {
 import { invalidateMeasurements } from '../../imaging/text/layout';
 import { localFontAccessSupported, prepareFonts } from '../../imaging/text/fonts';
 import { forgetFontAvailability, missingFonts } from '../../renderer/text-source';
-import { applyLayer, editLayers, insert, selectedTextLayers, session, startEdit, startNew, updateData, focusInput } from './session';
+import { applyLayer, editLayers, editMark, insert, revertToMark, selectedTextLayers, session, startEdit, startNew, updateData, focusInput } from './session';
 import { editable, forgetLayout, layoutOf, localBounds, ppiOf, replaceLayer } from './text-utils';
 import { refreshFamilies, setAntiAlias, syncTypeOptions } from './options';
 import { contoursToVectorMask } from './shape';
@@ -148,6 +148,7 @@ ${slider('bend', 'Bend')}${slider('horizontal', 'Horizontal Distortion')}${slide
     sync();
     apply(read());
   });
+  const mark = editing ? editMark() : undefined;
   apply(read());
   const result = await new Promise<Warp | null>((resolve) => {
     form.querySelector('[data-warp-cancel]')!.addEventListener('click', () => {
@@ -165,7 +166,9 @@ ${slider('bend', 'Bend')}${slider('horizontal', 'Horizontal Distortion')}${slide
   });
   const finalWarp = result && result.style !== 'none' ? result : undefined;
   if (editing) {
-    if (session) updateData(e, (d) => ({ ...d, warp: result ? finalWarp : start.warp }), 'warp');
+    // Cancelled or unchanged: no undo step is left behind.
+    if (mark && (!result || JSON.stringify(finalWarp ?? null) === JSON.stringify(start.warp ?? null))) revertToMark(e, mark);
+    else if (session) updateData(e, (d) => ({ ...d, warp: finalWarp }), 'warp');
     focusInput(e);
     return;
   }
@@ -202,7 +205,8 @@ export function installTypeCommands(e: Editor) {
       e.setTool(o === 'vertical' ? 'type-vertical' : 'type');
       return;
     }
-    await applyLayer(e, 'Change Text Orientation', (d) => (d.path ? d : { ...d, orientation: o, ...(o === 'vertical' ? { block: undefined } : {}) }));
+    // Path text and dynamic text stay horizontal.
+    await applyLayer(e, 'Change Text Orientation', (d) => (d.path || d.fit ? d : { ...d, orientation: o, ...(o === 'vertical' ? { block: undefined } : {}) }));
   };
   cmd('type.horizontal', 'Horizontal', orient('horizontal'), { checked: (e) => (currentData(e)?.orientation ?? (e.tool.includes('vertical') ? 'vertical' : 'horizontal')) === 'horizontal' });
   cmd('type.vertical', 'Vertical', orient('vertical'), { checked: (e) => (currentData(e)?.orientation ?? (e.tool.includes('vertical') ? 'vertical' : 'horizontal')) === 'vertical' });
@@ -223,12 +227,13 @@ export function installTypeCommands(e: Editor) {
     }
     if (findLayer(e.doc.layers, l.id)) await rasterizeLayer(e, l.id, 'Rasterize Type');
   }, { enabled: (e) => !!target(e) });
-  cmd('type.convert-paragraph', 'Convert to Paragraph Text', (e) => applyLayer(e, 'Convert Text Shape Type', (d) => (d.path ? dropTypePath(d, layoutOf(d, ppiOf(e))) : { ...convertParagraphMode(d, layoutOf(d, ppiOf(e))), block: undefined })), {
-    enabled: (e) => !!currentData(e),
+  cmd('type.convert-paragraph', 'Convert to Paragraph Text', (e) => applyLayer(e, 'Convert Text Shape Type', (d) => (d.fit ? d : d.path ? dropTypePath(d, layoutOf(d, ppiOf(e))) : { ...convertParagraphMode(d, layoutOf(d, ppiOf(e))), block: undefined })), {
+    // Dynamic text is released first (Type → Release Fit).
+    enabled: (e) => !!currentData(e) && !currentData(e)!.fit,
     description: 'Convert Text Shape Type: point text to paragraph text and back; path text to point text, area text to paragraph text.',
   });
   // Path text follows its path; warping does not apply to it.
-  cmd('type.warp', 'Warp Text…', (e) => warpDialog(e), { enabled: (e) => !!currentData(e) && !currentData(e)!.path });
+  cmd('type.warp', 'Warp Text…', (e) => warpDialog(e), { enabled: (e) => !!currentData(e) && !currentData(e)!.path && !currentData(e)!.fit });
   cmd('type.paste-lorem', 'Paste Lorem Ipsum', async (e) => {
     if (session) {
       insert(e, LOREM, 'paste');

@@ -1,13 +1,28 @@
 // Overview navigator: the whole timeline in miniature with the visible range
 // as a frame. Drag the frame to scroll, drag its edges to zoom, click outside
-// it to centre the view there, double-click to zoom out fully. Keyboard:
-// Left/Right scroll, +/- zoom.
+// it to centre the view there, double-click to zoom out fully, scroll to zoom
+// around the pointer. Keyboard: Left/Right scroll, +/- zoom.
 //   host.timeline() -> { rate, length, view, cursor, selection }
 //   host.setView(start, end), host.overviewPeaks(columns) -> Float32Array(min,max pairs),
-//   or an array of them (one strip per channel), or null
+//   or an array of them (one strip per channel), or null; optional host.viewMax(), the
+//   furthest frame the view can reach
 
 import { h } from '../lib/dom.js';
 import { cssVar } from '../ui/theme.js';
+
+/**
+ * The view zoomed by `factor` (< 1 zooms in) keeping frame `at` where it is on screen
+ * (inside the view; a point outside it zooms around the nearer edge), at least 16
+ * frames wide and no wider than `max`.
+ */
+export function overviewZoom(view, factor, at, max) {
+  const span = view.end - view.start;
+  const next = Math.max(16, Math.min(Math.max(16, max), span * factor));
+  const anchor = Math.max(view.start, Math.min(view.end, at));
+  const frac = span > 0 ? (anchor - view.start) / span : 0.5;
+  const start = anchor - frac * next;
+  return { start, end: start + next };
+}
 
 export class Overview {
   constructor(app, host) {
@@ -36,16 +51,55 @@ export class Overview {
       this.host.setView(0, Math.max(t.length, 1));
     });
     this.el.addEventListener('keydown', (e) => this.#keys(e));
+    // Wheel: zoom the view around the frame under the pointer; horizontal motion
+    // (or Shift) scrolls it.
+    this.el.addEventListener(
+      'wheel',
+      (e) => {
+        e.preventDefault();
+        const t = this.host.timeline();
+        const span = t.view.end - t.view.start;
+        const dx = e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX;
+        if (Math.abs(dx) > Math.abs(e.deltaY) || e.shiftKey) {
+          const shift = (dx / Math.max(1, this.width)) * this.#total(t);
+          this.host.setView(t.view.start + shift, t.view.end + shift);
+          return;
+        }
+        const next = overviewZoom(t.view, Math.pow(1.002, e.deltaY), this.#frame(e.clientX - this.el.getBoundingClientRect().left), this.host.viewMax?.() ?? Math.max(t.length, 1));
+        if (next.end - next.start !== span || next.start !== t.view.start) this.host.setView(next.start, next.end);
+      },
+      { passive: false },
+    );
     // Hover feedback matching what a drag would do: resize at the frame edges,
     // move inside it, jump elsewhere.
     this.el.addEventListener('pointermove', (e) => {
       if (e.buttons) return;
-      const t = this.host.timeline();
       const x = e.clientX - this.el.getBoundingClientRect().left;
-      const x0 = this.#x(t.view.start);
-      const x1 = this.#x(t.view.end);
-      this.el.style.cursor = Math.abs(x - x0) < 6 || Math.abs(x - x1) < 6 ? 'ew-resize' : x > x0 && x < x1 ? 'grab' : 'pointer';
+      const mode = this.#hit(x, this.host.timeline());
+      this.el.style.cursor =
+        mode === 'left' || mode === 'right' ? 'ew-resize' : mode === 'move' ? 'grab' : 'pointer';
     });
+  }
+
+  /**
+   * What a press at x grabs: the frame's 'left' or 'right' edge, the frame itself ('move'),
+   * or nothing. A frame too narrow for its edges to be told apart (a long file zoomed in)
+   * moves when grabbed as drawn; its edges are then just outside it.
+   */
+  #hit(x, t) {
+    const x0 = this.#x(t.view.start);
+    const x1 = this.#x(t.view.end);
+    if (x1 - x0 >= 18) {
+      if (Math.abs(x - x0) < 6) return 'left';
+      if (Math.abs(x - x1) < 6) return 'right';
+      return x > x0 && x < x1 ? 'move' : null;
+    }
+    const a = Math.max(0, x0);
+    const b = a + Math.max(6, Math.min(this.width, x1) - a);
+    if (x >= a - 3 && x <= b + 3) return 'move';
+    if (x >= a - 9 && x < a - 3) return 'left';
+    if (x > b + 3 && x <= b + 9) return 'right';
+    return null;
   }
 
   resize(w, hgt) {
@@ -62,7 +116,9 @@ export class Overview {
 
   #total() {
     const t = this.host.timeline();
-    return Math.max(t.length, t.view.end, 1);
+    // A fixed scale where the host knows how far its view can reach, so a short file's
+    // overview does not stretch while zooming.
+    return Math.max(t.length, t.view.end, this.host.viewMax?.() || 0, 1);
   }
 
   #x(frame) {
@@ -79,14 +135,9 @@ export class Overview {
     this.el.setPointerCapture(e.pointerId);
     const t = this.host.timeline();
     this.placePlayhead(t.cursor);
-    const x0 = this.#x(t.view.start);
-    const x1 = this.#x(t.view.end);
     const x = e.offsetX;
-    let mode;
-    if (Math.abs(x - x0) < 6) mode = 'left';
-    else if (Math.abs(x - x1) < 6) mode = 'right';
-    else if (x > x0 && x < x1) mode = 'move';
-    else {
+    let mode = this.#hit(x, t);
+    if (!mode) {
       const span = t.view.end - t.view.start;
       const c = this.#frame(x);
       this.host.setView(c - span / 2, c + span / 2);
@@ -96,9 +147,11 @@ export class Overview {
     const move = (ev) => {
       const dx = this.#frame(ev.clientX - this.el.getBoundingClientRect().left) - this.#frame(start.x);
       const v = start.view;
+      // Edge drags stop at the timeline's ends; otherwise the view would keep
+      // its span and the opposite edge would move instead.
       if (mode === 'move') this.host.setView(v.start + dx, v.end + dx);
-      else if (mode === 'left') this.host.setView(Math.min(v.start + dx, v.end - 16), v.end);
-      else this.host.setView(v.start, Math.max(v.end + dx, v.start + 16));
+      else if (mode === 'left') this.host.setView(Math.max(0, Math.min(v.start + dx, v.end - 16)), v.end);
+      else this.host.setView(v.start, Math.min(this.host.viewMax?.() ?? Infinity, Math.max(v.end + dx, v.start + 16)));
     };
     const up = () => {
       this.el.removeEventListener('pointermove', move);

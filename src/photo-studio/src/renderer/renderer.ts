@@ -9,7 +9,7 @@ import {
 } from '../model/document';
 import type { Assets } from '../model/assets';
 import type { ImageEngine } from '../engine/engine';
-import { UNIFORM_FLOATS, type Backend, type Texture } from './backend';
+import { UNIFORM_FLOATS, type Backend, type Texture, type TextureCopy } from './backend';
 import { blendingUniforms } from '../model/blending';
 import { WebGPUBackend } from './webgpu';
 import { WebGLBackend } from './webgl';
@@ -21,6 +21,7 @@ import {
   linearSrgbProfile,
 } from "../color/profile";
 import { decodeIccProfile } from "../model/psd-resources";
+import { adjustmentKey } from "./adjustment-key";
 import { floatRaster } from "../model/raster";
 import { vectorBounds, vectorMatrix, vectorUnbounded } from "../model/vector";
 import { vectorDocumentRgb, vectorColorRgb } from "../color/vector";
@@ -30,12 +31,13 @@ import type { PatternPixels } from '../model/psd-patterns';
 import { strokePixels } from "../model/vector-stroke";
 import type { FloatVectorRaster } from "../model/vector";
 import { documentPpi, placeTextRect } from "../model/text-layer";
+import { measurementGeneration } from "../imaging/text/layout";
 import { renderTextLayer, textRenderScale, usesTextFallback } from "./text-source";
 import type { StrokeRaster } from "../engine/vector";
 import type { Rect } from "../model/document";
 import { floatCoverage } from '../model/coverage';
 import { inverseMaskMatrix, pixelMaskMatrix } from '../model/pixel-mask';
-import { TILE, gridDocBounds, parseKey, tileKey, type TileGrid } from '../model/tiles';
+import { TILE, gridDocBounds, intersectRect, parseKey, tileKey, type TileGrid } from '../model/tiles';
 import { packLut, type CompiledLut } from './lut-shaders';
 import { SpatialPasses, type SpatialFilter } from './spatial-pass';
 import type { AdjustmentSpec, Transform } from '../model/document';
@@ -72,6 +74,20 @@ function layerTemplate(): Layer {
     transform: { x: 0, y: 0, width: 1, height: 1, rotation: 0 }, filters: defaultFilters(), mask: null,
     color: '#ffffff', text: '', fontSize: 12, sourceWidth: 1, sourceHeight: 1, strokes: [], children: [],
   };
+}
+/** Every source ID (`Renderer.sources`) a document's layers can use. */
+function sourceIds(doc: PhotoDocument) {
+  return new Set(
+    allLayers(doc.layers).flatMap((l) => [
+      l.id,
+      ...(hasMask(l) ? [`mask:${l.id}`] : []),
+      ...(l.pixelMask ? [`pixel-mask:${l.id}`] : []),
+      ...(l.maskGrid ? [`mask-grid:${l.id}`] : []),
+      ...(l.adjustment ? [`lut:${l.id}`] : []),
+      ...(l.artboard ? [`artboard-bg:${l.id}`] : []),
+      ...(l.frame?.shape === 'ellipse' ? [`frame-clip:${l.id}`] : []),
+    ]),
+  );
 }
 function floatBytes(bytes: Uint8ClampedArray) {
   const out = new Float32Array(bytes.length);
@@ -187,6 +203,8 @@ type SourceEntry = {
   strokePath?: Path2D;
   paintPrefix?: { key: string; texture: Texture };
   tiles?: Map<string, string>;
+  // Texture position of tile (0, 0) of a tiled source (see `tiles`).
+  tileOrigin?: { x: number; y: number };
   lut?: Float32Array;
   // Local text-space rectangle covered by an editable text texture.
   textRect?: Rect;
@@ -249,9 +267,11 @@ export class Renderer {
   // and pixel readbacks are unaffected.
   private displayLut?: { texture: Texture; uniforms: Float32Array };
   private displayLutTarget?: Texture;
+  private displayLutSource?: { size: number; data: Float32Array };
   setDisplayLut(lut: { size: number; data: Float32Array } | null) {
     if (this.displayLut) this.backend.destroy(this.displayLut.texture);
     this.displayLut = undefined;
+    this.displayLutSource = lut ?? undefined;
     if (!lut) return;
     const packed = packLut({ lut3d: lut });
     if (packed.width > this.backend.maxSize) throw new Error('This display table exceeds GPU texture limits.');
@@ -265,6 +285,84 @@ export class Renderer {
   ) {
     this.white = backend.texture(1, 1, new Uint8Array([255, 255, 255, 255]));
     this.styles = new StyleCache(backend);
+    this.watchLoss(backend);
+  }
+  private disposed = false;
+  /** Set while a lost GPU context or device is being re-created. */
+  recovering?: Promise<void>;
+  private watchLoss(backend: Backend) {
+    void backend.lost?.then(() => {
+      if (this.disposed || backend !== this.backend) return;
+      // Readbacks wait for the new backend (a lost context reads blank), but
+      // not for long: a context the browser never restores must not block
+      // saving. Recovery itself goes on.
+      const wait: Promise<void> = Promise.race([this.recover(backend).catch(() => this.reportLost()), new Promise((r) => setTimeout(r, 5000))]).then(() => {
+        if (this.recovering === wait) this.recovering = undefined;
+      });
+      this.recovering = wait;
+    });
+  }
+  /** Re-create the backend after its context or device was lost and draw
+   * the last document again; every texture is rebuilt from tiles and assets.
+   * Without a new backend the editor shows the lost-context message. */
+  private async recover(lost: Backend) {
+    let next: Backend | undefined;
+    if (lost instanceof WebGLBackend) {
+      // The browser restores a lost WebGL context when it can; say so when
+      // it takes long, but keep waiting.
+      const notice = setTimeout(() => this.reportLost(), 5000);
+      await new Promise((resolve) => this.canvas.addEventListener('webglcontextrestored', resolve, { once: true }));
+      clearTimeout(notice);
+      try {
+        if (!this.disposed) next = new WebGLBackend(this.canvas);
+      } catch {
+        // Reported below.
+      }
+    } else
+      for (let attempt = 0; attempt < 3 && !next && !this.disposed; attempt++) {
+        try {
+          next = await WebGPUBackend.create(this.canvas);
+        } catch {
+          await new Promise((r) => setTimeout(r, 500));
+        }
+      }
+    if (this.disposed) {
+      next?.dispose();
+      return;
+    }
+    if (!next) return this.reportLost();
+    // The draw in progress ran on the lost context; replace everything after it.
+    while (this.active) await this.idle.catch(() => {});
+    this.replaceBackend(next);
+    const last = this.lastRender;
+    if (last) await this.render(last.doc, last.assets).catch(() => {});
+  }
+  private reportLost() {
+    this.canvas.dispatchEvent(new CustomEvent('renderer-lost', { detail: 'The graphics processor was reset. Save your project and reload the page.' }));
+  }
+  /** Use a new backend: textures of the old one died with its context, so
+   * they are dropped (not destroyed) and rebuilt on the next draw. */
+  private replaceBackend(backend: Backend) {
+    this.backend = backend;
+    this.sources.clear();
+    this.targets = [];
+    this.cursor = 0;
+    this.final = undefined;
+    this.white = backend.texture(1, 1, new Uint8Array([255, 255, 255, 255]));
+    this.size = '';
+    this.profileKey = '';
+    this.profileDepth = 0;
+    this.profileRevision++;
+    this.fromSrgb = this.toSrgb = undefined;
+    this.displayTarget = this.displayLutTarget = undefined;
+    this.knockStack = [];
+    this.knockBase = undefined;
+    this.styles = new StyleCache(backend);
+    this.spatial = undefined;
+    const lut = this.displayLutSource;
+    this.displayLut = undefined;
+    if (lut) this.setDisplayLut(lut);
+    this.watchLoss(backend);
   }
   private styleContext(doc: PhotoDocument, assets: Assets): StyleContext {
     return {
@@ -402,7 +500,7 @@ export class Renderer {
   private async textSource(l: Layer, assets: Assets): Promise<Texture> {
     const ppi = this.document ? documentPpi(this.document) : 72;
     const scale = textRenderScale(l, this.backend.maxSize);
-    const key = JSON.stringify(["text", l.textData, ppi, scale, this.profileRevision, this.floating]);
+    const key = JSON.stringify(["text", l.textData, measurementGeneration(), ppi, scale, this.profileRevision, this.floating]);
     const old = this.sources.get(l.id);
     if (old?.key === key && old.assets === assets) return old.texture;
     const r = await renderTextLayer(l.textData!, ppi, scale);
@@ -555,7 +653,9 @@ export class Renderer {
       throw error;
     }
   }
-  private async vectorSource(l: Layer, doc: PhotoDocument, assets: Assets) {
+  // `clipped`: the layer draws inside a clipping group, whose pass needs the
+  // shape's color in the texture instead of in the uniforms.
+  private async vectorSource(l: Layer, doc: PhotoDocument, assets: Assets, clipped = false) {
     const vector = l.vector!,
       matrix = vectorMatrix(l),
       stroke = vector.stroke,
@@ -610,7 +710,7 @@ export class Renderer {
       : vectorDocumentRgb(l, doc).map(component);
     const ink = stroke && vectorColorRgb(stroke.color, doc).map(component);
     const paintMatrix = patternFill || gradientFill ? vectorPaintMatrix(l) : undefined;
-    const paintKey = patternFill || gradientFill
+    const plainKey = patternFill || gradientFill
       ? JSON.stringify([
           patternFill ?? gradientFill,
           paintMatrix,
@@ -621,6 +721,9 @@ export class Renderer {
       : stroke
         ? JSON.stringify([rgb, ink, stroke.opacity])
         : "";
+    // A solid color is baked into the texture only for clipped layers.
+    const solid = !patternFill && !gradientFill && (!stroke || !stroke.fillEnabled);
+    const paintKey = clipped && solid ? JSON.stringify(["clipped", plainKey, rgb, ink]) : plainKey;
     const reuse = old?.key === key && old.assets === assets;
     if (reuse && old.paintKey === paintKey) return old;
     const raster: FloatVectorRaster | StrokeRaster = reuse
@@ -708,6 +811,14 @@ export class Renderer {
         pixels[i * 4 + 3] = coverage[i] = raster.coverage[i] * rgba[3];
       }
     }
+    if (clipped && !pixels) {
+      const color = constantRgb ?? rgb!;
+      pixels = new Float32Array(coverage.length * 4);
+      for (let i = 0; i < coverage.length; i++) {
+        pixels.set(color, i * 4);
+        pixels[i * 4 + 3] = coverage[i];
+      }
+    }
     const texture = pixels
       ? this.backend.floatTexture(viewport.width, viewport.height, pixels)
       : this.backend.coverageTexture(viewport.width, viewport.height, coverage);
@@ -791,21 +902,34 @@ export class Renderer {
   private pixelSource(l: Layer, grid: TileGrid, assets: Assets, id = l.id) {
     const b = grid.bounds;
     if (!b) return undefined;
-    const ext = alignedExtent(b);
-    if (ext.width > this.backend.maxSize || ext.height > this.backend.maxSize)
-      throw new Error(`This GPU supports layers up to ${this.backend.maxSize} pixels per side.`);
+    let ext = alignedExtent(b);
+    const max = this.backend.maxSize;
+    // A layer larger than a texture (a big layer scaled up, say) uploads only
+    // the tiles over the canvas; its other pixels are kept, just not drawn.
+    if ((ext.width > max || ext.height > max) && this.document) {
+      const canvas = alignedExtent({ x: -grid.x, y: -grid.y, width: this.document.width, height: this.document.height });
+      const shown = intersectRect(ext, canvas);
+      if (!shown) return undefined;
+      ext = shown;
+    }
+    if (ext.width > max || ext.height > max)
+      throw new Error(`This GPU supports layers up to ${max} pixels per side.`);
     const key = JSON.stringify([ext, this.floating]);
     let entry = this.sources.get(id);
+    const store = assets.tiles;
     if (!entry || entry.key !== key || entry.assets !== assets || !entry.tiles) {
-      if (entry) this.destroySource(entry);
+      const old = entry;
       const texture = this.floating
         ? this.backend.floatTexture(ext.width, ext.height)
         : this.backend.texture(ext.width, ext.height);
       this.backend.clear(texture);
-      entry = { key, texture, assets, tiles: new Map() };
+      entry = { key, texture, assets, tiles: new Map(), tileOrigin: { x: -ext.x, y: -ext.y } };
+      // Tiles already on the GPU (this layer before it grew, the layer it was
+      // copied from, an earlier state of it) are copied there, not uploaded.
+      this.copySharedTiles(entry, grid, ext, store, old);
+      if (old) this.destroySource(old);
       this.sources.set(id, entry);
     }
-    const store = assets.tiles;
     for (let ty = ext.y / TILE; ty < (ext.y + ext.height) / TILE; ty++)
       for (let tx = ext.x / TILE; tx < (ext.x + ext.width) / TILE; tx++) {
         const k = tileKey(tx, ty),
@@ -819,6 +943,51 @@ export class Renderer {
         else entry.tiles!.delete(k);
       }
     return { texture: entry.texture, extent: { ...ext, x: ext.x + grid.x, y: ext.y + grid.y } };
+  }
+  /** Fill a new tiled source from textures that already hold some of its
+   * tiles (same tile ID and version, so the same pixels). */
+  private copySharedTiles(entry: SourceEntry, grid: TileGrid, ext: Rect, store: Assets['tiles'], old?: SourceEntry) {
+    const wanted = new Map<string, string[]>();
+    for (let ty = ext.y / TILE; ty < (ext.y + ext.height) / TILE; ty++)
+      for (let tx = ext.x / TILE; tx < (ext.x + ext.width) / TILE; tx++) {
+        const k = tileKey(tx, ty),
+          tile = grid.tiles[k];
+        if (!tile) continue;
+        const state = `${tile}:${store.version(tile)}`;
+        const at = wanted.get(state);
+        if (at) at.push(k);
+        else wanted.set(state, [k]);
+      }
+    if (!wanted.size) return;
+    const regions: TextureCopy[] = [];
+    const states: [string, string][] = [];
+    const donors = old ? [old, ...this.sources.values()] : this.sources.values();
+    for (const donor of donors) {
+      if (!donor.tiles?.size || !donor.tileOrigin || donor === entry) continue;
+      if (donor.assets !== entry.assets || donor.texture.format !== entry.texture.format) continue;
+      for (const [dk, state] of donor.tiles) {
+        const keys = wanted.get(state);
+        if (!keys) continue;
+        wanted.delete(state);
+        const [sx, sy] = parseKey(dk);
+        for (const k of keys) {
+          const [tx, ty] = parseKey(k);
+          regions.push({
+            source: donor.texture,
+            sx: sx * TILE + donor.tileOrigin.x,
+            sy: sy * TILE + donor.tileOrigin.y,
+            dx: tx * TILE + entry.tileOrigin!.x,
+            dy: ty * TILE + entry.tileOrigin!.y,
+            width: TILE,
+            height: TILE,
+          });
+          states.push([k, state]);
+        }
+      }
+      if (!wanted.size) break;
+    }
+    if (regions.length && this.backend.copy(entry.texture, regions))
+      for (const [k, state] of states) entry.tiles!.set(k, state);
   }
   // Painted layer masks are document-space coverage tiles sampled through the
   // same scalar-mask path as imported pixel masks.
@@ -870,7 +1039,7 @@ export class Renderer {
     return mask?.texture;
   }
   private lutTexture(l: Layer) {
-    const id = `lut:${l.id}`, key = JSON.stringify(l.adjustment);
+    const id = `lut:${l.id}`, key = adjustmentKey(l.adjustment);
     const old = this.sources.get(id);
     if (old?.key === key) return old.lut ? { texture: old.texture, uniforms: old.lut } : undefined;
     if (old) {
@@ -1060,8 +1229,12 @@ export class Renderer {
       // Shallow knockouts of clipped layers stop at the base.
       if (knocks) this.knockStack.push(this.copyOf(groupBack));
       try {
-        for (const c of clippedRun)
-          [groupBack, groupNext] = await this.drawLayer(c, doc, assets, groupBack, groupNext, true);
+        // Fill fades only the base's own pixels: its full-fill shape still
+        // decides where the clipped layers show.
+        if ((l.fillOpacity ?? 1) < 1) [groupBack, groupNext] = await this.clipToShape(l, clippedRun, doc, assets, groupBack, groupNext);
+        else
+          for (const c of clippedRun)
+            [groupBack, groupNext] = await this.drawLayer(c, doc, assets, groupBack, groupNext, true);
       } finally {
         if (knocks) this.knockStack.pop();
       }
@@ -1084,6 +1257,11 @@ export class Renderer {
    * kept inside the base's shape. */
   private async clipSeparately(base: Layer, run: Layer[], doc: PhotoDocument, assets: Assets, back: Texture, next: Texture): Promise<[Texture, Texture]> {
     [back, next] = await this.drawLayer(base, doc, assets, back, next);
+    return this.clipToShape(base, run, doc, assets, back, next);
+  }
+  /** Draw `run` over `back`, each kept inside the shape of `base` drawn
+   * alone at full opacity and fill (its mask applies; its effects do not). */
+  private async clipToShape(base: Layer, run: Layer[], doc: PhotoDocument, assets: Assets, back: Texture, next: Texture): Promise<[Texture, Texture]> {
     const mark = this.cursor;
     try {
       let shape = this.target(doc.width, doc.height), scratch = this.target(doc.width, doc.height);
@@ -1135,15 +1313,18 @@ export class Renderer {
         const actual = this.documentLayer(l, doc);
         const u = uniforms(actual, doc.width, doc.height, doc.width, doc.height);
         u[23] = this.boundedRgb ? 1 : 0;
-        if (clipped) u[29] = 2;
+        // The adjusted colors replace the backdrop's (by opacity and masks);
+        // its coverage stays, partly transparent pixels included.
+        u[29] = 5;
         blendingUniforms(l, u);
         const gridMask = this.gridMaskUniforms(l, u, assets);
         pixelMaskUniforms(l, u);
         this.backend.pass(back, adjusted, await this.mask(actual, assets), u, next, gridMask ?? this.pixelMask(l, assets));
         return [next, back];
       }
-      // Artboards and frames always composite their contents in isolation.
-      if (l.kind === 'group' && l.blend === 'pass through' && !l.artboard && !l.frame) {
+      // Artboards and frames always composite their contents in isolation, and
+      // so does a clipped group (its result is kept inside the base).
+      if (l.kind === 'group' && l.blend === 'pass through' && !l.artboard && !l.frame && !clipped) {
         const plain = l.opacity === 1 && !hasMask(l) && !l.maskGrid && !l.blending?.ranges && !l.blending?.exclude && Object.values(l.filters).every((v) => !v);
         if (plain) return await this.compositeInto(l.children, doc, assets, back, next);
         // Children blend with the backdrop; the group's opacity and mask then
@@ -1167,7 +1348,7 @@ export class Renderer {
       if (l.kind === 'pixel' && !pixel) return [back, next];
       const vector =
         l.kind === "vector"
-          ? await this.vectorSource(l, doc, assets)
+          ? await this.vectorSource(l, doc, assets, clipped)
           : undefined;
       const source = pixel
         ? pixel.texture
@@ -1269,10 +1450,45 @@ export class Renderer {
     // render in progress. Without the chain, two callers would both spin on
     // an already-settled `idle` promise.
     const run = this.exclusiveChain.then(() => this.runExclusive(task));
-    this.exclusiveChain = run.catch(() => {});
+    // The chain keeps no result: a readback's pixels (hundreds of megabytes
+    // for a large float image) would stay alive until the next readback.
+    this.exclusiveChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
     return run;
   }
+  // Source IDs the last canvas frame used (see `draw`).
+  private canvasSources?: Set<string>;
+  private pruneSources(keep: Set<string>) {
+    for (const [id, entry] of this.sources)
+      if (!keep.has(id)) {
+        this.destroySource(entry);
+        this.sources.delete(id);
+      }
+  }
+  // Source IDs readbacks used since the last canvas frame.
+  private readbackSources = new Set<string>();
+  private releaseTimer?: ReturnType<typeof setTimeout>;
+  /** Release sources only a readback used when no frame follows it soon. */
+  private releaseSoon() {
+    clearTimeout(this.releaseTimer);
+    this.releaseTimer = undefined;
+    const canvas = this.canvasSources;
+    if (!canvas || [...this.sources.keys()].every((id) => canvas.has(id))) return;
+    this.releaseTimer = setTimeout(() => {
+      this.releaseTimer = undefined;
+      // A draw in progress prunes (a frame) or calls this again (a readback).
+      if (this.active || this.canvasSources !== canvas) return;
+      const keep = new Set(canvas);
+      if (this.lastRender) for (const id of sourceIds(this.lastRender.doc)) keep.add(id);
+      this.pruneSources(keep);
+      this.readbackSources.clear();
+    }, 2000);
+  }
   private async runExclusive<T>(task: () => Promise<T>): Promise<T> {
+    // Readbacks from a lost context would return blank pixels.
+    while (this.recovering) await this.recovering;
     while (this.active) await this.idle.catch(() => {});
     this.active = true;
     this.exclusiveDepth++;
@@ -1280,6 +1496,7 @@ export class Renderer {
       return await task();
     } finally {
       this.exclusiveDepth--;
+      if (!this.exclusiveDepth) this.releaseSoon();
       this.active = false;
       const queued = this.queued;
       this.queued = undefined;
@@ -1301,12 +1518,13 @@ export class Renderer {
       return this.final!.format === 'rgba32float' ? this.backend.readFloat(this.final!) : this.backend.read(this.final!);
     });
   }
-  /** Composite of a document (all visible layers) as stored samples. */
-  async documentPixels(doc: PhotoDocument, assets: Assets): Promise<Uint8Array | Float32Array> {
+  /** Composite of a document (all visible layers) as stored samples, or of a
+   * rectangle of it (inside the canvas) when only part is needed. */
+  async documentPixels(doc: PhotoDocument, assets: Assets, rect?: IRect): Promise<Uint8Array | Float32Array> {
     await this.beforeReadback?.();
     return this.exclusive(async () => {
       await this.draw(doc, assets);
-      return this.final!.format === 'rgba32float' ? this.backend.readFloat(this.final!) : this.backend.read(this.final!);
+      return this.final!.format === 'rgba32float' ? this.backend.readFloat(this.final!, rect) : this.backend.read(this.final!, rect);
     });
   }
   async settle() {
@@ -1528,22 +1746,17 @@ export class Renderer {
       this.canvas.width = doc.width;
       this.canvas.height = doc.height;
     }
-    const active = new Set(
-      allLayers(doc.layers).flatMap((l) => [
-        l.id,
-        ...(hasMask(l) ? [`mask:${l.id}`] : []),
-        ...(l.pixelMask ? [`pixel-mask:${l.id}`] : []),
-        ...(l.maskGrid ? [`mask-grid:${l.id}`] : []),
-        ...(l.adjustment ? [`lut:${l.id}`] : []),
-        ...(l.artboard ? [`artboard-bg:${l.id}`] : []),
-        ...(l.frame?.shape === 'ellipse' ? [`frame-clip:${l.id}`] : []),
-      ]),
-    );
-    for (const [id, entry] of this.sources)
-      if (!active.has(id)) {
-        this.destroySource(entry);
-        this.sources.delete(id);
-      }
+    const active = sourceIds(doc);
+    // Readbacks (single layers, other states of the document) keep the
+    // canvas's textures, so the next frame does not upload every layer again.
+    // What a readback used lasts one more frame (it may have drawn a document
+    // newer than a frame still queued), then goes (or with `releaseSoon`).
+    if (this.exclusiveDepth) for (const id of active) this.readbackSources.add(id);
+    else {
+      this.canvasSources = active;
+      this.pruneSources(new Set([...active, ...this.readbackSources]));
+      this.readbackSources.clear();
+    }
     // Single-layer readbacks must not discard the canvas's style results.
     if (!this.exclusiveDepth) this.styles.prune(active);
     this.cursor = 0;
@@ -1704,6 +1917,8 @@ export class Renderer {
     };
   }
   dispose() {
+    this.disposed = true;
+    clearTimeout(this.releaseTimer);
     this.styles.dispose();
     this.spatial?.dispose();
     for (const s of this.sources.values()) this.destroySource(s);

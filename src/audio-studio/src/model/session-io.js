@@ -18,6 +18,7 @@
 import { createTrack, createClip } from './session-edits.js';
 import { cleanPresets } from '../multitrack/visibility.js';
 import { serializeVideo, parseVideoClip } from './session-video.js';
+import { createMarker } from './markers.js';
 
 export const SESSION_FORMAT = 'audio-studio-session';
 export const SESSION_VERSION = 1;
@@ -46,28 +47,38 @@ export function mediaFolderName(sessionName) {
  * { id, file, channels, sampleRate } for every source used by the session and
  * video is the video file to write ({ id, file, blob }) or null. `embedVideo`
  * stores the video in the media folder even when it is referenced on Puter.
+ * `mediaPath` and `videoPath` (id, source, defaultPath) can retain immutable cloud media paths.
  */
-export function serializeSession(session, { name = session.name, embedVideo = false } = {}) {
+export function serializeSession(session, { name = session.name, embedVideo = false, mediaPath, videoPath, mediaExt = 'wav', mediaRate = null } = {}) {
   const state = session.state;
   // A clip stretched by Sound Assistant Duration keeps its original audio for undoing the stretch.
   // A time-stretched clip keeps its original audio for restretching, a remixed clip for remixing again.
   const used = new Set(state.clips.flatMap((c) => [c.sourceId, c.soundAssistant?.duration?.orig?.sourceId, c.stretch?.sourceId, c.remix?.sourceId].filter(Boolean)));
+  // Files the session references without clips (saved with "Include all open audio files").
+  for (const id of session.referencedSources || []) if (session.pool.has(id)) used.add(id);
   const folder = mediaFolderName(name);
+  // Reserve missing files too: a new source must not take their ZIP filename.
   const taken = new Set();
+  for (const [id, src] of session.pool) {
+    if (used.has(id) && src.offline && src.file) taken.add(src.file.split('/').pop().toLowerCase());
+  }
   const media = [];
   const sources = [];
   for (const [id, src] of session.pool) {
     if (!used.has(id)) continue;
     let base = safeFileName(src.name);
-    let file = `${base}.wav`;
-    for (let i = 2; taken.has(file.toLowerCase()); i++) file = `${base} ${i}.wav`;
+    // Exports may convert the media copies (another format or rate): the names follow the format.
+    let file = `${base}.${mediaExt}`;
+    for (let i = 2; taken.has(file.toLowerCase()); i++) file = `${base} ${i}.${mediaExt}`;
     taken.add(file.toLowerCase());
-    const path = `${folder}/${file}`;
+    const defaultPath = src.offline && src.file ? src.file : `${folder}/${file}`;
+    const path = mediaPath?.(id, src, defaultPath) ?? defaultPath;
+    taken.add(path.split('/').pop().toLowerCase());
     const frames = src.channels?.[0]?.length ?? src.frames ?? 0;
-    sources.push({ id, name: src.name, file: path, sampleRate: session.sampleRate, channels: src.channels?.length ?? src.channelCount ?? 2, frames });
+    sources.push({ id, name: src.name, file: path, sampleRate: mediaRate || session.sampleRate, channels: src.channels?.length || src.channelCount || 2, frames });
     media.push({ id, file: path, channels: src.channels, sampleRate: session.sampleRate });
   }
-  const video = serializeVideo(session, { folder, embed: embedVideo, taken });
+  const video = serializeVideo(session, { folder, embed: embedVideo, taken, mediaPath: videoPath });
   const doc = {
     format: SESSION_FORMAT,
     version: SESSION_VERSION,
@@ -114,11 +125,13 @@ export function parseSession(text) {
     beatsPerBar: Number(s.beatsPerBar) || 4,
     metronome: Boolean(s.metronome),
     ...(typeof s.metronomeSound === 'string' ? { metronomeSound: s.metronomeSound } : {}),
+    ...(Array.isArray(s.metronomePattern) ? { metronomePattern: s.metronomePattern.filter((k) => typeof k === 'string').slice(0, 16) } : {}),
     autoCrossfade: s.autoCrossfade !== false,
     tracks,
     master: createTrack({ ...(s.master || {}), type: 'master' }),
     clips,
-    markers: (s.markers || []).map((m) => ({ id: m.id, name: m.name ?? '', start: Math.max(0, Math.round(m.start || 0)), duration: Math.max(0, Math.round(m.duration || 0)), type: m.type || 'cue', description: m.description || '' })),
+    // Marker ids only hold within a page: saved ones could match ids new markers get here.
+    markers: (s.markers || []).map((m) => createMarker({ name: m.name, start: m.start || 0, duration: m.duration || 0, type: m.type || 'cue', description: m.description || '' })),
   };
   // Track visibility presets (Multitrack > Track Visibility), when the session has any.
   if (s.visibilityPresets) state.visibilityPresets = cleanPresets(s.visibilityPresets, trackIds);

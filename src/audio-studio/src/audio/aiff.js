@@ -2,7 +2,7 @@
 // 32/64-bit float (fl32/fl64), mu-law and A-law, markers (MARK) and text
 // chunks (NAME, AUTH, ANNO, ID3). Written exports use src/export/writers.
 
-import { parseId3v2 } from './meta.js';
+import { parseId3v2, decodeText } from './meta.js';
 
 const str = (b, o, n) => String.fromCharCode(...b.subarray(o, o + n));
 
@@ -11,6 +11,22 @@ export function isAiff(buffer) {
   const b = new Uint8Array(buffer, 0, 12);
   const form = str(b, 8, 4);
   return str(b, 0, 4) === 'FORM' && (form === 'AIFF' || form === 'AIFC');
+}
+
+/** Whether a chunk header (printable id, size within the file) starts at `o`, or `o` is the end. */
+function isChunkAt(dv, o) {
+  if (o + 8 > dv.byteLength) return o >= dv.byteLength;
+  return isChunkIdAt(dv, o) && o + 8 + dv.getUint32(o + 4) <= dv.byteLength;
+}
+
+/** Whether the four bytes at `o` are printable ASCII, as chunk ids are. */
+function isChunkIdAt(dv, o) {
+  if (o + 4 > dv.byteLength) return false;
+  for (let i = 0; i < 4; i++) {
+    const c = dv.getUint8(o + i);
+    if (c < 0x20 || c > 0x7e) return false;
+  }
+  return true;
 }
 
 /** 80-bit IEEE 754 extended (big-endian) at `o`. */
@@ -69,12 +85,14 @@ export function parseAiff(buffer) {
   let comm = null;
   let ssnd = -1;
   let ssndSize = 0;
+  let ssndDeclared = 0;
   const marks = [];
   const meta = {};
   let o = 12;
   while (o + 8 <= b.length) {
     const id = str(b, o, 4);
     let size = dv.getUint32(o + 4);
+    const declared = size;
     const body = o + 8;
     if (body + size > b.length) size = b.length - body;
     if (id === 'COMM' && size >= 18) {
@@ -89,6 +107,7 @@ export function parseAiff(buffer) {
       const offset = dv.getUint32(body);
       ssnd = body + 8 + offset;
       ssndSize = Math.max(0, size - 8 - offset);
+      ssndDeclared = Math.max(0, declared - 8 - offset);
     } else if (id === 'MARK' && size >= 2) {
       const n = dv.getUint16(body);
       let p = body + 2;
@@ -96,7 +115,7 @@ export function parseAiff(buffer) {
         const markId = dv.getUint16(p);
         const position = dv.getUint32(p + 2);
         const len = b[p + 6];
-        const name = new TextDecoder('latin1').decode(b.subarray(p + 7, p + 7 + len));
+        const name = decodeText(b.subarray(p + 7, p + 7 + len));
         marks.push({ id: markId, start: position, duration: 0, name, description: '', type: 'cue' });
         p += 7 + len + ((len + 1) & 1);
       }
@@ -109,16 +128,21 @@ export function parseAiff(buffer) {
       for (const [k, v] of Object.entries(tags)) if (!meta[k]) meta[k] = v;
     }
     o = body + size + (size & 1);
+    // A pad byte left out after an odd-sized chunk (see parseWav): the next id is a byte early.
+    if (size & 1 && !isChunkAt(dv, o) && isChunkIdAt(dv, o - 1)) o--;
   }
   if (!comm || ssnd < 0) throw new Error('The AIFF file has no audio data.');
   const { channels: nch, bits, rate, type } = comm;
-  if (nch < 1 || !rate) throw new Error('The AIFF file header is damaged.');
+  // Corrupt fields would open thousands of channels, an absurd rate or garbage samples.
+  const damaged = () => new Error('The AIFF file header is damaged.');
+  if (nch < 1 || nch > 1024 || !(rate > 0 && rate < 2 ** 32)) throw damaged();
   const t = type.toLowerCase();
   let bytes;
   let read;
   let float = false;
   let depth = bits;
   if (t === 'none' || t === 'twos' || t === 'raw ' || t === 'in24' || t === 'in32' || t === 'sowt') {
+    if (bits < 1 || bits > 32) throw damaged();
     const little = t === 'sowt';
     bytes = Math.ceil(bits / 8);
     if (t === 'in24') bytes = 3;
@@ -138,17 +162,27 @@ export function parseAiff(buffer) {
     bytes = 4;
     float = true;
     depth = 32;
-    read = (p) => dv.getFloat32(p);
+    // NaN and infinite samples read as silence (see parseWav).
+    read = (p) => {
+      const v = dv.getFloat32(p);
+      return v - v === 0 ? v : 0;
+    };
   } else if (t === 'fl64') {
     bytes = 8;
     float = true;
     depth = 32;
-    read = (p) => dv.getFloat64(p);
+    read = (p) => {
+      const v = dv.getFloat64(p);
+      return v - v === 0 && v < 3e38 && v > -3e38 ? v : 0;
+    };
   } else if (t === 'ulaw' || t === 'alaw') {
     bytes = 1;
     depth = 16;
     read = t === 'ulaw' ? (p) => ulaw(b[p]) : (p) => alaw(b[p]);
   } else throw new Error(`AIFF-C compression "${type.trim()}" is not supported.`);
+  // AIFF has no block size to check the channel count against, but a damaged count makes the
+  // sound data the header announces far smaller than its frames need (a cut-off file does not).
+  if (comm.frames > 0 && ssndDeclared * 2 < comm.frames * bytes * nch) throw damaged();
   const frames = Math.min(comm.frames, Math.floor(ssndSize / (bytes * nch)));
   const channels = Array.from({ length: nch }, () => new Float32Array(frames));
   const stride = bytes * nch;

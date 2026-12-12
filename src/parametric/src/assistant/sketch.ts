@@ -10,12 +10,12 @@ import type { DocStore } from '../model/document';
 import type { DimensionType, Id, RelationType, SkArc, SkConstraint, SkDimension, SkEntity, SkLine, SketchFeature } from '../model/types';
 import { isDimension } from '../model/types';
 import { convertEdges } from '../sketch/convert';
-import { ORIGIN_ID, SketchIndex, arcAngles, arcRadius } from '../sketch/geom';
+import { ORIGIN_ID, SketchIndex, arcAngles, arcRadius, circumcenter } from '../sketch/geom';
 import {
-  RELATION_LABELS, availableRelations, cleanupConstraints, deleteItems, filletCorner, idFactory, kindOf, makeRelations, measureDimension,
-  mirrorEntities, nextDimName, offsetCurves, usedPoints,
+  RELATION_LABELS, addRelations, availableRelations, cleanupConstraints, deleteItems, filletCorner, idFactory, kindOf, makeRelations, measureDimension,
+  mirrorAxisDirection, mirrorEntities, nextDimName, offsetCurves, usedPoints,
 } from '../sketch/ops';
-import { buildProfiles, sketchPoints } from '../sketch/profiles';
+import { type Loop, buildProfiles, sketchPoints } from '../sketch/profiles';
 import { type SolveResult, solveSketch } from '../sketch/solver';
 import { ToolError, type Units, num } from './units';
 
@@ -39,9 +39,12 @@ export class SketchEdit {
   readonly notes: string[] = [];
   /** Ids created by this edit, in order. */
   readonly created: Id[] = [];
+  /** Points move_points moved, and where to. */
+  readonly moved: { id: Id; to: Vec2 }[] = [];
   autoRelations = true;
 
   constructor(sketch: SketchFeature, readonly frame: Frame, private units: Units, private store: DocStore) {
+    units.onUnlinked = (what, expr, mm) => this.notes.push(`${what}: "${expr}" was used as its value now, ${units.len(mm, true)}; sketch coordinates and shape sizes do not follow variables. To keep it linked, add a dimension with value "${expr}".`);
     this.sk = structuredClone(sketch);
     this.used = new Set([...this.sk.entities.map((e) => e.id), ...this.sk.constraints.map((c) => c.id), ORIGIN_ID]);
     const raw = idFactory(this.sk);
@@ -317,22 +320,32 @@ export class SketchEdit {
     const type = str(r.type).toLowerCase() as RelationType;
     if (!RELATIONS.includes(type)) throw new ToolError(`relations[${i}].type: one of ${RELATIONS.join(', ')}`);
     const refs = this.refIds(r.refs ?? r.entities, `relations[${i}].refs`);
+    if (!refs.length) throw new ToolError(`relations[${i}].refs: give the entity ids it relates`);
     const ok = availableRelations(this.sk, refs);
     if (!ok.includes(type)) {
       const kinds = refs.map((id) => `${id} (${id === ORIGIN_ID ? 'origin' : kindOf(this.sk, id)})`).join(', ');
       throw new ToolError(`relations[${i}]: ${type} cannot apply to ${kinds}. Relations that can: ${ok.join(', ') || 'none'}. Symmetric takes two points (or two lines, or two circles) then the symmetry line last.`);
     }
-    const key = (c: SkConstraint) => `${c.type}:${[...c.refs].sort().join(',')}`;
-    const existing = new Set(this.sk.constraints.filter((c) => !isDimension(c)).map(key));
-    for (const c of makeRelations(this.sk, type, refs, this.gen)) {
-      if (existing.has(key(c))) { this.notes.push(`${type} on ${c.refs.join(', ')} already exists`); continue; }
-      this.constraint(c);
-      this.created.push(c.id);
+    const res = addRelations(this.sk, makeRelations(this.sk, type, refs, this.gen));
+    for (const { c, by } of res.skipped) {
+      this.notes.push(by.type === c.type ? `${type} on ${c.refs.join(', ')} already exists` : `${type} on ${c.refs.join(', ')} is already included in the existing ${by.type} (${by.id})`);
     }
+    for (const { c, by } of res.replaced) {
+      this.notes.push(`${by.type} on ${by.refs.join(', ')} includes the existing ${c.type} (${c.id}), which was removed`);
+      const at = this.created.indexOf(c.id);
+      if (at >= 0) this.created.splice(at, 1);
+    }
+    for (const c of res.added) this.created.push(c.id);
   }
 
   private dimValue(v: unknown, type: DimensionType, what: string): number | string {
-    return this.units.parseParam(v, type === 'angle' ? 'angle' : 'length', what);
+    const p = this.units.parseParam(v, type === 'angle' ? 'angle' : 'length', what);
+    if (type === 'angle') return p;
+    // A zero size was solved, collapsing the profile, and reported done; a negative one read as conflicting constraints.
+    let mm = NaN;
+    try { mm = this.store.evalParam(p, 'length'); } catch { /* reported by the rebuild */ }
+    if (mm <= 0) throw new ToolError(`${what}: a ${type === 'radius' || type === 'diameter' ? type : 'distance'} must be greater than zero${typeof p === 'string' ? ` (${p} is ${this.units.len(mm, true)})` : ''}. For no distance, use a relation (coincident, horizontal, vertical or collinear).`);
+    return p;
   }
 
   addDimension(d: unknown, i: number) {
@@ -442,6 +455,7 @@ export class SketchEdit {
     const to = this.pt(v.to ?? v.at, `move_points[${i}].to`);
     p.x = to[0];
     p.y = to[1];
+    this.moved.push({ id, to });
   }
 
   setRadius(v: unknown, i: number) {
@@ -464,7 +478,9 @@ export class SketchEdit {
   fillet(v: unknown, i: number) {
     if (!isObj(v)) throw new ToolError(`fillets[${i}]: expected { point, radius }`);
     const r = this.units.size(v.radius, `fillets[${i}].radius`);
-    for (const id of list(v.point ?? v.points).map(str)) {
+    const corners = list(v.point ?? v.points).map(str);
+    if (!corners.length) throw new ToolError(`fillets[${i}].point: give the corner point id`);
+    for (const id of corners) {
       const before = new Set(this.sk.entities.map((e) => e.id));
       const err = filletCorner(this.sk, id, r, this.gen);
       if (err) throw new ToolError(`fillets[${i}] at ${id}: ${err}`);
@@ -486,6 +502,7 @@ export class SketchEdit {
     const ids = this.refIds(v.entities, `mirrors[${i}].entities`);
     const [axis] = this.refIds(v.axis, `mirrors[${i}].axis`);
     if (kindOf(this.sk, axis) !== 'line') throw new ToolError(`mirrors[${i}].axis: must be a line`);
+    if (!mirrorAxisDirection(this.index(), axis)) throw new ToolError(`mirrors[${i}].axis: choose a line with distinct endpoints`);
     const made = mirrorEntities(this.sk, ids, axis, this.gen);
     if (!made.length) throw new ToolError(`mirrors[${i}]: nothing was mirrored`);
     this.created.push(...made);
@@ -509,13 +526,6 @@ function num_(v: unknown, what: string): number {
   const n = typeof v === 'string' && v.trim() ? Number(v) : v;
   if (typeof n !== 'number' || !Number.isFinite(n)) throw new ToolError(`${what}: expected a number`);
   return n;
-}
-
-function circumcenter(a: Vec2, b: Vec2, c: Vec2): Vec2 | null {
-  const d = 2 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
-  if (Math.abs(d) < 1e-12) return null;
-  const a2 = a[0] ** 2 + a[1] ** 2, b2 = b[0] ** 2 + b[1] ** 2, c2 = c[0] ** 2 + c[1] ** 2;
-  return [(a2 * (b[1] - c[1]) + b2 * (c[1] - a[1]) + c2 * (a[1] - b[1])) / d, (a2 * (c[0] - b[0]) + b2 * (a[0] - c[0]) + c2 * (b[0] - a[0])) / d];
 }
 
 /** Whether m lies on the counter-clockwise arc around c from a to b. */
@@ -549,11 +559,42 @@ export function constraintLine(sk: SketchFeature, c: SkConstraint, u: Units, sto
   if (isDimension(c)) {
     let now = '';
     try { now = c.type === 'angle' ? `${num(measureDimension(sk, c), 3)}°` : u.len(measureDimension(sk, c), true); } catch { now = '?'; }
-    const set = typeof c.value === 'string' ? ` = ${c.value}` : '';
+    // Linked values are stored with their "=": " = " before it read "40 mm = =W*2".
+    const set = typeof c.value === 'string' ? ` (${c.value})` : '';
     return `${c.id} ${c.name} ${c.type} [${c.refs.join(', ')}] ${now}${set}${c.driven ? ' (driven, reference only)' : ''}`;
   }
   void store;
   return `${c.id} ${RELATION_LABELS[c.type].toLowerCase()} [${c.refs.join(', ')}]`;
+}
+
+/**
+ * The area a loop encloses, from its lines, arcs and curves themselves (Green's theorem):
+ * the polygon drawn for it reads a circle of radius 10 as 313.935, not 314.159.
+ */
+function loopArea(l: Loop): number {
+  let twice = 0;
+  for (const s of l.segs) {
+    if (s.k === 'line') twice += s.a[0] * s.b[1] - s.b[0] * s.a[1];
+    else if (s.k === 'circle') twice += (s.ccw ? 2 : -2) * Math.PI * s.r * s.r;
+    else if (s.k === 'arc') {
+      const t0 = Math.atan2(s.a[1] - s.c[1], s.a[0] - s.c[0]);
+      let sweep = Math.atan2(s.b[1] - s.c[1], s.b[0] - s.c[0]) - t0;
+      if (s.ccw) { while (sweep <= 1e-12) sweep += 2 * Math.PI; } else { while (sweep >= -1e-12) sweep -= 2 * Math.PI; }
+      const t1 = t0 + sweep;
+      twice += s.r * s.c[0] * (Math.sin(t1) - Math.sin(t0)) - s.r * s.c[1] * (Math.cos(t1) - Math.cos(t0)) + s.r * s.r * sweep;
+    } else {
+      // A cubic Bezier: x dy - y dx integrated exactly by Gauss-Legendre (the integrand is of degree 5).
+      const [p0, p1, p2, p3] = s.p;
+      const at = (t: number, d: 0 | 1) => { const u = 1 - t; return u * u * u * p0[d] + 3 * u * u * t * p1[d] + 3 * u * t * t * p2[d] + t * t * t * p3[d]; };
+      const der = (t: number, d: 0 | 1) => { const u = 1 - t; return 3 * (u * u * (p1[d] - p0[d]) + 2 * u * t * (p2[d] - p1[d]) + t * t * (p3[d] - p2[d])); };
+      const g = Math.sqrt(3 / 5);
+      for (const [x, w] of [[-g, 5 / 9], [0, 8 / 9], [g, 5 / 9]]) {
+        const t = (x + 1) / 2;
+        twice += (w / 2) * (at(t, 0) * der(t, 1) - at(t, 1) * der(t, 0));
+      }
+    }
+  }
+  return Math.abs(twice / 2);
 }
 
 /** Definition status, problems and closed profiles of a sketch. */
@@ -572,7 +613,7 @@ export function sketchReport(sk: SketchFeature, solve: SolveResult | null, u: Un
   if (prof.regions.length) {
     lines.push(`Closed profiles: ${prof.regions.length} region(s) to extrude or revolve:`);
     for (const r of prof.regions.slice(0, 12)) {
-      const area = Math.abs(r.outer.area) - r.holes.reduce((s, h) => s + Math.abs(h.area), 0);
+      const area = loopArea(r.outer) - r.holes.reduce((s, h) => s + loopArea(h), 0);
       const xs = r.outer.poly.map((p) => p[0]), ys = r.outer.poly.map((p) => p[1]);
       lines.push(`- area ${u.area(area)}, x ${u.len(Math.min(...xs))} to ${u.len(Math.max(...xs))}, y ${u.len(Math.min(...ys))} to ${u.len(Math.max(...ys))}${r.holes.length ? `, ${r.holes.length} hole(s)` : ''}, inside point ${u.pt(r.sample)}`);
     }

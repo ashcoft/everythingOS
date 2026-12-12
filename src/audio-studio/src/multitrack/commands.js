@@ -6,19 +6,22 @@ import { h, announce } from '../lib/dom.js';
 import { openDialog, promptDialog, confirmDialog } from '../ui/dialog.js';
 import { icon } from '../ui/icons.js';
 import { Session } from '../model/session.js';
+import { mergeWithLayout, relocateMergeLayouts } from '../model/merge-layout.js';
+import { restartFade } from '../model/clip-fades.js';
+import { clipPlan, metronomePattern, BEAT_KINDS } from '../model/session-graph.js';
 import * as S from '../model/session-edits.js';
 import { markersInRange } from '../model/edits.js';
 import { AudioFile } from '../model/audio-file.js';
 import { Channel } from '../audio/channel.js';
 import { createMarker, sortMarkers, MARKER_TYPES } from '../model/markers.js';
-import { pickLocalFiles, saveDocument, downloadBlob } from '../storage/files.js';
+import { pickLocalFiles, downloadBlob } from '../storage/files.js';
 import { AUDIO_ACCEPT, VIDEO_EXTENSIONS, baseName } from '../audio/decode.js';
 import { videoClip } from '../model/session-video.js';
 import * as puter from '../storage/puter.js';
-import { insertDocs, insertFiles, linkSource, newTrack, channelsAtRate, placementOptions, freeTrackShift } from './insert.js';
+import { insertDocs, insertFiles, linkSource, newTrack, channelsAtRate, placementOptions, freeTrackShift, shownAudioTracks, trackChannelsFor } from './insert.js';
 import { renderSession, renderedDoc, clipsRange } from './render.js';
-import { saveSession, exportSession, sessionZip } from './storage.js';
-import { prepareVideoBytes } from '../video/session-media.js';
+import { exportMixdown } from '../export/mixdown.js';
+import { saveSession, exportSession, prepareSessionZip } from './storage.js';
 import { openTrackEffects } from './fx-editor.js';
 import { sessionBaseName } from '../model/session-io.js';
 import { METRONOME_SOUNDS, DEFAULT_METRONOME_SOUND } from './metronome-sounds.js';
@@ -35,10 +38,19 @@ const ALIGN_PRECISIONS = [
   { id: 'medium', label: 'Medium' },
   { id: 'high', label: 'High (slow)' },
 ];
+import { pickCustomColor } from './custom-color.js';
+import { laneParams, laneInfo } from './fx-automation.js';
+import { canFreeze } from './freeze.js';
 import { templateFromState, stateFromTemplate, userTemplates, saveTemplate, deleteTemplate } from './templates.js';
+import { rateField, RATE_PROBLEM } from '../ui/rate-field.js';
 
 const session = (app) => (app.active?.kind === 'session' ? app.active : null);
 const hasSession = (app) => Boolean(session(app));
+/** For commands run by track controls with arguments: off without them (command search, shortcuts). */
+const hasArgs =
+  (...keys) =>
+  (app, args) =>
+    hasSession(app) && keys.every((k) => args?.[k] != null);
 const selected = (app) => session(app)?.clipSelection || [];
 const hasClips = (app) => selected(app).length > 0;
 const hasTimeSel = (app) => Boolean(session(app)?.hasSelection);
@@ -47,7 +59,14 @@ const selTrack = (app, args) => {
   if (!doc) return null;
   return S.findTrack(doc.state, args?.id || doc.selectedTrack);
 };
+/** The selected track when it is a shown audio track: clips on hidden tracks cannot be picked. */
+const shownAudioTrack = (app) => {
+  const t = selTrack(app);
+  return t?.type === 'audio' && !t.hidden ? t : null;
+};
 const view = (app) => app.currentView?.();
+/** False once a session was closed (while a command awaited audio work): it must not be reopened. */
+const isOpen = (app, doc) => app.documents.includes(doc);
 const audioDoc = (app) => (app.active?.kind === 'audio' ? app.active : null);
 
 const COLOR_NAMES = ['Green', 'Blue', 'Amber', 'Red', 'Violet', 'Cyan', 'Pink', 'Lime', 'Orange', 'Indigo', 'Olive', 'Slate'];
@@ -92,37 +111,95 @@ async function newSessionDialog(app) {
   });
   template.addEventListener('change', () => (delTemplate.disabled = !userTemplates(app.prefs).some((t) => t.id === template.value)));
   fillTemplates();
-  const rate = h('select.select', { 'aria-label': 'Sample rate' }, [22050, 32000, 44100, 48000, 88200, 96000, 192000].map((r) => h('option', { value: r, selected: r === (app.prefs.get('defaultRate') || 48000) }, `${r} Hz`)));
+  const rate = rateField(app.prefs.get('defaultRate') || 48000);
+  const error = h('div.dlg-error', { role: 'alert' });
   const bits = h('select.select', { 'aria-label': 'Bit depth' }, [16, 24, 32].map((b) => h('option', { value: b, selected: b === 32 }, b === 32 ? '32 (float)' : String(b))));
   const master = h('select.select', { 'aria-label': 'Mix' }, h('option', { value: '2' }, 'Stereo'), h('option', { value: '1' }, 'Mono'), h('option', { value: '6' }, '5.1'));
   master.value = String([1, 6].includes(app.prefs.get('newSessionMix')) ? app.prefs.get('newSessionMix') : 2);
+  // Where the session is saved the first time (Puter only): Save offers this folder.
+  let folder = app.prefs.get('sessionSaveFolder') || '';
+  const folderText = h('span.io-path', folder || `~/${puter.APP_DIR}`);
+  const browseFolder = h('button.btn', { type: 'button' }, 'Browse...');
+  browseFolder.addEventListener('click', async () => {
+    try {
+      if (!puter.isSignedIn() && !(await puter.signIn())) return;
+      const item = await puter.pickDirectory();
+      if (item?.path) folderText.textContent = folder = item.path;
+    } catch (err) {
+      app.notify(err?.message || 'The folder could not be chosen.', { error: true });
+    }
+  });
+  const folderRow = puter.sdk() ? [h('label', 'Folder:'), h('div.io-loc-path', icon('folder', 14), folderText, browseFolder)] : [];
   const r = await openDialog({
     title: 'New Multitrack Session',
-    body: h('div.form-grid', h('label', 'Session Name:'), name, h('label', 'Template:'), h('div.row', template, delTemplate), h('label', 'Sample Rate:'), rate, h('label', 'Bit Depth:'), bits, h('label', 'Mix:'), master),
+    body: h('div.form-grid', h('label', 'Session Name:'), name, ...folderRow, h('label', 'Template:'), h('div.row', template, delTemplate), h('label', 'Sample Rate:'), rate.el, h('label', 'Bit Depth:'), h('div.row', bits, h('span.muted', 'bits')), h('label', 'Mix:'), master, h('span'), error),
     buttons: [
       { label: 'Cancel', value: null },
       { label: 'OK', value: 'ok', primary: true },
     ],
+    onSubmit: () => {
+      error.textContent = rate.value() ? '' : RATE_PROBLEM;
+      if (!rate.value()) rate.input.focus();
+      return Boolean(rate.value());
+    },
   });
   if (r !== 'ok') return null;
   const chosen = TEMPLATES.find((t) => t.id === template.value) || userTemplates(app.prefs).find((t) => t.id === template.value);
   app.prefs.set('newSessionMix', Number(master.value));
-  return { name: `${name.value.trim() || 'Untitled Session'}.asesx`, template: chosen, sampleRate: Number(rate.value), bitDepth: Number(bits.value), masterChannels: Number(master.value) };
+  if (folder) app.prefs.set('sessionSaveFolder', folder);
+  return { name: `${name.value.trim() || 'Untitled Session'}.asesx`, template: chosen, sampleRate: rate.value(), bitDepth: Number(bits.value), masterChannels: Number(master.value) };
 }
 
-async function addTracksDialog(app) {
-  const count = h('input.input.num', { type: 'number', min: 1, max: 64, value: 1, 'aria-label': 'Number of tracks' });
-  const type = h('select.select', { 'aria-label': 'Track type' }, h('option', { value: 'stereo' }, 'Stereo Audio Track'), h('option', { value: 'mono' }, 'Mono Audio Track'), h('option', { value: 'bus' }, 'Stereo Bus Track'), h('option', { value: 'monoBus' }, 'Mono Bus Track'), h('option', { value: 'surround' }, '5.1 Audio Track'), h('option', { value: 'surroundBus' }, '5.1 Bus Track'));
+const CHANNEL_CHOICES = [
+  { value: '1', label: 'Mono' },
+  { value: '2', label: 'Stereo' },
+  { value: '6', label: '5.1' },
+];
+
+/** Add Tracks: a video track, audio tracks and bus tracks in one go. Resolves to the counts or null. */
+async function addTracksDialog(app, { videoAllowed = true } = {}) {
+  const group = (title, ...rows) => h('fieldset.dlg-group', h('legend', title), ...rows);
+  const counter = (label) => h('input.input.num', { type: 'number', min: 0, max: 64, value: 0, 'aria-label': label });
+  const channels = (label) => h('select.select', { 'aria-label': label }, CHANNEL_CHOICES.map((c) => h('option', { value: c.value, selected: c.value === '2' }, c.label)));
+  // Starts from the last choice.
+  const last = app.prefs.get('addTracks');
+  const prev = last && typeof last === 'object' ? last : {};
+  const video = h('input', { type: 'checkbox', disabled: !videoAllowed });
+  const audio = counter('Number of audio tracks');
+  audio.value = String(Number.isInteger(prev.audio) ? prev.audio : 1);
+  const audioCh = channels('Audio track channels');
+  const bus = counter('Number of bus tracks');
+  bus.value = String(Number.isInteger(prev.bus) ? prev.bus : 0);
+  const busCh = channels('Bus track channels');
+  for (const [el, v] of [[audioCh, prev.audioChannels], [busCh, prev.busChannels]]) if (CHANNEL_CHOICES.some((c) => c.value === String(v))) el.value = String(v);
+  const count = (el) => Math.max(0, Math.min(64, Math.round(Number(el.value) || 0)));
+  const body = h(
+    'div.add-tracks',
+    group('Video Track', h('label.check', video, videoAllowed ? 'Add a video track (pick a video file next)' : 'Add a video track (the session has one)')),
+    group('Audio Tracks', h('div.form-grid', h('label', 'Add:'), h('div.row', audio, h('span.muted', 'audio tracks')), h('label', 'Channels:'), audioCh)),
+    group('Bus Tracks', h('div.form-grid', h('label', 'Add:'), h('div.row', bus, h('span.muted', 'bus tracks')), h('label', 'Channels:'), busCh)),
+  );
+  // Channels apply only while there is something to add.
+  const sync = () => {
+    audioCh.disabled = !count(audio);
+    busCh.disabled = !count(bus);
+    const ok = body.closest('.dialog')?.querySelector('.btn.primary');
+    if (ok) ok.disabled = !(count(audio) || count(bus) || video.checked);
+  };
+  for (const el of [audio, bus, video]) el.addEventListener('input', sync);
+  video.addEventListener('change', sync);
+  queueMicrotask(sync);
   const r = await openDialog({
     title: 'Add Tracks',
-    body: h('div.form-grid', h('label', 'Add:'), count, h('label', 'Type:'), type),
+    body,
     buttons: [
       { label: 'Cancel', value: null },
-      { label: 'OK', value: 'ok', primary: true },
+      { label: 'Add', value: 'ok', primary: true },
     ],
   });
   if (r !== 'ok') return null;
-  return { count: Math.max(1, Math.min(64, Math.round(Number(count.value) || 1))), type: type.value };
+  app.prefs.set('addTracks', { audio: count(audio), audioChannels: Number(audioCh.value), bus: count(bus), busChannels: Number(busCh.value) });
+  return { video: video.checked && videoAllowed, audio: { count: count(audio), channels: Number(audioCh.value) }, bus: { count: count(bus), channels: Number(busCh.value) } };
 }
 
 async function sessionPropertiesDialog(app, doc) {
@@ -130,8 +207,17 @@ async function sessionPropertiesDialog(app, doc) {
   const tempo = h('input.input.num', { type: 'number', min: 20, max: 400, step: 0.1, value: s.tempo, 'aria-label': 'Tempo' });
   const beats = h('input.input.num', { type: 'number', min: 1, max: 16, value: s.beatsPerBar, 'aria-label': 'Beats per bar' });
   const xf = h('input', { type: 'checkbox', checked: s.autoCrossfade });
+  const error = h('div.dlg-error', { role: 'alert' });
   const r = await openDialog({
     title: 'Session Properties',
+    onSubmit: () => {
+      const t = Number(tempo.value);
+      const b = Number(beats.value);
+      const problem = !(tempo.value.trim() && t >= 20 && t <= 400) ? 'Enter a tempo from 20 to 400 beats per minute.' : !(Number.isInteger(b) && b >= 1 && b <= 16) ? 'Enter from 1 to 16 beats per bar.' : '';
+      error.textContent = problem;
+      if (problem) (problem.includes('tempo') ? tempo : beats).focus();
+      return !problem;
+    },
     body: h(
       'div.form-grid',
       h('label', 'Sample Rate:'),
@@ -146,6 +232,8 @@ async function sessionPropertiesDialog(app, doc) {
       h('div.row', beats, h('span.muted', 'beats per bar')),
       h('label', 'Crossfades:'),
       h('label.check', xf, 'Create crossfades when clips overlap'),
+      h('span'),
+      error,
     ),
     buttons: [
       { label: 'Cancel', value: null },
@@ -169,8 +257,9 @@ async function clipGainDialog(app, doc, clips) {
       { label: 'OK', value: 'ok', primary: true },
     ],
   });
-  if (r !== 'ok') return;
-  const g = Math.max(-48, Math.min(24, Number(input.value) || 0));
+  // An emptied field is not a value (Number('') would read as 0 dB).
+  if (r !== 'ok' || !input.value.trim() || !Number.isFinite(Number(input.value))) return;
+  const g = Math.max(-48, Math.min(24, Number(input.value)));
   doc.apply('Clip Gain', S.updateClips(doc.state, clips.map((c) => c.id), { gain: g }));
 }
 
@@ -202,14 +291,14 @@ async function matchLoudnessDialog(app, doc, clips) {
       { label: 'Match', value: 'ok', primary: true },
     ],
   });
-  if (r !== 'ok') return;
+  // An emptied field is not a target (Number('') would read as 0 dB and raise every clip).
+  if (r !== 'ok' || !target.value.trim() || !Number.isFinite(Number(target.value))) return;
   const t = Number(target.value);
-  let state = doc.state;
+  const gains = new Map();
   clips.forEach((c, i) => {
-    if (!Number.isFinite(levels[i])) return;
-    state = S.updateClips(state, [c.id], { gain: Math.max(-48, Math.min(24, Math.round((c.gain + t - levels[i]) * 10) / 10)) });
+    if (Number.isFinite(levels[i])) gains.set(c.id, Math.max(-48, Math.min(24, Math.round((c.gain + t - levels[i]) * 10) / 10)));
   });
-  doc.apply('Match Clip Loudness', state);
+  doc.apply('Match Clip Loudness', S.updateClips(doc.state, [...gains.keys()], (c) => ({ gain: gains.get(c.id) })));
 }
 
 /** The metronome sound a session uses: its own choice, else the last one picked. */
@@ -225,14 +314,59 @@ function setMetronomeSound(app, doc, id) {
   app.syncGraph();
 }
 
+const BEAT_LABELS = { down: 'Accent', up: 'Beat', sub: 'Soft', none: 'Silent' };
+
 async function metronomeDialog(app, doc) {
   const tempo = h('input.input.num', { type: 'number', min: 20, max: 400, step: 0.1, value: doc.state.tempo, 'aria-label': 'Tempo' });
   const beats = h('input.input.num', { type: 'number', min: 1, max: 16, value: doc.state.beatsPerBar, 'aria-label': 'Beats per bar' });
   const current = metronomeSoundOf(app, doc);
   const sound = h('select.select', { 'aria-label': 'Metronome sound' }, METRONOME_SOUNDS.map((x) => h('option', { value: x.id, selected: x.id === current }, x.label)));
+  // The accent pattern: one button per beat; a click steps it Accent > Beat > Soft > Silent.
+  let pattern = metronomePattern(doc.state.metronomePattern, doc.state.beatsPerBar);
+  const beatRow = h('div.metro-beats', { role: 'group', 'aria-label': 'Accent pattern' });
+  const cycle = (i, dir) => {
+    const k = BEAT_KINDS.indexOf(pattern[i]);
+    pattern = pattern.map((x, j) => (j === i ? BEAT_KINDS[(k + dir + BEAT_KINDS.length) % BEAT_KINDS.length] : x));
+    drawBeats();
+    beatRow.children[i]?.focus();
+  };
+  const drawBeats = () => {
+    beatRow.replaceChildren(
+      ...pattern.map((kind, i) =>
+        h(
+          `button.metro-beat.${kind}`,
+          {
+            type: 'button',
+            'aria-label': `Beat ${i + 1}: ${BEAT_LABELS[kind]}`,
+            title: `Beat ${i + 1}: ${BEAT_LABELS[kind]} (click to change, right-click to go back)`,
+            onclick: () => cycle(i, 1),
+            oncontextmenu: (e) => {
+              e.preventDefault();
+              cycle(i, -1);
+            },
+          },
+          String(i + 1),
+        ),
+      ),
+    );
+  };
+  beats.addEventListener('input', () => {
+    const n = Math.max(1, Math.min(16, Math.round(Number(beats.value) || 0)));
+    if (n && n !== pattern.length) {
+      pattern = metronomePattern(pattern, n);
+      drawBeats();
+    }
+  });
+  drawBeats();
+  const legend = h('div.metro-legend', BEAT_KINDS.map((k) => h('span.metro-key', h(`span.metro-swatch.${k}`), BEAT_LABELS[k])));
+  const reset = h('button.btn.sm', { type: 'button', onclick: () => { pattern = metronomePattern(null, pattern.length); drawBeats(); } }, 'Reset Pattern');
   const r = await openDialog({
     title: 'Metronome Pattern',
-    body: h('div.form-grid', h('label', 'Tempo (BPM):'), tempo, h('label', 'Beats per Bar:'), beats, h('label', 'Sound:'), h('div.row', sound, h('span.muted', 'accented first beat'))),
+    body: h(
+      'div.metro-dialog',
+      h('div.form-grid', h('label', 'Tempo (BPM):'), tempo, h('label', 'Beats per Bar:'), beats, h('label', 'Sound:'), sound),
+      h('div.metro-pattern', legend, beatRow, h('div.row', reset)),
+    ),
     buttons: [
       { label: 'Cancel', value: null },
       { label: 'OK', value: 'ok', primary: true },
@@ -240,7 +374,13 @@ async function metronomeDialog(app, doc) {
   });
   if (r !== 'ok') return;
   setMetronomeSound(app, doc, sound.value);
-  doc.apply('Metronome Pattern', { ...doc.state, tempo: Math.max(20, Math.min(400, Number(tempo.value) || 120)), beatsPerBar: Math.max(1, Math.min(16, Math.round(Number(beats.value) || 4))) });
+  const beatsPerBar = Math.max(1, Math.min(16, Math.round(Number(beats.value) || 4)));
+  const fitted = metronomePattern(pattern, beatsPerBar);
+  const plain = fitted.every((k, i) => k === (i === 0 ? 'down' : 'up'));
+  const next = { ...doc.state, tempo: Math.max(20, Math.min(400, Number(tempo.value) || 120)), beatsPerBar };
+  if (plain) delete next.metronomePattern;
+  else next.metronomePattern = fitted;
+  doc.apply('Metronome Pattern', next);
   app.prefs.set('tempo', doc.state.tempo);
   app.prefs.set('beatsPerBar', doc.state.beatsPerBar);
 }
@@ -354,6 +494,7 @@ async function speechAlign(app, doc) {
     if (err?.name === 'AbortError') return;
     throw err;
   }
+  if (!isOpen(app, doc)) return;
   const file = new AudioFile({ name: app.uniqueName(`${o.unaligned.name} Aligned`, '.wav'), sampleRate: doc.sampleRate, channels: result.channels.map((d) => Channel.fromSamples(d)) });
   app.addDocument(file, { activate: false });
   app.activate(doc);
@@ -372,10 +513,13 @@ async function speechAlign(app, doc) {
 function colorMenu(app, current, apply, { withDefault } = {}) {
   const el = app.currentView?.()?.surface;
   const r = el ? el.getBoundingClientRect() : { left: 200, top: 200 };
-  const items = S.TRACK_COLORS.map((c, i) => ({ type: 'cmd', label: COLOR_NAMES[i], enabled: true, checked: current === c, run: () => apply(c) }));
+  const items = S.TRACK_COLORS.map((c, i) => ({ type: 'cmd', label: COLOR_NAMES[i], swatch: c, enabled: true, checked: current === c, run: () => apply(c) }));
   if (withDefault) items.unshift({ type: 'cmd', label: 'Track Color', enabled: true, checked: !current, run: () => apply(null) }, { type: 'sep' });
+  const custom = Boolean(current) && !S.TRACK_COLORS.includes(current);
+  items.push({ type: 'sep' }, { type: 'cmd', label: 'Custom Color...', swatch: custom ? current : null, enabled: true, checked: custom, run: () => pickCustomColor(current, apply) });
   app.openMenu(items, { x: r.left + 40, y: r.top + 40, label: 'Color' });
 }
+
 
 // ------------------------------------------------------------------ helpers
 
@@ -403,14 +547,16 @@ async function targetSession(app, rate) {
 /** Clips cut/copied from a session: { type: 'clips', sampleRate, clips (relative), pool } */
 function clipboardFrom(doc, clips, range) {
   const t0 = range ? range[0] : Math.min(...clips.map((c) => c.start));
-  const audio = S.audioTracks(doc.state);
+  // Track offsets count shown tracks, as pasting does (clips never land on hidden tracks).
+  const audio = shownAudioTracks(doc.state);
   const idx = new Map(audio.map((t, i) => [t.id, i]));
-  const firstTrack = Math.min(...clips.map((c) => idx.get(c.trackId) ?? 0));
   let parts = clips;
   if (range) {
     const s = S.trimClipsToRange({ ...doc.state, clips: clips.map((c) => ({ ...c, locked: false })) }, clips.map((c) => c.id), range[0], range[1], (id) => doc.sourceLength(id));
     parts = s.clips.filter((c) => c.start < range[1] && S.clipEnd(c) > range[0]);
   }
+  // Track offsets count from the top track of what is copied (selected clips outside the range are not).
+  const firstTrack = Math.min(...parts.map((c) => idx.get(c.trackId) ?? 0));
   const pool = new Map();
   for (const c of parts) {
     pool.set(c.sourceId, doc.pool.get(c.sourceId));
@@ -425,18 +571,124 @@ function clipboardFrom(doc, clips, range) {
   }
   return {
     type: 'clips',
+    sessionId: doc.id,
     sampleRate: doc.sampleRate,
-    clips: parts.map((c) => ({ ...c, start: c.start - t0, trackOffset: (idx.get(c.trackId) ?? 0) - firstTrack, groupId: null })),
+    clips: relocateMergeLayouts(parts, parts.map((c) => ({ ...c, start: c.start - t0, trackOffset: (idx.get(c.trackId) ?? 0) - firstTrack, groupId: null }))),
     pool,
   };
 }
 
+const pastedSources = new WeakMap(); // destination session -> source object -> imported id
+
+function importClipboardSources(doc, clip) {
+  let cache = pastedSources.get(doc);
+  if (!cache) pastedSources.set(doc, (cache = new WeakMap()));
+  const ids = new Map();
+  let links;
+  const rememberLink = (src) => {
+    if (!src.docId) return;
+    let rates = links.get(src.docId);
+    if (!rates) links.set(src.docId, (rates = new Map()));
+    if (!rates.has(src.channelRate)) rates.set(src.channelRate, src);
+  };
+  const linkedSource = (src) => {
+    if (!src.docId) return null;
+    if (!links) {
+      // Index once on demand instead of rescanning the pool for every source.
+      links = new Map();
+      for (const current of doc.pool.values()) rememberLink(current);
+    }
+    return links.get(src.docId)?.get(src.channelRate);
+  };
+  for (const [id, src] of clip.pool) {
+    if (!src) continue;
+    const current = doc.pool.get(id);
+    const sameLink = (s) => src.docId && s.docId === src.docId && s.channelRate === src.channelRate;
+    let imported;
+    // IDs are local to each saved session. Within the original session (or
+    // the same linked waveform), keep following that source's current audio.
+    if (current && (clip.sessionId === doc.id || current === src || sameLink(current))) imported = id;
+    else if (doc.pool.has(cache.get(src))) imported = cache.get(src);
+    else {
+      const linked = linkedSource(src);
+      if (linked) imported = linked.id;
+      else {
+        imported = id;
+        while (doc.pool.has(imported)) imported = S.uid('src');
+        doc.addSource({ ...src, id: imported });
+        // Keep source details outside addSource's common fields, including
+        // the linked state and offline frame/channel counts.
+        Object.assign(doc.pool.get(imported), src, { id: imported });
+        if (links) rememberLink(doc.pool.get(imported));
+      }
+    }
+    cache.set(src, imported);
+    ids.set(id, imported);
+  }
+  return ids;
+}
+
+/**
+ * A clips clipboard at `rate`: each media source resampled (offline ones keep their place, with
+ * their frame count scaled) and the clips' frames conformed. Cached per clipboard and rate.
+ */
+const conformed = new WeakMap();
+async function conformClipboard(clip, rate) {
+  let byRate = conformed.get(clip);
+  if (!byRate) conformed.set(clip, (byRate = new Map()));
+  if (byRate.has(rate)) return byRate.get(rate);
+  const r = rate / clip.sampleRate;
+  const pool = new Map();
+  for (const [id, src] of clip.pool) {
+    if (!src) continue;
+    const from = src.channelRate || clip.sampleRate;
+    const channels = src.channels?.length ? await channelsAtRate(src.channels, from, rate) : src.channels;
+    pool.set(id, { ...src, channels, channelRate: rate, stateRef: null, ...(src.frames ? { frames: Math.round(src.frames * r) } : {}) });
+  }
+  const out = { ...clip, sessionId: null, sampleRate: rate, clips: clip.clips.map((c) => S.conformClip(c, r)), pool };
+  byRate.set(rate, out);
+  return out;
+}
+
 async function pasteClips(app, doc, clip) {
   const at = doc.cursor;
+  const rate = doc.sampleRate;
+  const selected = S.findTrack(doc.state, doc.selectedTrack);
+  const target = selected?.type === 'audio' && !selected.hidden ? selected.id : null;
+  let prepared;
+  if (clip.type === 'audio') {
+    const canPaste = () => {
+      if (!isOpen(app, doc)) return false;
+      if (doc.sampleRate === rate) return true;
+      app.notify('Paste stopped because the session sample rate changed. Review the session and paste again.', { error: true });
+      return false;
+    };
+    // Keep the clipboard and frame units chosen when Paste began. Revert can
+    // replace the destination while its audio is being converted.
+    const channels = clip.sampleRate === rate ? clip.channels : await channelsAtRate(clip.channels, clip.sampleRate, rate);
+    if (!canPaste()) return;
+    const file = new AudioFile({ name: app.uniqueName('Pasted Audio', '.wav'), sampleRate: rate, channels });
+    app.addDocument(file, { activate: false });
+    const sourceId = await linkSource(doc, file);
+    if (!canPaste()) return;
+    prepared = { channels, file, sourceId };
+  }
+  if (clip.type !== 'audio' && clip.sampleRate !== rate) {
+    // Clips from a session at another rate: their media are resampled and their frames conformed.
+    const converted = await conformClipboard(clip, rate);
+    if (!isOpen(app, doc)) return;
+    if (doc.sampleRate !== rate) {
+      app.notify('Paste stopped because the session sample rate changed. Review the session and paste again.', { error: true });
+      return;
+    }
+    clip = converted;
+  }
+  // Resolve tracks and overlap against the current timeline after preparation.
+  // A moved target stays the target; a removed/hidden target gets a new track.
   let state = doc.state;
-  const audio = () => S.audioTracks(state);
-  let base = audio().findIndex((t) => t.id === doc.selectedTrack);
-  if (base < 0) base = 0;
+  const audio = () => shownAudioTracks(state);
+  let base = audio().findIndex((t) => t.id === target);
+  if (base < 0) base = prepared && target !== null ? audio().length : 0;
   const ids = [];
   // Preferences > Multitrack: move pasted clips down to tracks where they do not overlap others.
   if (placementOptions.avoidOverlap) {
@@ -445,35 +697,30 @@ async function pasteClips(app, doc, clip) {
   }
   if (clip.type === 'audio') {
     // Waveform audio becomes a new file in the Files panel and a clip.
-    const channels = clip.sampleRate === doc.sampleRate ? clip.channels : await channelsAtRate(clip.channels, clip.sampleRate, doc.sampleRate);
-    const file = new AudioFile({ name: app.uniqueName('Pasted Audio', '.wav'), sampleRate: doc.sampleRate, channels });
-    app.addDocument(file, { activate: false });
-    app.activate(doc);
-    const sourceId = await linkSource(doc, file);
+    const { channels, file, sourceId } = prepared;
     let track = audio()[base];
     while (!track) {
-      const made = newTrack(state, { channels: Math.min(2, channels.length) });
+      const made = newTrack(state, { channels: trackChannelsFor(state, channels.length) });
       state = made.state;
       track = audio()[base];
     }
     const c = S.createClip({ trackId: track.id, sourceId, name: baseName(file.name), start: at, length: channels[0].length });
-    state = S.addClips(state, [c]);
+    state = S.addClipsOnTop(state, [c]);
     ids.push(c.id);
   } else {
-    for (const [id, src] of clip.pool) if (src && !doc.pool.has(id)) doc.pool.set(id, src);
-    if (clip.sampleRate !== doc.sampleRate) {
-      app.notify('Clips copied from a session at another sample rate cannot be pasted here.', { error: true });
-      return;
-    }
+    const sourceIds = importClipboardSources(doc, clip);
+    const pasted = [];
     for (const c of clip.clips) {
       while (!audio()[base + c.trackOffset]) {
         const made = newTrack(state, {});
         state = made.state;
       }
-      const n = S.createClip({ ...c, id: undefined, trackId: audio()[base + c.trackOffset].id, start: at + c.start });
-      state = S.addClips(state, [n]);
+      const n = S.createClip({ ...S.remapClipSources(c, sourceIds), id: undefined, trackId: audio()[base + c.trackOffset].id, start: at + c.start });
+      pasted.push(n);
       ids.push(n.id);
     }
+    // Pasted clips come to the front, like clips placed by a move.
+    state = S.addClipsOnTop(state, relocateMergeLayouts(clip.clips, pasted));
   }
   doc.apply('Paste', state, { clips: ids });
 }
@@ -595,13 +842,14 @@ export function installMultitrackCommands(app) {
     },
     run: () => {
       const doc = session(app);
-      let state = doc.state;
-      for (const c of doc.clipSelection) {
-        const f = dir === 'in' ? c.fadeIn : c.fadeOut;
+      const key = dir === 'in' ? 'fadeIn' : 'fadeOut';
+      const crossfading = new Set(S.activeCrossfades(doc.state).map((x) => (dir === 'in' ? x.in : x.out)));
+      const state = S.updateClips(doc.state, [...doc.selectedClips], (c) => {
+        const f = c[key];
         // A crossfading end keeps its overlap length; the curve shapes the crossfade.
-        const length = f.length || (S.fadeMode(state, c, dir) === 'crossfade' ? 0 : S.defaultFadeLength(c, doc.sampleRate));
-        state = S.setFade(state, [c.id], dir, { curve: S.FADE_CURVES[kind.toLowerCase()], length });
-      }
+        const length = f.length || (crossfading.has(c.id) ? 0 : S.defaultFadeLength(c, doc.sampleRate));
+        return { [key]: { ...restartFade(f), curve: S.FADE_CURVES[kind.toLowerCase()], length: Math.max(0, Math.min(c.length, Math.round(length))) } };
+      });
       doc.apply(dir === 'in' ? 'Fade In' : 'Fade Out', state);
     },
   });
@@ -632,15 +880,19 @@ export function installMultitrackCommands(app) {
     const doc = session(app);
     const v = view(app);
     const step = Math.max(1, Math.round((v?.fpp || doc.sampleRate / 1000) * 5));
-    doc.apply('Nudge', S.moveClips(doc.state, [...doc.selectedClips], dt * step, dTrack));
+    const ids = [...doc.selectedClips];
+    const moved = S.moveClips(doc.state, ids, dt * step, dTrack);
+    doc.apply('Nudge', app.prefs.get('automationFollowsClips') ? S.carryAutomation(doc.state, moved, ids) : moved);
   };
   const rendered = async (label, o) => {
     const doc = session(app);
     const data = await renderSession(app, doc, { ...o, label });
     return { doc, data };
   };
-  const mixdown = async (scope) => {
+  /** What a mixdown of `scope` renders, taken now: { doc, state, o, markers }. */
+  const mixdownJob = (scope) => {
     const doc = session(app);
+    const state = doc.state;
     let o;
     if (scope === 'time') o = { start: doc.selection.start, end: doc.selection.end };
     else if (scope === 'clips') {
@@ -648,14 +900,30 @@ export function installMultitrackCommands(app) {
       const [a, b] = clipsRange(clips);
       o = { start: a, end: b, clipIds: new Set(clips.map((c) => c.id)) };
     } else o = { start: 0, end: doc.length };
-    const { data } = await rendered('Mixing down', o);
-    // Preferences > Markers & Metadata: session markers in the range go into the mixdown.
-    const markers = app.prefs.get('markersInMixdowns') ? markersInRange(doc.state.markers, o.start, o.end).map((m) => createMarker(m)) : [];
+    // Keep output metadata with the rendered snapshot. Revert and later edits
+    // may change the live session's rate, master width or markers while we wait.
+    const markers = app.prefs.get('markersInMixdowns') ? markersInRange(state.markers, o.start, o.end).map((m) => createMarker(m)) : [];
+    return { doc, state, o, markers };
+  };
+  const exportMixdownOf = (scope) => {
+    const { doc, state, o, markers } = mixdownJob(scope);
+    return exportMixdown(app, doc, { state, ...o, markers });
+  };
+  const mixdown = async (scope) => {
+    const { doc, state, o, markers } = mixdownJob(scope);
+    const { data } = await rendered('Mixing down', { ...o, state });
+    // Over full scale is kept (32-bit float), but would clip in a fixed-point file: say so.
+    const peak = data.reduce((m, ch) => {
+      for (let i = 0; i < ch.length; i++) if (ch[i] > m || -ch[i] > m) m = Math.abs(ch[i]);
+      return m;
+    }, 0);
+    if (peak > 1) app.notify(`The mixdown peaks at +${(20 * Math.log10(peak)).toFixed(1)} dBFS. It is kept as 32-bit float; lower the master or normalize it before saving at 16 or 24 bits.`);
     // A mono master mixes down to a mono file.
-    return renderedDoc(app, doc, doc.state.master.channels === 1 ? data.slice(0, 1) : data, `${sessionBaseName(doc.name)}_mixdown`, markers);
+    return renderedDoc(app, doc, state.master.channels === 1 ? data.slice(0, 1) : data, `${sessionBaseName(doc.name)}_mixdown`, markers, state.sampleRate);
   };
   const bounce = async (scope) => {
     const doc = session(app);
+    const state = doc.state;
     let o;
     let name;
     let after = doc.selectedTrack;
@@ -681,15 +949,43 @@ export function installMultitrackCommands(app) {
       name = 'Clip Bounce';
       after = clips[clips.length - 1]?.trackId || after;
     }
-    const { data } = await rendered('Bouncing', o);
-    const file = renderedDoc(app, doc, data, name);
+    // The new track plays through the master, so the bounce leaves the master out.
+    const { data } = await rendered('Bouncing', { ...o, state, master: false });
+    // The session closed while it rendered: there is no track to put the bounce on.
+    if (!isOpen(app, doc)) return;
+    const file = renderedDoc(app, doc, data, name, [], state.sampleRate);
     app.addDocument(file, { activate: false });
+    const canCommit = () => {
+      if (!isOpen(app, doc)) return false;
+      if (doc.sampleRate === state.sampleRate) return true;
+      app.notify('Bounce stopped because the session sample rate changed. Rendered audio remains in the Files panel; review the session and insert it again.', { error: true });
+      return false;
+    };
+    // Its samples and placement use the rendered rate, even if Revert replaced
+    // the session. Keep the completed file without inserting at an old frame time.
+    if (!canCommit()) return;
     const sourceId = await linkSource(doc, file);
+    if (!canCommit()) return;
     const afterTrack = S.findTrack(doc.state, after);
-    const made = newTrack(doc.state, { name: baseName(file.name), afterId: afterTrack?.type === 'audio' ? after : undefined });
+    // A 5.1 render goes on a 5.1 track, which plays all six channels.
+    const made = newTrack(doc.state, { name: baseName(file.name), channels: data.length === 6 ? 6 : 2, afterId: afterTrack?.type === 'audio' ? after : undefined });
     const clip = S.createClip({ trackId: made.track.id, sourceId, name: baseName(file.name), start: o.start, length: data[0].length });
     doc.apply('Bounce to New Track', S.addClips(made.state, [clip]), { clips: [clip.id] });
     doc.selectTrack(made.track.id);
+  };
+  // Moving a track up or down passes the hidden tracks next to it, which cannot be seen.
+  const moveTarget = (doc, dir) => {
+    const tracks = doc?.state.tracks || [];
+    const i = tracks.findIndex((t) => t.id === doc.selectedTrack);
+    if (i < 0) return -1;
+    let j = i + dir;
+    while (tracks[j]?.hidden) j += dir;
+    return j >= 0 && j < tracks.length ? j : -1;
+  };
+  const moveSelectedTrack = (dir) => {
+    const doc = session(app);
+    const j = moveTarget(doc, dir);
+    if (j >= 0) doc.apply('Move Track', S.reorderTrack(doc.state, doc.selectedTrack, j));
   };
   const addTrack = (type, channels) => () => {
     const doc = session(app);
@@ -725,9 +1021,9 @@ export function installMultitrackCommands(app) {
         app.setStatus(`Saved template "${label.trim()}". Choose it in File > New > Multitrack Session.`);
       },
     },
-    { id: 'export.mixdownSession', label: 'Entire Session...', enabled: (a) => Boolean(session(a)?.length), run: async () => saveDocument(app, await mixdown('all'), { copy: true }) },
-    { id: 'export.mixdownTime', label: 'Time Selection...', enabled: hasTimeSel, run: async () => saveDocument(app, await mixdown('time'), { copy: true }) },
-    { id: 'export.mixdownClips', label: 'Selected Clips...', enabled: hasClips, run: async () => saveDocument(app, await mixdown('clips'), { copy: true }) },
+    { id: 'export.mixdownSession', label: 'Entire Session...', enabled: (a) => Boolean(session(a)?.length), run: () => exportMixdownOf('all') },
+    { id: 'export.mixdownTime', label: 'Time Selection...', enabled: hasTimeSel, run: () => exportMixdownOf('time') },
+    { id: 'export.mixdownClips', label: 'Selected Clips...', enabled: hasClips, run: () => exportMixdownOf('clips') },
 
     // ------------------------------------------------------ Multitrack
     { id: 'mt.addMono', label: 'Add Mono Audio Track', enabled: hasSession, run: addTrack('audio', 1) },
@@ -752,18 +1048,27 @@ export function installMultitrackCommands(app) {
       id: 'mt.addTracks',
       label: 'Add Tracks...',
       enabled: hasSession,
-      run: async () => {
+      run: async (a, args) => {
         const doc = session(app);
-        const o = await addTracksDialog(app);
+        // Arguments skip the dialog (scripts, tests): { audio: { count, channels }, bus: {...}, video }.
+        const o = args?.audio || args?.bus || args?.video ? args : await addTracksDialog(app, { videoAllowed: !videoClip(doc.state) });
         if (!o) return;
         let state = doc.state;
         let after = S.findTrack(state, doc.selectedTrack)?.type === 'master' ? undefined : doc.selectedTrack;
-        for (let i = 0; i < o.count; i++) {
-          const made = newTrack(state, { type: /bus/i.test(o.type) ? 'bus' : 'audio', channels: o.type === 'mono' || o.type === 'monoBus' ? 1 : /surround/.test(o.type) ? 6 : 2, afterId: after });
-          state = made.state;
-          after = made.track.id;
+        let added = 0;
+        for (const [type, spec] of [['audio', o.audio], ['bus', o.bus]]) {
+          for (let i = 0; i < (spec?.count || 0); i++) {
+            const made = newTrack(state, { type, channels: [1, 2, 6].includes(spec.channels) ? spec.channels : 2, afterId: after });
+            state = made.state;
+            after = made.track.id;
+            added++;
+          }
         }
-        doc.apply(o.count > 1 ? 'Add Tracks' : 'Add Track', state);
+        if (added) {
+          doc.apply(added > 1 ? 'Add Tracks' : 'Add Track', state);
+          doc.selectTrack(after);
+        }
+        if (o.video) await app.commands.run('mt.addVideoTrack');
       },
     },
     { id: 'mt.duplicateTrack', label: 'Duplicate Selected Track', enabled: (a) => selTrack(a)?.type === 'audio' || selTrack(a)?.type === 'bus', run: () => session(app).apply('Duplicate Track', S.duplicateTrack(session(app).state, selTrack(app).id)) },
@@ -782,18 +1087,8 @@ export function installMultitrackCommands(app) {
       },
     },
     { id: 'mt.deleteEmpty', label: 'Delete Empty Tracks', enabled: (a) => Boolean(session(a)?.state.tracks.some((t) => t.type === 'audio' && !session(a).state.clips.some((c) => c.trackId === t.id))), run: () => session(app).apply('Delete Empty Tracks', S.removeEmptyTracks(session(app).state)) },
-    { id: 'mt.moveTrackUp', label: 'Move Track Up', enabled: (a) => (session(a)?.state.tracks.findIndex((t) => t.id === session(a).selectedTrack) ?? -1) > 0, run: () => session(app).apply('Move Track', S.moveTrack(session(app).state, session(app).selectedTrack, -1)) },
-    {
-      id: 'mt.moveTrackDown',
-      label: 'Move Track Down',
-      enabled: (a) => {
-        const doc = session(a);
-        if (!doc) return false;
-        const i = doc.state.tracks.findIndex((t) => t.id === doc.selectedTrack);
-        return i >= 0 && i < doc.state.tracks.length - 1;
-      },
-      run: () => session(app).apply('Move Track', S.moveTrack(session(app).state, session(app).selectedTrack, 1)),
-    },
+    { id: 'mt.moveTrackUp', label: 'Move Track Up', enabled: (a) => moveTarget(session(a), -1) >= 0, run: () => moveSelectedTrack(-1) },
+    { id: 'mt.moveTrackDown', label: 'Move Track Down', enabled: (a) => moveTarget(session(a), 1) >= 0, run: () => moveSelectedTrack(1) },
     {
       id: 'mt.trackColor',
       label: 'Track Color...',
@@ -817,11 +1112,11 @@ export function installMultitrackCommands(app) {
         if (name && name.trim() && name.trim() !== t.name) doc.apply('Rename Track', S.updateTrack(doc.state, t.id, { name: name.trim() }));
       },
     },
-    { id: 'mt.setTrackInput', label: 'Track Input', enabled: hasSession, run: (a, args) => session(app).apply('Track Input', S.updateTrack(session(app).state, args.id, { input: args.input })) },
+    { id: 'mt.setTrackInput', label: 'Track Input', enabled: hasArgs('id', 'input'), run: (a, args) => session(app).apply('Track Input', S.updateTrack(session(app).state, args.id, { input: args.input })) },
     {
       id: 'mt.setTrackOutput',
       label: 'Track Output',
-      enabled: hasSession,
+      enabled: hasArgs('id', 'output'),
       run: (a, args) => {
         const doc = session(app);
         if (args.output !== 'master' && S.wouldCycle(doc.state, args.id, args.output)) {
@@ -838,8 +1133,108 @@ export function installMultitrackCommands(app) {
       const show = !t.showAutomation;
       doc.amendView((st) => S.updateTrack(st, t.id, { showAutomation: show }));
     } },
-    { id: 'mt.setAutomationMode', label: 'Automation Mode', enabled: hasSession, run: (a, args) => session(app).apply(`Automation ${args.mode[0].toUpperCase()}${args.mode.slice(1)}`, S.updateTrack(session(app).state, args.id, { mode: args.mode })) },
-    { id: 'mt.setAutomationParam', label: 'Automation Parameter', enabled: hasSession, run: (a, args) => session(app).amendView((st) => S.updateTrack(st, args.id, { autoParam: args.param, showAutomation: true })) },
+    { id: 'mt.setAutomationMode', label: 'Automation Mode', enabled: hasArgs('id', 'mode'), run: (a, args) => session(app).apply(`Automation ${args.mode[0].toUpperCase()}${args.mode.slice(1)}`, S.updateTrack(session(app).state, args.id, { mode: args.mode })) },
+    {
+      id: 'mt.setAutomationParam',
+      label: 'Automation Parameter',
+      enabled: hasArgs('id', 'param'),
+      // Picks the parameter of lane `lane` (the first by default); a parameter shown in another lane swaps places.
+      run: (a, args) => session(app).amendView((st) => {
+        const t = S.findTrack(st, args.id);
+        if (!t) return st;
+        const lanes = (t.showAutomation ? S.trackLanes(t) : t.lanes).slice();
+        const i = Math.max(0, Math.min(lanes.length - 1, args.lane ?? 0));
+        const j = lanes.indexOf(args.param);
+        if (j >= 0) lanes[j] = lanes[i];
+        lanes[i] = args.param;
+        return S.updateTrack(S.setTrackLanes(st, t.id, lanes), t.id, { showAutomation: true });
+      }),
+    },
+    {
+      id: 'mt.addAutomationLane',
+      label: 'Add Automation Lane',
+      enabled: (a, args) => {
+        const t = selTrack(a, args);
+        return Boolean(t) && laneParams(t).some((p) => !S.trackLanes(t).includes(p));
+      },
+      run: (a, args) => {
+        const t = selTrack(app, args);
+        const lanes = S.trackLanes(t);
+        const next = laneParams(t).find((p) => !lanes.includes(p));
+        session(app).amendView((st) => S.updateTrack(S.setTrackLanes(st, t.id, [...lanes, next]), t.id, { showAutomation: true }));
+      },
+    },
+    {
+      id: 'mt.removeAutomationLane',
+      label: 'Remove Automation Lane',
+      enabled: (a, args) => Boolean(selTrack(a, args)?.showAutomation),
+      run: (a, args) => {
+        const t = selTrack(app, args);
+        const lanes = S.trackLanes(t);
+        const i = args?.lane ?? lanes.length - 1;
+        const rest = lanes.filter((_, k) => k !== i);
+        // Closing the last lane closes the lanes (and remembers its parameter for next time).
+        session(app).amendView((st) => (rest.length ? S.setTrackLanes(st, t.id, rest) : S.updateTrack(S.setTrackLanes(st, t.id, lanes), t.id, { showAutomation: false })));
+      },
+    },
+    {
+      id: 'mt.previousKeyframe',
+      label: 'Previous Keyframe',
+      enabled: hasArgs('id', 'param'),
+      run: (a, args) => {
+        const t = selTrack(app, args);
+        const at = app.playhead - 1;
+        const prev = (t.automation[args.param] || []).map((p) => p.t).filter((f) => f < at).pop();
+        if (prev !== undefined) view(app)?.seek(prev);
+      },
+    },
+    {
+      id: 'mt.nextKeyframe',
+      label: 'Next Keyframe',
+      enabled: hasArgs('id', 'param'),
+      run: (a, args) => {
+        const t = selTrack(app, args);
+        const at = app.playhead + 1;
+        const next = (t.automation[args.param] || []).map((p) => p.t).find((f) => f > at);
+        if (next !== undefined) view(app)?.seek(next);
+      },
+    },
+    {
+      id: 'mt.toggleKeyframe',
+      label: 'Add or Remove Keyframe',
+      enabled: hasArgs('id', 'param'),
+      // A keyframe at the playhead (within a few pixels) is removed; otherwise one is added with the value heard there.
+      run: (a, args) => {
+        const doc = session(app);
+        const t = selTrack(app, args);
+        const lane = t.automation[args.param] || [];
+        const at = Math.round(app.playhead);
+        const fpp = view(app)?.fpp || doc.sampleRate / 100;
+        const near = Math.max(1, Math.round(fpp * 3));
+        const hit = lane.findIndex((p) => Math.abs(p.t - at) <= near);
+        let points;
+        if (hit >= 0) points = lane.filter((_, i) => i !== hit);
+        else {
+          const v = doc.controls ? doc.controls.value(t, args.param, at) : t[args.param];
+          const prev = lane.filter((p) => p.t <= at).pop();
+          const stepped = laneInfo(t, args.param).stepped;
+          points = [...lane, { t: at, v: args.param === 'mute' ? (v >= 0.5 ? 1 : 0) : v, ...(stepped || prev?.hold ? { hold: true } : {}) }];
+        }
+        doc.selectedKeys = null;
+        doc.apply(hit >= 0 ? 'Delete Keyframe' : 'Add Automation Keyframe', S.setAutomation(doc.state, t.id, args.param, points));
+      },
+    },
+    {
+      id: 'mt.clearAutomation',
+      label: 'Clear Automation Lane',
+      enabled: (a, args) => Boolean(args?.param && selTrack(a, args)?.automation[args.param]?.length),
+      run: (a, args) => {
+        const doc = session(app);
+        const t = selTrack(app, args);
+        doc.selectedKeys = null;
+        doc.apply('Clear Automation', S.setAutomation(doc.state, t.id, args.param, []));
+      },
+    },
     {
       id: 'mt.insertFiles',
       label: 'Insert Files...',
@@ -849,7 +1244,7 @@ export function installMultitrackCommands(app) {
         if (args?.docs?.length) {
           const target = session(app) || (await targetSession(app, args.docs[0].sampleRate));
           app.activate(target);
-          return insertDocs(app, target, args.docs, { at: target.cursor });
+          return insertDocs(app, target, args.docs, { at: target.cursor, ranges: args.ranges, names: args.names, sameTrack: args.sameTrack });
         }
         const doc = session(app);
         if (!doc) {
@@ -1019,7 +1414,7 @@ export function installMultitrackCommands(app) {
         const doc = session(app);
         const at = Math.round(app.playhead);
         let ids = [...doc.selectedClips];
-        if (!ids.length) ids = doc.state.clips.filter((c) => c.trackId === doc.selectedTrack).map((c) => c.id);
+        if (!ids.length) ids = doc.state.clips.filter((c) => c.trackId === shownAudioTrack(app)?.id).map((c) => c.id);
         const next = S.splitClips(doc.state, ids, at);
         if (next === doc.state) return app.setStatus('No clip under the playhead to split');
         doc.apply('Split', next);
@@ -1050,15 +1445,62 @@ export function installMultitrackCommands(app) {
         const [a, b] = clipsRange(clips);
         const trackId = clips[0].trackId;
         const graphClips = new Set(clips.map((c) => c.id));
-        // Render only these clips through clip gain, fades and envelopes (not the track).
-        const tmp = { ...doc.state, tracks: doc.state.tracks.map((t) => (t.id === trackId ? { ...t, volume: 0, pan: 0, fx: [], mode: 'off', mute: false, solo: false, output: 'master' } : t)) };
-        const data = await renderSession(app, doc, { state: tmp, start: a, end: b, clipIds: graphClips, trackId, label: 'Merging clips' });
-        const file = renderedDoc(app, doc, data, `${clips[0].name} Merged`);
+        // Render only these clips through clip gain, fades and envelopes (not the track): the
+        // merged clip still plays through the track's EQ, polarity and pan, so they stay out.
+        const dry = { volume: 0, pan: 0, fx: [], mode: 'off', mute: false, solo: false, output: 'master', invert: false, eq: { on: false, values: {} }, sends: [] };
+        const tmp = { ...doc.state, tracks: doc.state.tracks.map((t) => (t.id === trackId ? { ...t, ...dry } : t)) };
+        const renderedPlan = clipPlan(tmp);
+        const media = new Map();
+        const linkedDocs = new Map(app.documents.map((d) => [d.id, d]));
+        const data = await renderSession(app, doc, {
+          state: tmp, start: a, end: b, clipIds: graphClips, trackId, master: false, label: 'Merging clips',
+          // Capture after pending stretch/remix renders finish, not their previews.
+          onPrepared: () => {
+            for (const c of clips) {
+              for (let id = c.sourceId; id && !media.has(id); ) {
+                const src = doc.pool.get(id);
+                media.set(id, { channels: src?.channels, linked: linkedDocs.get(src?.docId) });
+                id = src?.derived?.from;
+              }
+            }
+          },
+        });
+        if (!isOpen(app, doc)) return;
+        const file = renderedDoc(app, doc, data, `${clips[0].name} Merged`, [], tmp.sampleRate);
         app.addDocument(file, { activate: false });
-        app.activate(doc);
+        const canCommit = () => {
+          if (!isOpen(app, doc)) return false;
+          const current = new Set(doc.state.clips);
+          // Unselected clips can hide these clips or supply their crossfades.
+          // Compare what was heard, allowing unrelated edits and restored Undo.
+          const currentPlan = clipPlan(doc.state);
+          const samePlan = clips.every(({ id }) => {
+            const before = renderedPlan.get(id), after = currentPlan.get(id);
+            return before === after || (before && after &&
+              before.parts.length === after.parts.length && before.parts.every(([a, b], i) => a === after.parts[i][0] && b === after.parts[i][1]) &&
+              ['fadeIn', 'fadeOut'].every((key) => before[key].length === after[key].length && before[key].curve === after[key].curve &&
+                (before[key].duration ?? before[key].length) === (after[key].duration ?? after[key].length) && (before[key].offset || 0) === (after[key].offset || 0)));
+          });
+          const sameMedia = [...media].every(([id, { channels: before, linked }]) => {
+            const src = doc.pool.get(id);
+            // Converted linked audio updates after a debounce. Its waveform may
+            // already differ while the pool (or a derived preview) is unchanged.
+            if (linked && src?.stateRef !== linked.state) return false;
+            const channels = src?.channels;
+            return channels === before || (channels?.length === before?.length && before?.every((c, i) => c === channels[i]));
+          });
+          if (doc.sampleRate === tmp.sampleRate && S.findTrack(doc.state, trackId)?.type === 'audio' && clips.every((c) => current.has(c)) && sameMedia && samePlan) return true;
+          app.notify('Merge stopped because its clips, audio, or session changed. Rendered audio remains in the Files panel; review the session and merge again.', { error: true });
+          return false;
+        };
+        // Replace only the inputs actually rendered. Later edits (including
+        // source edits with an unchanged timeline) must survive completion.
+        if (!canCommit()) return;
         const sourceId = await linkSource(doc, file);
+        if (!canCommit()) return;
         const merged = S.createClip({ trackId, sourceId, name: baseName(file.name), start: a, length: data[0].length });
-        doc.apply('Merge Clips', S.addClips(S.removeClips(doc.state, [...graphClips]), [merged]), { clips: [merged.id] });
+        const state = mergeWithLayout(doc.state, graphClips, merged);
+        doc.apply('Merge Clips', state, { clips: [merged.id] });
       },
     },
     {
@@ -1075,6 +1517,7 @@ export function installMultitrackCommands(app) {
         const doc = session(app);
         await stretchIdle(doc);
         await remixIdle(doc);
+        if (!isOpen(app, doc)) return;
         let state = doc.state;
         const made = [];
         for (const c of doc.clipSelection) {
@@ -1134,9 +1577,9 @@ export function installMultitrackCommands(app) {
       enabled: hasClips,
       run: () => {
         const doc = session(app);
-        let s = doc.state;
-        for (const c of doc.clipSelection) if (app.playhead > c.start && app.playhead < S.clipEnd(c)) s = S.trimClip(s, c.id, 'in', app.playhead, doc.sourceLength(c.sourceId));
-        doc.apply('Trim Start', s);
+        const at = app.playhead;
+        const under = doc.clipSelection.filter((c) => at > c.start && at < S.clipEnd(c)).map((c) => c.id);
+        doc.apply('Trim Start', S.trimClipsAt(doc.state, under, 'in', at, (id) => doc.sourceLength(id)));
       },
     },
     {
@@ -1145,14 +1588,27 @@ export function installMultitrackCommands(app) {
       enabled: hasClips,
       run: () => {
         const doc = session(app);
-        let s = doc.state;
-        for (const c of doc.clipSelection) if (app.playhead > c.start && app.playhead < S.clipEnd(c)) s = S.trimClip(s, c.id, 'out', app.playhead, doc.sourceLength(c.sourceId));
-        doc.apply('Trim End', s);
+        const at = app.playhead;
+        const under = doc.clipSelection.filter((c) => at > c.start && at < S.clipEnd(c)).map((c) => c.id);
+        doc.apply('Trim End', S.trimClipsAt(doc.state, under, 'out', at, (id) => doc.sourceLength(id)));
       },
     },
     { id: 'clip.lock', label: 'Lock in Time', enabled: hasClips, checked: allSelected('locked'), run: toggleSelected('locked', 'Lock Clip', 'Unlock Clip') },
-    { id: 'clip.loop', label: 'Loop', enabled: hasClips, checked: allSelected('loop'), run: toggleSelected('loop', 'Loop Clip', 'Unloop Clip') },
+    {
+      id: 'clip.loop',
+      label: 'Loop',
+      enabled: hasClips,
+      checked: allSelected('loop'),
+      run: (a, args) => {
+        const doc = session(app);
+        const clips = clipsArg(doc, args);
+        const v = !clips.every((c) => c.loop);
+        doc.apply(v ? 'Loop Clip' : 'Unloop Clip', S.setClipsLoop(doc.state, clips.map((c) => c.id), v, (id) => doc.sourceLength(id)));
+      },
+    },
     { id: 'clip.mute', label: 'Mute', enabled: hasClips, checked: allSelected('mute'), run: toggleSelected('mute', 'Mute Clip', 'Unmute Clip') },
+    { id: 'clip.splineVolume', label: 'Spline Volume Envelope', enabled: hasClips, checked: allSelected('volumeSpline'), run: toggleSelected('volumeSpline', 'Spline Envelope', 'Linear Envelope') },
+    { id: 'clip.splinePan', label: 'Spline Pan Envelope', enabled: hasClips, checked: allSelected('panSpline'), run: toggleSelected('panSpline', 'Spline Envelope', 'Linear Envelope') },
     { id: 'clip.gain', label: 'Clip Gain...', enabled: hasClips, run: () => clipGainDialog(app, session(app), selected(app)) },
     { id: 'clip.matchLoudness', label: 'Match Clip Loudness...', enabled: hasClips, run: () => matchLoudnessDialog(app, session(app), selected(app)) },
     ...['none', 'fade', 'crossfade'].flatMap((m) => [fadeModeCmd('in', m), fadeModeCmd('out', m)]),
@@ -1309,11 +1765,11 @@ export function installMultitrackCommands(app) {
         await insertDocs(app, target, [file], { at: target.cursor, range });
       },
     },
-    { id: 'edit.selectAllClipsTrack', label: 'All Clips in Selected Track', enabled: (a) => selTrack(a)?.type === 'audio', run: () => session(app).selectClips(session(app).state.clips.filter((c) => c.trackId === session(app).selectedTrack).map((c) => c.id)) },
+    { id: 'edit.selectAllClipsTrack', label: 'All Clips in Selected Track', enabled: (a) => Boolean(shownAudioTrack(a)), run: () => session(app).selectClips(session(app).state.clips.filter((c) => c.trackId === session(app).selectedTrack).map((c) => c.id)) },
     {
       id: 'edit.selectNextClip',
       label: 'Next Clip in Selected Track',
-      enabled: (a) => selTrack(a)?.type === 'audio',
+      enabled: (a) => Boolean(shownAudioTrack(a)),
       run: () => {
         const doc = session(app);
         const clips = S.clipsOnTrack(doc.state, doc.selectedTrack);
@@ -1327,7 +1783,7 @@ export function installMultitrackCommands(app) {
     {
       id: 'edit.selectClipsToTrackEnd',
       label: 'Clips to End of Selected Track',
-      enabled: (a) => selTrack(a)?.type === 'audio',
+      enabled: (a) => Boolean(shownAudioTrack(a)),
       run: () => {
         const doc = session(app);
         doc.selectClips(S.clipsFrom(doc.state, app.playhead, 'end', doc.selectedTrack).map((c) => c.id));
@@ -1373,6 +1829,19 @@ export function installMultitrackCommands(app) {
       },
     },
     { id: 'view.clipVolumeEnvelopes', label: 'Show Clip Volume Envelopes', checked: (a) => a.prefs.get('clipVolumeEnvelopes') !== false, run: () => app.prefs.set('clipVolumeEnvelopes', app.prefs.get('clipVolumeEnvelopes') === false) },
+    {
+      id: 'mt.freezeTrack',
+      label: 'Freeze Track',
+      enabled: (a, args) => canFreeze(session(a)?.state, selTrack(a, args)),
+      checked: (a) => Boolean(selTrack(a)?.freeze),
+      run: (a, args) => {
+        const doc = session(app);
+        const t = selTrack(app, args);
+        doc.apply(t.freeze ? 'Unfreeze Track' : 'Freeze Track', S.updateTrack(doc.state, t.id, { freeze: !t.freeze }));
+        announce(t.freeze ? `${t.name} unfrozen` : `${t.name} frozen: its effects are being pre-rendered`);
+      },
+    },
+    { id: 'view.clipEffectEnvelopes', label: 'Show Clip Effect Envelopes', checked: (a) => a.prefs.get('clipEffectEnvelopes') !== false, run: () => app.prefs.set('clipEffectEnvelopes', app.prefs.get('clipEffectEnvelopes') === false) },
     { id: 'view.clipPanEnvelopes', label: 'Show Clip Pan Envelopes', checked: (a) => Boolean(a.prefs.get('clipPanEnvelopes')), run: () => app.prefs.toggle('clipPanEnvelopes') },
   ]);
 
@@ -1388,8 +1857,8 @@ export function installMultitrackCommands(app) {
         const doc = session(app);
         await stretchIdle(doc);
         await remixIdle(doc);
-        await prepareVideoBytes(doc);
-        downloadBlob(sessionZip(doc), `${sessionBaseName(doc.name)}.zip`);
+        const { blob, fileName } = await prepareSessionZip(doc);
+        downloadBlob(blob, fileName);
       },
     },
     'edit.cut': {

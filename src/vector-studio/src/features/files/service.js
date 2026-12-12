@@ -12,15 +12,22 @@
  *     Access API in Chromium (true save-in-place) or an <input type=file>;
  *     Save writes through the handle or downloads, and offers sign-in.
  *
- * editor.file = { kind: 'puter', path, name } | { kind: 'local', name, handle, handleId }
- *             | { kind: 'download', name } | { kind: 'import', name, path?, format }
+ * Documents are .ai files (container.js): Save writes a .ai file back where
+ * it is. A document opened from any other kind of file saves as a new .ai
+ * file, and a .ai file from another program asks before it is replaced.
+ *
+ * editor.file = { kind: 'puter', path, name, foreign? } | { kind: 'local', name, handle, handleId, foreign? }
+ *             | { kind: 'download', name } | { kind: 'import', name, path?, format, source? }
+ * `foreign` marks a .ai file that was not saved here: its pages were imported.
  */
 import { h } from '../../lib/dom.js';
 import { uid } from '../../lib/ids.js';
 import { openDialog } from '../../ui/dialogs/dialog.js';
-import { serializeDocument, parseDocument, FileFormatError, toBytes, isGzip, gunzip, canCompress } from './format.js';
+import { VDocument } from '../../model/document.js';
+import { serializeDocument, parseDocument, documentId, newFileId, FileFormatError, toBytes, isGzip, gunzip, canCompress } from './format.js';
+import { isPDF, embeddedDocument, plainContainer } from './container.js';
 import { renderThumbnail } from './thumbnail.js';
-import { NATIVE_EXT, NATIVE_MIME, baseName, ensureExtension, extensionOf, fileKind, joinPath, stripExtension, suggestFileName, uniqueName } from './naming.js';
+import { NATIVE_EXT, NATIVE_MIME, LEGACY_EXT, LEGACY_MIME, baseName, ensureExtension, extensionOf, fileKind, joinPath, stripExtension, suggestFileName, uniqueName } from './naming.js';
 import { classifyError, errorText, saveErrorDialog, sleep } from './errors.js';
 import { handleStore, ensurePermission, fsAccessAvailable } from './handles.js';
 import { isMissing, toMs } from './backends.js';
@@ -28,7 +35,19 @@ import { isMissing, toMs } from './backends.js';
 /** App-relative fallback folder (inside the app's own Puter folder). */
 export const APPDATA_DIR = 'Documents';
 export const DOCS_SUBDIR = 'Vector Studio';
-export const OPEN_EXTS = ['.vstudio', '.svg', '.svgz'];
+export const OPEN_EXTS = [NATIVE_EXT, LEGACY_EXT, '.svg', '.svgz'];
+
+/** Whether a file is a .ai file, the only kind Save writes in place. */
+const isNativeFile = (file) => extensionOf(file?.name || file?.path) === NATIVE_EXT;
+
+/** The document as it is now (nodes are immutable), for a writer that yields while it works. */
+function frozen(doc) {
+  if (!(doc instanceof VDocument)) return doc;
+  const copy = new VDocument();
+  for (const [id, node] of doc.nodes) copy.nodes.set(id, node);
+  copy.assets = doc.assets;
+  return copy;
+}
 
 export function blobOf(bytes) {
   return new Blob([bytes], { type: NATIVE_MIME });
@@ -48,7 +67,25 @@ function cancellable(p) {
   return p && p.undefinedOnCancel ? p.undefinedOnCancel : p;
 }
 
+async function sameHandle(a, b) {
+  if (a === b) return true;
+  try {
+    return Boolean(await a?.isSameEntry?.(b));
+  } catch {
+    return false;
+  }
+}
+
+/** An import remembers its source for Open, while Save still creates a new native file. */
+function localSource(file) {
+  if (file?.kind === 'local') return file;
+  return file?.kind === 'import' && file.source?.kind === 'local' ? file.source : null;
+}
+
 export class FileService {
+  #saveStates = new WeakMap();
+  #openingLocal = new Set();
+
   constructor(app, { recent, recovery = null, handles = handleStore } = {}) {
     this.app = app;
     this.recent = recent;
@@ -68,12 +105,45 @@ export class FileService {
 
   // ---- encoding ----
 
-  async encode(editor, { thumbnail = true } = {}) {
+  async encode(editor, { thumbnail = true, copy = false } = {}) {
     const doc = editor.doc;
-    const rev = doc.revision;
     const thumb = thumbnail ? await renderThumbnail(doc) : null;
-    const bytes = await serializeDocument(doc, { thumbnail: thumb });
-    return { bytes, thumb, rev };
+    // A saved file carries the document's identity (its version history follows it); a copy gets its own.
+    const id = copy ? newFileId() : documentId(doc);
+    // A preview can be cancelled back to the same history revision. Its snapshot
+    // cannot mark that committed revision saved: they may contain different artwork.
+    let rev = doc.revision;
+    for (const [id, before] of doc.tx?.before || []) {
+      if (before !== doc.nodes.peek(id)) {
+        rev = -1;
+        break;
+      }
+    }
+    const version = doc.nodes.version;
+    const commentsRevision = doc.commentsRevision;
+    const file = await this.write(doc, { thumbnail: thumb, id });
+    return { ...file, thumb, rev, version, commentsRevision };
+  }
+
+  /**
+   * The .ai file for a document as it is at the call: its artboards as PDF
+   * pages around the document data. Resolves { bytes, data, plain }: `data`
+   * is the document data alone, `plain` is set when the pages could not be
+   * drawn (the file still holds the whole document).
+   */
+  async write(doc, { thumbnail = null, id } = {}) {
+    // The pages and the data show the same state, whatever is edited while they are written.
+    const pages = frozen(doc);
+    const data = await serializeDocument(doc, { thumbnail, ...(id !== undefined ? { id } : {}) });
+    const draw = this.app.exporters?.documentFile;
+    if (draw) {
+      try {
+        return { bytes: await draw(pages, data), data };
+      } catch (err) {
+        console.warn('The pages of the file could not be drawn', err);
+      }
+    }
+    return { bytes: plainContainer(pages.artboards, data), data, plain: Boolean(draw) };
   }
 
   // ---- default folder ("Your files") ----
@@ -123,7 +193,7 @@ export class FileService {
     return APPDATA_DIR;
   }
 
-  /** .vstudio and .svg files in the default folders, newest first. */
+  /** .ai, .vstudio and .svg files in the default folders, newest first. */
   async listYourFiles() {
     if (!this.cloud) return [];
     const seen = new Set();
@@ -153,25 +223,74 @@ export class FileService {
   /** Save in place (Save As when the document has no file yet). Resolves true when saved. */
   save(editor = this.app.editor) {
     if (!editor) return Promise.resolve(false);
-    if (editor._saving) return editor._saving;
+    const doc = editor.doc;
+    let state = this.#saveStates.get(doc);
+    if (!state) this.#saveStates.set(doc, (state = { saving: null, again: null }));
+    if (state.saving) {
+      // A save is still writing: once it lands, save again if the document changed meanwhile,
+      // so Save (or Close > Save) never reports success for edits that were not written.
+      if (!state.again) {
+        const again = state.saving
+          .then((ok) => {
+            // This queued request is starting. A Save during its write must be
+            // able to queue another request instead of reusing this promise.
+            if (state.again === again) state.again = null;
+            const snapshot = state.snapshot;
+            const unchangedPreview = doc.tx && Number.isFinite(snapshot?.version) &&
+              snapshot.file === editor.file && snapshot.version === doc.nodes.version &&
+              snapshot.commentsRevision === doc.commentsRevision;
+            return ok && (doc.dirty || doc.tx?.before.size) && !unchangedPreview ? this.save(editor) : ok;
+          })
+          .finally(() => {
+            if (state.again === again) state.again = null;
+          });
+        state.again = again;
+      }
+      return state.again;
+    }
     const job = this.#save(editor).finally(() => {
-      editor._saving = null;
+      state.saving = null;
     });
-    editor._saving = job;
+    state.saving = job;
     return job;
   }
 
   async #save(editor) {
     const f = editor.file;
-    if (f?.kind === 'puter' && f.path && this.puter?.fs) return this.#writeCloud(editor, f);
-    if (f?.kind === 'local' && f.handle) return this.#writeHandle(editor, f);
+    // Only a .ai file is written in place: a document from another kind of file saves as a new one.
+    const inPlace = isNativeFile(f) && ((f.kind === 'puter' && f.path && this.puter?.fs) || (f.kind === 'local' && f.handle));
+    if (inPlace && f.foreign) {
+      const choice = await this.#confirmReplace(f);
+      if (!choice) return false;
+      if (choice === 'saveAs') return this.saveAs(editor);
+      delete f.foreign;
+    }
+    if (inPlace && f.kind === 'puter') return this.#writeCloud(editor, f);
+    if (inPlace) return this.#writeHandle(editor, f);
     if (f?.kind === 'download') {
       const enc = await this.encode(editor);
       downloadBytes(enc.bytes, f.name);
-      this.#markSaved(editor, enc, f);
+      this.#markSaved(editor, enc, f, f);
       return true;
     }
     return this.saveAs(editor);
+  }
+
+  /** Saving over a .ai file another program made keeps only what was imported: ask first (once). */
+  #confirmReplace(file) {
+    return openDialog({
+      title: 'Save',
+      body: h(
+        'div',
+        h('p.dialog-message', `"${file.name}" was made in another program. Saving replaces it with the artwork as it opened here.`),
+        h('p.dialog-message.muted', 'Anything that did not open with it is not kept in the file. Use Save As to keep the original.'),
+      ),
+      buttons: [
+        { label: 'Save As...', value: 'saveAs', left: true },
+        { label: 'Cancel', value: null },
+        { label: 'Replace', value: 'replace', primary: true },
+      ],
+    });
   }
 
   async #writeCloud(editor, file, enc = null) {
@@ -181,11 +300,12 @@ export class FileService {
     if (r.saveAs) return this.saveAs(editor);
     if (r.downloaded) return true;
     const item = r.result;
-    this.#markSaved(editor, enc, { kind: 'puter', path: item?.path || file.path, name: item?.name || file.name });
+    this.#markSaved(editor, enc, { kind: 'puter', path: item?.path || file.path, name: item?.name || file.name }, file);
     return true;
   }
 
-  async #writeHandle(editor, file, enc = null) {
+  async #writeHandle(editor, file, enc = null, { inPlace = true } = {}) {
+    const from = inPlace ? file : undefined;
     enc = enc || (await this.encode(editor));
     if (!(await ensurePermission(file.handle, 'readwrite'))) {
       this.app.notify(`Permission to save "${file.name}" was not granted.`, { error: true });
@@ -199,7 +319,7 @@ export class FileService {
     if (!r) return false;
     if (r.saveAs) return this.saveAs(editor);
     if (r.downloaded) return true;
-    this.#markSaved(editor, enc, file);
+    this.#markSaved(editor, enc, file, from);
     return true;
   }
 
@@ -227,16 +347,30 @@ export class FileService {
     }
   }
 
-  #markSaved(editor, enc, file) {
+  /**
+   * Record a finished write. `from` is the file a save in place started
+   * with: when Save As chose another file meanwhile, the tab stays with
+   * that one (only the recent list hears about this write).
+   */
+  #markSaved(editor, enc, file, from = undefined) {
     const doc = editor.doc;
-    editor.file = file;
+    if (from !== undefined && editor.file !== from) {
+      this.#remember(file, enc.thumb);
+      return;
+    }
+    // Every window showing the document now saves to this file.
+    for (const ed of new Set([editor, ...this.app.editors])) if (ed.doc === doc) ed.file = file;
     doc.savedRevision = enc.rev;
-    doc.emit('saved');
+    const state = this.#saveStates.get(doc);
+    if (state) state.snapshot = { file, version: enc.version, commentsRevision: enc.commentsRevision };
+    // Version History keeps the document data of exactly what was written.
+    doc.emit('saved', { bytes: enc.data || enc.bytes, thumb: enc.thumb, commentsRevision: enc.commentsRevision });
     this.#remember(file, enc.thumb);
-    this.recovery?.discard(editor);
+    if (!doc.dirty) this.recovery?.discard(editor);
     this.app.renderTabs();
     this.app.emit('file-saved', editor);
-    this.app.notify(`Saved "${file.name}"`, { polite: true });
+    if (enc.plain) this.app.notify(`Saved "${file.name}" without a preview: other programs will show blank pages. The document itself is complete.`, { timeout: 8000 });
+    else this.app.notify(`Saved "${file.name}"`, { polite: true });
   }
 
   async #remember(file, thumb) {
@@ -272,7 +406,7 @@ export class FileService {
       }
     }
 
-    const enc = await this.encode(editor);
+    const enc = await this.encode(editor, { copy });
     if (this.cloud) return this.#saveAsCloud(editor, enc, suggested, { copy });
     if (fsAccessAvailable()) return this.#saveAsHandle(editor, enc, suggested, { copy });
     downloadBytes(enc.bytes, suggested);
@@ -320,8 +454,8 @@ export class FileService {
         return false;
       }
       if (!item) return false;
-      // Keep the native extension so the file opens with Vector Studio later.
-      if (!/\.vstudio$/i.test(item.name || '') && this.puter.fs.rename) {
+      // Keep the .ai extension so the file opens with Vector Studio later.
+      if (extensionOf(item.name) !== NATIVE_EXT && this.puter.fs.rename) {
         try {
           item = (await this.puter.fs.rename(item.path, ensureExtension(item.name))) || item;
         } catch {
@@ -355,6 +489,8 @@ export class FileService {
     const nameInput = h('input', { type: 'text', id: 'files-save-name', value: stripExtension(suggested), spellcheck: false, autocomplete: 'off' });
     const where = h('p.form-help', { id: 'files-save-where' }, `Saves to Your files (${dir === APPDATA_DIR ? 'Vector Studio app folder' : dir.replace(/^\/[^/]+\//, '')}) in your Puter cloud.`);
     const error = h('p.form-error', { role: 'alert' });
+    // A message about the name goes away once the name changes.
+    nameInput.addEventListener('input', () => (error.textContent = ''));
     const usingDocs = dir !== APPDATA_DIR;
     const body = h(
       'div.form.files-save',
@@ -421,7 +557,7 @@ export class FileService {
     try {
       handle = await window.showSaveFilePicker({
         suggestedName: suggested,
-        types: [{ description: 'Vector Studio document', accept: { [NATIVE_MIME]: [NATIVE_EXT] } }],
+        types: [{ description: 'AI document', accept: { [NATIVE_MIME]: [NATIVE_EXT] } }],
       });
     } catch (err) {
       if (err?.name === 'AbortError') return false;
@@ -440,7 +576,7 @@ export class FileService {
       if (r && !r.saveAs) this.#remember(file, enc.thumb);
       return Boolean(r);
     }
-    return this.#writeHandle(editor, file, enc);
+    return this.#writeHandle(editor, file, enc, { inPlace: false });
   }
 
   // ---- opening ----
@@ -472,7 +608,7 @@ export class FileService {
         const other = this.app.importers?.openTypes || [];
         handles = await window.showOpenFilePicker({
           multiple: true,
-          types: [{ description: 'Vector Studio and SVG files', accept: { [NATIVE_MIME]: [NATIVE_EXT], 'image/svg+xml': ['.svg', '.svgz'] } }, ...other],
+          types: [{ description: 'AI documents and SVG files', accept: { [NATIVE_MIME]: [NATIVE_EXT], [LEGACY_MIME]: [LEGACY_EXT], 'image/svg+xml': ['.svg', '.svgz'] } }, ...other],
         });
       } catch (err) {
         if (err?.name === 'AbortError') return null;
@@ -493,9 +629,9 @@ export class FileService {
     return last;
   }
 
-  /** Extensions File > Open accepts: native and SVG, plus the formats importers register. */
+  /** Extensions File > Open accepts: .ai, .vstudio and SVG, plus the formats importers register. */
   openExtensions() {
-    return [...OPEN_EXTS, ...(this.app.importers?.openExtensions || [])];
+    return [...new Set([...OPEN_EXTS, ...(this.app.importers?.openExtensions || [])])];
   }
 
   /** An editor already showing this file, if any. */
@@ -507,14 +643,65 @@ export class FileService {
         if (file.kind === 'puter' && f.kind === 'puter') return f.path === file.path;
         // An SVG opened from the cloud is shown as an imported document that remembers its path.
         if (file.kind === 'puter' && f.kind === 'import' && f.path) return f.path === file.path;
-        if (file.kind === 'local' && f.kind === 'local' && file.handleId) return f.handleId === file.handleId;
+        if (file.kind === 'local' && file.handleId) return localSource(f)?.handleId === file.handleId;
         return false;
       }) || null
     );
   }
 
+  /** Run an open of one file once at a time: a second click while it loads gets the same tab. */
+  #openOnce(key, fn) {
+    this.opening ||= new Map();
+    const busy = this.opening.get(key);
+    if (busy) return busy;
+    const job = fn().finally(() => this.opening.delete(key));
+    this.opening.set(key, job);
+    return job;
+  }
+
+  /** Match pending and open handles before relying on optional IndexedDB persistence. */
+  #openLocal(handle, open, handleId = null) {
+    // Only await earlier requests, so overlapping identity checks cannot form a cycle.
+    const earlier = [...this.#openingLocal];
+    const request = { handle, job: null };
+    request.job = (async () => {
+      for (const pending of earlier) {
+        if (!(await sameHandle(handle, pending.handle))) continue;
+        const editor = await pending.job;
+        if (editor && (!this.app.editors.includes(editor) || editor.file !== pending.file)) continue;
+        return editor;
+      }
+      for (const editor of [...this.app.editors]) {
+        const file = editor.file;
+        const source = localSource(file);
+        if (!source?.handle || !(await sameHandle(handle, source.handle))) continue;
+        if (!this.app.editors.includes(editor) || editor.file !== file) continue;
+        this.app.activate(editor);
+        return editor;
+      }
+      const id = handleId || (await this.handles.find(handle)) || uid('h');
+      return this.#openOnce(`local:${id}`, async () => {
+        const existing = this.findOpen({ kind: 'local', handleId: id });
+        if (existing) {
+          this.app.activate(existing);
+          return existing;
+        }
+        return open(id);
+      });
+    })().then((editor) => {
+      request.file = editor?.file;
+      return editor;
+    }).finally(() => this.#openingLocal.delete(request));
+    this.#openingLocal.add(request);
+    return request.job;
+  }
+
   /** Open a file from the Puter cloud by path. */
-  async openPath(path, { name = baseName(path), item = null } = {}) {
+  openPath(path, opts = {}) {
+    return this.#openOnce(`puter:${path}`, () => this.#openPath(path, opts));
+  }
+
+  async #openPath(path, { name = baseName(path), item = null } = {}) {
     const existing = this.findOpen({ kind: 'puter', path });
     if (existing) {
       this.app.activate(existing);
@@ -528,6 +715,7 @@ export class FileService {
       if (info.kind === 'missing') {
         await this.app.dialogs.alert({ title: 'File Not Found', message: `"${name}" could not be found. It may have been moved, renamed or deleted.` });
         await this.recent?.remove({ kind: 'puter', path });
+        this.#refreshHome();
       } else await this.app.dialogs.alert({ title: 'Could Not Open', message: `"${name}" could not be opened. ${info.message}` });
       return null;
     }
@@ -537,17 +725,16 @@ export class FileService {
   /** Open a File or Blob (drag and drop, file input, File System Access). */
   async openFileBlob(file, { handle = null } = {}) {
     const name = file?.name || 'Untitled';
-    let fileInfo = null;
     if (handle) {
-      const handleId = (await this.handles.find(handle)) || uid('h');
-      const existing = this.findOpen({ kind: 'local', handleId });
-      if (existing) {
-        this.app.activate(existing);
-        return existing;
-      }
-      await this.handles.put(handleId, handle);
-      fileInfo = { kind: 'local', name: handle.name || name, handle, handleId };
+      return this.#openLocal(handle, async (handleId) => {
+        await this.handles.put(handleId, handle);
+        return this.#openBlob(file, name, { kind: 'local', name: handle.name || name, handle, handleId });
+      });
     }
+    return this.#openBlob(file, name, null);
+  }
+
+  async #openBlob(file, name, fileInfo) {
     let bytes;
     try {
       bytes = await toBytes(file);
@@ -559,17 +746,20 @@ export class FileService {
   }
 
   /**
-   * Open file bytes as a new document tab. Native files open directly;
-   * SVG goes through the SVG importer when it is available.
+   * Open file bytes as a new document tab. A .ai file saved here (and the
+   * document data of a .vstudio file) opens directly; SVG goes through the
+   * SVG importer when it is available.
    */
   async openBytes(bytes, { name, file = null }) {
-    const kind = fileKind(name, bytes.subarray(0, 256));
+    // A PDF-compatible file saved here carries its document; any other PDF is imported from its pages.
+    const own = isPDF(bytes) && embeddedDocument(bytes) !== null;
+    const kind = own ? 'native' : fileKind(name, bytes.subarray(0, 256));
     if (kind === 'svg') return this.#openSvg(bytes, { name, file });
     // Other formats (PDF, EPS, DXF, raster images) through the importers that registered them.
     const format = kind === 'native' ? null : this.app.importers?.detect?.(name, bytes.subarray(0, 1024));
     if (format) return this.#openForeign(bytes, { name, file, format });
-    if (kind === 'unknown' && extensionOf(name) && extensionOf(name) !== NATIVE_EXT) {
-      await this.app.dialogs.alert({ title: 'Could Not Open', message: `"${name}" is not a file Vector Studio can open. Open .vstudio documents or .svg files.` });
+    if (kind === 'unknown' && extensionOf(name) && ![NATIVE_EXT, LEGACY_EXT].includes(extensionOf(name))) {
+      await this.app.dialogs.alert({ title: 'Could Not Open', message: `"${name}" is not a file Vector Studio can open. Open .ai documents or .svg files.` });
       return null;
     }
     let parsed;
@@ -608,8 +798,8 @@ export class FileService {
       return null;
     }
     if (!doc) return null;
-    // Saving an imported SVG writes a new .vstudio file (Save As); the SVG is left untouched.
-    const editor = this.app.addDocument(doc, { file: { kind: 'import', format: 'svg', name, path: file?.path || null } });
+    // Saving an imported SVG writes a new .ai file (Save As); the SVG is left untouched.
+    const editor = this.app.addDocument(doc, { file: { kind: 'import', format: 'svg', name, path: file?.path || null, ...(file?.kind === 'local' ? { source: file } : {}) } });
     if (file?.kind === 'puter') renderThumbnail(doc).then((thumb) => this.#remember(file, thumb));
     else if (file?.kind === 'local') renderThumbnail(doc).then((thumb) => this.#remember(file, thumb));
     this.app.emit('file-opened', editor);
@@ -625,43 +815,66 @@ export class FileService {
       return null;
     }
     if (!doc) return null;
-    // Like SVG, an imported file saves as a new .vstudio document; the original is left untouched.
-    const editor = this.app.addDocument(doc, { file: { kind: 'import', format, name, path: file?.path || null } });
-    if (file?.kind === 'puter' || file?.kind === 'local') renderThumbnail(doc).then((thumb) => this.#remember(file, thumb));
+    // A .ai file from another program stays the document's file: Save asks once, then replaces it.
+    // Like SVG, any other imported file saves as a new .ai document; the original is left untouched.
+    const located = file?.kind === 'puter' || file?.kind === 'local';
+    const own = located && isNativeFile({ name: file.name || name }) && (format === 'pdf' || format === 'eps');
+    const fileInfo = own ? Object.assign(file, { foreign: true }) : { kind: 'import', format, name, path: file?.path || null, ...(file?.kind === 'local' ? { source: file } : {}) };
+    const editor = this.app.addDocument(doc, { file: fileInfo });
+    if (located) renderThumbnail(doc).then((thumb) => this.#remember(file, thumb));
     if (doc.importWarnings?.length) this.app.importers.report?.(doc.importWarnings);
     this.app.emit('file-opened', editor);
     return editor;
   }
 
   /** Reopen an entry from the recent list. */
-  async openRecent(entry) {
+  openRecent(entry) {
+    if (entry.kind !== 'local') return this.#openRecent(entry);
+    return this.#openOnce(`recent-local:${entry.handleId}`, () => this.#openRecent(entry));
+  }
+
+  async #openRecent(entry) {
     if (entry.kind === 'puter') return this.openPath(entry.path, { name: entry.name });
     if (entry.kind === 'local') {
-      const handle = await this.handles.get(entry.handleId);
-      if (!handle) {
-        await this.recent?.remove(entry);
-        await this.app.dialogs.alert({ title: 'File Not Available', message: `"${entry.name}" can no longer be opened from here. Use Open to choose it again.` });
-        return null;
-      }
-      const existing = this.findOpen({ kind: 'local', handleId: entry.handleId });
+      let existing = this.findOpen(entry);
       if (existing) {
         this.app.activate(existing);
         return existing;
       }
-      try {
-        if (!(await ensurePermission(handle, 'readwrite'))) return null;
-        const f = await handle.getFile();
-        const bytes = await toBytes(f);
-        return this.openBytes(bytes, { name: handle.name, file: { kind: 'local', name: handle.name, handle, handleId: entry.handleId } });
-      } catch (err) {
-        if (isMissing(err)) {
-          await this.recent?.remove(entry);
-          await this.app.dialogs.alert({ title: 'File Not Found', message: `"${entry.name}" could not be found. It may have been moved or deleted.` });
-        } else await this.app.dialogs.alert({ title: 'Could Not Open', message: `"${entry.name}" could not be opened. ${errorText(err)}` });
+      const handle = await this.handles.get(entry.handleId);
+      existing = this.findOpen(entry);
+      if (existing) {
+        this.app.activate(existing);
+        return existing;
+      }
+      if (!handle) {
+        await this.recent?.remove(entry);
+        await this.app.dialogs.alert({ title: 'File Not Available', message: `"${entry.name}" can no longer be opened from here. Use Open to choose it again.` });
+        this.#refreshHome();
         return null;
       }
+      return this.#openLocal(handle, async (handleId) => {
+        try {
+          if (!(await ensurePermission(handle, 'readwrite'))) return null;
+          const f = await handle.getFile();
+          const bytes = await toBytes(f);
+          return await this.openBytes(bytes, { name: handle.name, file: { kind: 'local', name: handle.name, handle, handleId } });
+        } catch (err) {
+          if (isMissing(err)) {
+            await this.recent?.remove(entry);
+            await this.app.dialogs.alert({ title: 'File Not Found', message: `"${entry.name}" could not be found. It may have been moved or deleted.` });
+            this.#refreshHome();
+          } else await this.app.dialogs.alert({ title: 'Could Not Open', message: `"${entry.name}" could not be opened. ${errorText(err)}` });
+          return null;
+        }
+      }, entry.handleId);
     }
     return null;
+  }
+
+  /** Redraw the home screen (Recent, Your files) after a listed file turned out to be gone. */
+  #refreshHome() {
+    if (this.app.home && !this.app.home.hidden) this.app.renderHome?.(this.app.home);
   }
 
   // ---- revert ----
@@ -672,38 +885,84 @@ export class FileService {
   }
 
   async revert(editor = this.app.editor) {
-    if (!this.canRevert(editor)) return false;
-    const ok = await this.app.dialogs.confirm({ title: 'Revert', message: `Revert to the saved version of "${editor.name}"? Changes since the last save will be lost.`, okLabel: 'Revert' });
-    if (!ok) return false;
+    if (!this.canRevert(editor) || !this.app.editors.includes(editor)) return false;
+    const doc = editor.doc;
     const f = editor.file;
+    const current = () => this.app.editors.includes(editor) && editor.doc === doc && editor.file === f;
+    const ok = await this.app.dialogs.confirm({ title: 'Revert', message: `Revert to the saved version of "${editor.name}"? Changes since the last save will be lost.`, okLabel: 'Revert' });
+    if (!ok || !current()) return false;
+    // Node versions include unfinished gestures, which have no history revision yet.
+    const nodeVersion = doc.nodes.version;
+    const commentsRevision = doc.commentsRevision;
     let bytes;
     try {
       if (f.kind === 'puter') bytes = await toBytes(await this.puter.fs.read(f.path));
       else bytes = await toBytes(await f.handle.getFile());
     } catch (err) {
+      if (!current()) return false;
       await this.app.dialogs.alert({ title: 'Could Not Revert', message: `The saved version of "${editor.name}" could not be read. ${classifyError(err).message}` });
       return false;
     }
+    if (!current()) return false;
     let parsed;
     try {
-      parsed = await parseDocument(bytes);
+      parsed = await this.#readSaved(bytes, f);
     } catch (err) {
+      if (!current()) return false;
       await this.app.dialogs.alert({ title: 'Could Not Revert', message: err.message });
       return false;
     }
-    return this.replaceDocument(editor, parsed.doc, f);
+    if (!parsed || !current()) return false;
+    if (doc.nodes.version !== nodeVersion || doc.commentsRevision !== commentsRevision) {
+      this.app.notify('Revert cancelled because the document changed while its saved file was loading. Run Revert again to discard those changes.', { polite: true });
+      return false;
+    }
+    // Every window shows the saved document. Only the window active now is activated
+    // when replaced: the user may have switched windows or documents during the read.
+    const others = this.app.editors.filter((e) => e !== editor && e.doc === editor.doc);
+    for (const o of others) await this.replaceDocument(o, parsed.doc, f);
+    const ed = await this.replaceDocument(editor, parsed.doc, f);
+    this.app.renderTabs();
+    return ed;
+  }
+
+  /** The document in a saved file: its own, or (a .ai file another program made) its pages imported again. */
+  async #readSaved(bytes, file) {
+    try {
+      return await parseDocument(bytes);
+    } catch (err) {
+      const format = err instanceof FileFormatError && isNativeFile(file) ? this.app.importers?.detect?.(file.name, bytes.subarray(0, 1024)) : null;
+      if (format !== 'pdf' && format !== 'eps') throw err;
+      const doc = await this.app.importers.open(bytes, { name: file.name, format });
+      return doc ? { doc } : null;
+    }
   }
 
   /** Swap the document shown in a tab, keeping its place in the tab order and its view. */
   async replaceDocument(old, doc, file) {
     const app = this.app;
     const index = app.editors.indexOf(old);
+    const active = app.editor === old;
     const view = { zoom: old.view.zoom, panX: old.view.panX, panY: old.view.panY, rotation: old.view.rotation };
+    const floating = app.floating?.has(old);
+    const style = app.views.get(old)?.host.style;
+    const frame = floating && style ? { left: style.left, top: style.top, width: style.width, height: style.height } : null;
     const ed = app.addDocument(doc, { file, activate: false });
+    ed.windowNumber = old.windowNumber;
+    ed.viewOptions = { ...old.viewOptions };
+    ed.activeArtboard = Math.max(0, Math.min(old.activeArtboard, doc.artboards.length - 1));
+    if (floating) app.floating.add(ed);
     app.editors.splice(app.editors.indexOf(ed), 1);
     app.editors.splice(index, 0, ed);
+    if (app.views.has(old)) app.ensureView(ed);
+    if (app.lastDocked === old) app.lastDocked = ed;
     await app.closeDocument(old, { force: true });
-    app.activate(ed);
+    if (active) app.activate(ed);
+    if (frame) {
+      const canvasView = app.views.get(ed);
+      Object.assign(canvasView.host.style, frame);
+      canvasView.resize();
+    }
     ed.viewInitialized = true;
     ed.view.set(view);
     ed.viewChanged();

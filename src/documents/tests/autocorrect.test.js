@@ -2,6 +2,29 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { correction, insideAddress, smartQuote, opensQuote, replaceTarget, paragraphText, autocorrectAt, autocorrectEnabled, setAutocorrectEnabled, autocorrectHinted, sentenceCapital, endsWithAbbreviation, capitalizeSentencesEnabled, setCapitalizeSentencesEnabled } from '../src/lib/autocorrect.js';
 
 describe('autocorrect rules', () => {
+  it('puts common misspellings right as the word ends, in the capitals they were typed in', () => {
+    expect(correction('teh ', ' ')).toEqual({ back: 4, text: 'the ' });
+    expect(correction('So Teh,', ',')).toEqual({ back: 4, text: 'The,' });
+    expect(correction('TEH.', '.')).toEqual({ back: 4, text: 'THE.' });
+    expect(correction('I dont ', ' ')).toEqual({ back: 5, text: 'don’t ' });
+    expect(correction('(alot)', ')')).toEqual({ back: 5, text: 'a lot)' });
+    // Only a whole word, and not inside an address.
+    expect(correction('xteh ', ' ')).toBe(null);
+    expect(correction('www.teh ', ' ')).toBe(null);
+    expect(correction('teh', 'h')).toBe(null);
+  });
+  it('looks back only to the start of the word being typed, however long the paragraph without spaces before it', () => {
+    // Finding the word being typed searched the paragraph with a pattern that took time in the length of a stretch
+    // without spaces squared: typing after a long run of Chinese, Japanese or Thai text waited seconds a key.
+    const han = '我们今天在会议上讨论了项目的进展情况'.repeat(1200);
+    const started = performance.now();
+    for (let i = 0; i < 5; i++) {
+      expect(correction(`${han} -- n`, 'n')).toEqual({ back: 5, text: ' — n' });
+      expect(insideAddress(`${han} www.example.co`)).toBe(true);
+      expect(correction(`${han} i `, ' ')).toEqual({ back: 2, text: 'I ' });
+    }
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
   it('turns straight quotes into typographic ones by what comes before', () => {
     expect(correction('"', '"')).toEqual({ back: 1, text: '“' });
     expect(correction('He said "', '"')).toEqual({ back: 1, text: '“' });
@@ -117,6 +140,17 @@ describe('sentence capitalization', () => {
     expect(sentenceCapital('Really? y', 'y')).toEqual({ back: 1, text: 'Y' });
     expect(sentenceCapital('Wow! s', 's')).toEqual({ back: 1, text: 'S' });
     expect(sentenceCapital('He said "hi." t', 't')).toEqual({ back: 1, text: 'T' });
+  });
+
+  it('leaves a letter typed in place of the same letter as typed', () => {
+    // The capital made of "j" was deleted and "j" typed again: it is meant to be lowercase.
+    expect(sentenceCapital('j', 'j', { replaced: 'J' })).toBeNull();
+    expect(sentenceCapital('Done. é', 'é', { replaced: 'É' })).toBeNull();
+    expect(sentenceCapital('j', 'j', { replaced: 'j' })).toBeNull();
+    // Another letter in its place, or nothing replaced, starts the sentence as usual.
+    expect(sentenceCapital('k', 'k', { replaced: 'J' })).toEqual({ back: 1, text: 'K' });
+    expect(sentenceCapital('j', 'j', { replaced: '' })).toEqual({ back: 1, text: 'J' });
+    expect(sentenceCapital('j', 'j', {})).toEqual({ back: 1, text: 'J' });
   });
 
   it('leaves mid-sentence letters, non-letters, and abbreviations alone', () => {

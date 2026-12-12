@@ -1,14 +1,19 @@
 import { svg } from './icons';
+import { formatShortcut } from './shortcuts';
+import { labelDialogsOnOpen } from '../ui/dialog';
+import { installLongPress } from './long-press';
 
 /** Static workspace chrome. Menus, tools, panels and options are filled in by
  * their controllers from the registries. */
 export function appShell(root: HTMLElement) {
+  labelDialogsOnOpen();
+  installLongPress();
   root.innerHTML = `
 <header class="topbar">
   <div class="brand" title="Photo Studio" aria-label="Photo Studio">${appIcon(22)}</div>
   <nav class="menubar" aria-label="Application menu"></nav>
   <div class="top-actions">
-    <button class="top-search" data-command="edit.search" title="Search commands (⌘F)" aria-label="Search commands">${svg('search', 16)}</button>
+    <button class="top-search" data-command="edit.search" title="Search commands (${formatShortcut('Mod+F')})" aria-label="Search commands">${svg('search', 16)}</button>
     <button data-command="file.save" class="save-button" title="Save to Puter">${svg('cloud-upload', 16)}<span>Save</span></button>
     <button data-command="file.export-as" class="export-button" title="Export">Export ${svg('arrow-up-right', 16)}</button>
     <button data-command="app.account" id="account" class="account" title="Puter account" aria-label="Puter account">${svg('user-round', 16)}</button>
@@ -19,7 +24,7 @@ export function appShell(root: HTMLElement) {
   <div id="tool-options"></div>
   <div class="options-end">
     <label class="theme-label"><span class="sr-only">Color theme</span><select id="theme" aria-label="Color theme"><option value="dark">Dark</option><option value="medium">Medium</option><option value="light">Light</option><option value="system">System</option></select></label>
-    <button data-command="window.toggle-panels" class="icon-button" title="Show or hide panels (Tab)" aria-label="Toggle panels">${svg('panel-right', 17)}</button>
+    <button data-command="window.toggle-panels" class="icon-button" title="Show or hide panels (Tab)" data-key-title="Show or hide panels{key}" aria-label="Toggle panels">${svg('panel-right', 17)}</button>
   </div>
 </div>
 <div class="editor-layout">
@@ -28,14 +33,18 @@ export function appShell(root: HTMLElement) {
     <div class="tool-slots" role="toolbar" aria-label="Editing tools" aria-orientation="vertical"></div>
     <div class="tool-separator" role="separator"></div>
     <div class="color-chips">
-      <button class="chip-default" data-command="color.default" title="Default foreground and background colors (D)" aria-label="Default colors">${svg('default-colors', 12)}</button>
-      <button class="chip-swap" data-command="color.swap" title="Switch foreground and background colors (X)" aria-label="Switch colors">${svg('swap-colors', 12)}</button>
+      <button class="chip-default" data-command="color.default" title="Default foreground and background colors (D)" data-key-title="Default foreground and background colors{key}" aria-label="Default colors">${svg('default-colors', 12)}</button>
+      <button class="chip-swap" data-command="color.swap" title="Switch foreground and background colors (X)" data-key-title="Switch foreground and background colors{key}" aria-label="Switch colors">${svg('swap-colors', 12)}</button>
       <button class="chip bg-chip" data-command="color.pick-background" aria-label="Background color" title="Set background color"></button>
       <button class="chip fg-chip" data-command="color.pick-foreground" aria-label="Foreground color" title="Set foreground color"></button>
       <input type="color" id="foreground" value="#000000" aria-label="Foreground color value" tabindex="-1" class="sr-only">
     </div>
-    <button class="tool-slot quick-mask-button" data-command="select.quick-mask" title="Edit in Quick Mask mode (Q)" aria-label="Quick Mask mode">${svg('quick-mask')}</button>
-    <button class="tool-slot" data-command="view.cycle-screen-mode" title="Change screen mode (F)" aria-label="Change screen mode">${svg('screen-mode')}</button>
+    <button class="tool-slot quick-mask-button" data-command="select.quick-mask" data-alt-command="select.quick-mask-options" title="Edit in Quick Mask mode (Q)
+Double-click or Alt-click for options" data-key-title="Edit in Quick Mask mode{key}
+Double-click or Alt-click for options" aria-label="Quick Mask mode">${svg('quick-mask')}</button>
+    <button class="tool-slot" data-command="view.cycle-screen-mode" title="Change screen mode (F)
+Right-click, hold or press → for the list" data-key-title="Change screen mode{key}
+Right-click, hold or press → for the list" aria-label="Change screen mode">${svg('screen-mode')}</button>
   </aside>
   <main class="workspace">
     <div class="document-tabs" role="tablist" aria-label="Open documents"></div>
@@ -46,19 +55,35 @@ export function appShell(root: HTMLElement) {
       <div id="viewport" tabindex="0" aria-label="Image canvas">
         <div id="stage"><canvas id="canvas" aria-label="Document preview"></canvas><svg id="overlay" aria-hidden="true"></svg></div>
         <svg id="screen-overlay" aria-hidden="true"></svg>
-        <div id="empty">
-          <div class="start-head">
-            ${appIcon(64, 'empty-logo')}
-            <span class="empty-eyebrow">PHOTO STUDIO</span>
-            <h1>Start with an image.</h1>
-            <p>Open a photo or a layered PSD,<br>or create something from scratch.</p>
-            <div class="empty-actions"><button class="primary" data-command="file.open">${svg('folder-open', 16)}Open an image</button><button class="secondary" data-command="file.new">${svg('file-plus', 16)}New document</button></div>
-          </div>
-          <div class="start-drop"><span class="drop-hint">${svg('download', 14)}Drop files anywhere in this workspace to open them</span><small>PSD · PSB · TIFF · PNG · JPEG · WebP · AVIF · GIF · BMP · .photo</small></div>
-        </div>
       </div>
     </div>
     <section class="bottom-dock" aria-label="Bottom panels" hidden></section>
+    <div id="empty" class="start" data-start="home">
+      <nav class="start-rail" aria-label="Start">
+        <div class="start-rail-actions">
+          <button class="primary" data-command="file.new">${svg('file-plus', 16)}New document</button>
+          <button class="secondary" data-command="file.open">${svg('folder-open', 16)}Open an image</button>
+        </div>
+        <div class="start-rail-nav">
+          <button type="button" data-start-view="home" aria-current="page">${svg('house', 16)}Home</button>
+          <button type="button" data-start-view="learn">${svg('graduation-cap', 16)}Learn</button>
+          <button type="button" data-start-view="files">${svg('file-clock', 16)}Recent files</button>
+        </div>
+        <div class="start-rail-foot"><button type="button" data-command="file.open-cloud">${svg('cloud', 16)}Open from Puter…</button></div>
+      </nav>
+      <div class="start-main">
+        <div class="start-head">
+          ${appIcon(40, 'empty-logo')}
+          <div><span class="empty-eyebrow">PHOTO STUDIO</span><h1>Start with an image.</h1>
+          <p>Open a photo or a layered PSD, or create something from scratch.</p></div>
+        </div>
+        <div class="start-slot" data-slot="describe"></div>
+        <div class="start-slot" data-slot="presets"></div>
+        <div class="start-slot" data-slot="recent"></div>
+        <div class="start-slot" data-slot="learn"></div>
+        <div class="start-drop"><span class="drop-hint">${svg('download', 14)}Drop image files here to open them</span><small>PSD · PSB · TIFF · PNG · JPEG · WebP · AVIF · GIF · BMP · .photo</small></div>
+      </div>
+    </div>
   </main>
   <aside class="dock" aria-label="Panels">
     <div class="dock-strip" role="toolbar" aria-label="Collapsed panels" aria-orientation="vertical"></div>

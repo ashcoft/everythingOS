@@ -7,7 +7,7 @@ import type { TileGrid } from '../../model/tiles';
 import { isBlendMode, blendModes, type BlendMode } from '../../imaging/blend';
 import type { IRect } from '../../imaging/types';
 import { escapeXML } from '../../model/assets';
-import { previewTarget, type PixelTarget } from '../pixels';
+import { previewTarget, previewTiles, type PixelTarget } from '../pixels';
 import { canFade, filterState } from './state';
 import { Lane, isCancel, registerSource, releaseSource } from './client';
 import { gridPayload, mergeTiles } from './tilepack';
@@ -41,8 +41,9 @@ export async function fade(e: Editor, arg?: { opacity: number; mode: BlendMode }
     filterState.fade = undefined;
     delete e.settings.quickMaskPreview;
     if (f.target.kind === 'quick-mask') {
-      e.settings.quickMask = grid;
-      e.update();
+      e.command(label, (d) => {
+        d.quickMask = grid;
+      });
     } else {
       const id = f.target.layer.id,
         kind = f.target.kind;
@@ -60,7 +61,7 @@ export async function fade(e: Editor, arg?: { opacity: number; mode: BlendMode }
       commit(await render(arg.opacity, arg.mode), arg.opacity, arg.mode);
       return;
     }
-    await fadeDialog(e, f.label, render, commit, f.target);
+    await fadeDialog(e, f.label, render, commit, f.target, f.after);
   } catch (error) {
     if (!isCancel(error)) throw error;
   } finally {
@@ -69,10 +70,11 @@ export async function fade(e: Editor, arg?: { opacity: number; mode: BlendMode }
   }
 }
 
-function fadeDialog(e: Editor, label: string, render: (o: number, m: BlendMode) => Promise<TileGrid>, commit: (g: TileGrid, o: number, m: BlendMode) => void, target: PixelTarget) {
+// `after`: the grid each preview is made from (its tiles are not the preview's).
+function fadeDialog(e: Editor, label: string, render: (o: number, m: BlendMode) => Promise<TileGrid>, commit: (g: TileGrid, o: number, m: BlendMode) => void, target: PixelTarget, after: TileGrid) {
   const dialog = document.createElement('dialog');
   dialog.className = 'filter-dialog fade-dialog';
-  dialog.innerHTML = `<form method="dialog"><h2>Fade</h2><p class="fd-note">${escapeXML(label)}</p>
+  dialog.innerHTML = `<form method="dialog" novalidate><h2>Fade</h2><p class="fd-note">${escapeXML(label)}</p>
 <div class="fp-row fp-number"><label for="fade-opacity">Opacity</label><input id="fade-opacity" type="number" min="0" max="100" value="100"><span class="fp-unit">%</span><input id="fade-range" type="range" min="0" max="100" value="100" aria-label="Opacity"></div>
 <div class="fp-row"><label for="fade-mode">Mode</label><select id="fade-mode">${blendModes.map((m, i) => `${i && blendModes[i - 1].group !== m.group ? '<option disabled>──────────</option>' : ''}<option value="${m.id}">${escapeXML(m.label)}</option>`).join('')}</select></div>
 <label class="fd-preview-toggle"><input type="checkbox" id="fade-preview" checked> Preview</label>
@@ -80,9 +82,11 @@ function fadeDialog(e: Editor, label: string, render: (o: number, m: BlendMode) 
   document.body.append(dialog);
   makeMovable(dialog);
   const q = <T extends HTMLElement>(s: string) => dialog.querySelector<T>(s)!;
+  const tiles = previewTiles(e, after);
   let opacity = 1,
     mode: BlendMode = 'normal',
     latest: { key: string; grid: TileGrid } | undefined,
+    closed = false,
     timer = 0;
   const key = () => `${opacity}:${mode}`;
   const show = async () => {
@@ -94,8 +98,12 @@ function fadeDialog(e: Editor, label: string, render: (o: number, m: BlendMode) 
     const k = key();
     try {
       const grid = latest?.key === k ? latest.grid : await render(opacity, mode);
+      // A result superseded before it was shown, or finished after the
+      // dialog closed, is freed at once.
+      if (closed) return tiles.discard(grid);
+      if (latest && latest.grid !== grid) tiles.discard(latest.grid);
       latest = { key: k, grid };
-      if (k === key()) e.preview(previewTarget(e, target, grid));
+      if (k === key()) e.preview(previewTarget(e, target, tiles.show(grid)));
     } catch (error) {
       if (!isCancel(error)) e.message(String(error));
     }
@@ -107,24 +115,31 @@ function fadeDialog(e: Editor, label: string, render: (o: number, m: BlendMode) 
   dialog.addEventListener('input', (ev) => {
     const t = ev.target as HTMLInputElement;
     if (t.id === 'fade-opacity' || t.id === 'fade-range') {
-      const v = Math.max(0, Math.min(100, Number(t.value) || 0));
+      // A cleared field is not 0%; it keeps the opacity until edited.
+      if (t.value.trim() === '' || !Number.isFinite(Number(t.value))) return;
+      const v = Math.max(0, Math.min(100, Number(t.value)));
       opacity = v / 100;
       q<HTMLInputElement>(t.id === 'fade-opacity' ? '#fade-range' : '#fade-opacity').value = String(v);
     } else if (t.id === 'fade-mode' && isBlendMode(t.value)) mode = t.value;
     schedule();
   });
+  // Leaving the field shows the opacity in use (clamped, or kept when blank).
+  q('#fade-opacity').addEventListener('change', (ev) => ((ev.target as HTMLInputElement).value = String(Math.round(opacity * 100))));
   q('#fade-preview').addEventListener('change', () => void show());
   return new Promise<void>((resolve) => {
-    const close = () => {
+    const close = (applied?: TileGrid) => {
       clearTimeout(timer);
       lane.cancel();
       dialog.close();
       dialog.remove();
       delete e.settings.quickMaskPreview;
       e.update();
+      closed = true;
+      if (latest && latest.grid !== applied) tiles.discard(latest.grid);
+      tiles.release(applied);
       resolve();
     };
-    q('.fd-cancel').addEventListener('click', close);
+    q('.fd-cancel').addEventListener('click', () => close());
     dialog.addEventListener('cancel', (ev) => {
       ev.preventDefault();
       close();
@@ -135,7 +150,7 @@ function fadeDialog(e: Editor, label: string, render: (o: number, m: BlendMode) 
       try {
         const grid = latest?.key === key() ? latest.grid : await render(opacity, mode);
         const [o, m] = [opacity, mode];
-        close();
+        close(grid);
         commit(grid, o, m);
       } catch (error) {
         if (!isCancel(error)) e.message(String(error));

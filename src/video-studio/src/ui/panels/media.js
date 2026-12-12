@@ -15,7 +15,8 @@ import {
   sortAssets, filterAssets, formatBytes, MEDIA_SORTS, MEDIA_TYPES,
 } from '../../model/bins.js';
 import { BACKDROPS, BACKDROP_GROUPS, drawBackdrop } from '../../media/backdrops.js';
-import { tabLayout, tileGrid, tile, emptyState } from './common.js';
+import { MEDIA_ACCEPT } from '../../media/media-types.js';
+import { tabLayout, tileGrid, tile, tileNote, emptyState, keepItemFocus } from './common.js';
 import { generatePanel } from './generate.js';
 import { renderTimelines, timelinesSignature } from './timelines.js';
 import { showMenu, menuButton } from '../menu.js';
@@ -25,7 +26,6 @@ import { openRecordDialog } from '../record-dialog.js';
 import { canProxy, proxyMode, heavyReason, REASON_LABEL } from '../../model/proxy.js';
 import '../../styles/proxy.css';
 
-const ACCEPT = 'video/*,audio/*,image/*,.mkv,.mov,.m4v,.webm,.mp3,.wav,.m4a,.flac,.ogg,.opus';
 const DRAG_MIME = 'application/x-video-studio';
 const BIN_MIME = 'application/x-video-studio-bin';
 const KIND_LABEL = { video: 'Video', image: 'Photo', audio: 'Audio' };
@@ -77,7 +77,7 @@ export function proxyBadgeState(asset, proxies, mode = 'auto') {
 export function mediaTab(ctx) {
   const { store, actions, media } = ctx;
   const proxies = ctx.proxies || null;
-  const fileInput = h('input', { type: 'file', multiple: true, accept: ACCEPT, hidden: true, 'aria-hidden': 'true', tabindex: '-1' });
+  const fileInput = h('input', { type: 'file', multiple: true, accept: MEDIA_ACCEPT, hidden: true, 'aria-hidden': 'true', tabindex: '-1' });
   fileInput.addEventListener('change', async () => {
     const files = [...fileInput.files];
     fileInput.value = '';
@@ -90,6 +90,8 @@ export function mediaTab(ctx) {
   let visible = []; // assets in display order
   let gen = null;
   let layout = null;
+  let disposed = false;
+  const posterViews = new Map(); // hash -> canvases in the current bin view
 
   const currentFolder = () => (folder && findBin(store.project, folder) ? folder : null);
 
@@ -325,7 +327,10 @@ export function mediaTab(ctx) {
 
   const selBar = h('div.media-selbar', { role: 'toolbar', 'aria-label': 'Selected media', hidden: true });
   function syncSelection() {
-    for (const id of [...selection]) if (!store.project.assets[id]) selection.delete(id);
+    // The selection is what is on show: the bar counts and acts on exactly those items, so a
+    // category, folder or search that hides an item also drops it from the selection.
+    const shown = new Set(visible.map((a) => a.id));
+    for (const id of [...selection]) if (!shown.has(id) || !store.project.assets[id]) selection.delete(id);
     for (const el of layout.el.querySelectorAll('[data-asset]')) {
       const on = selection.has(el.dataset.asset);
       el.classList.toggle('selected', on);
@@ -352,19 +357,38 @@ export function mediaTab(ctx) {
   }
 
   /* Items ---------------------------------------------------------------------- */
+  function loadPoster(view) {
+    const request = ++view.request;
+    media.poster(view.asset).then(bmp => {
+      if (disposed || request !== view.request || !posterViews.get(view.asset.hash)?.has(view)) return;
+      view.draw(bmp);
+    }, () => {});
+  }
+
+  function repaintPosters({ hash } = {}) {
+    for (const view of posterViews.get(hash) || []) loadPoster(view);
+  }
+
   function posterCanvas(a, w, hgt) {
     const cv = h('canvas.tile-canvas', { width: w, height: hgt, 'aria-hidden': 'true' });
+    let drawn;
     const draw = (bmp) => {
+      if (drawn === bmp) return;
       const c2 = cv.getContext('2d');
       if (!c2) return;
+      drawn = bmp;
       c2.fillStyle = '#111';
       c2.fillRect(0, 0, w, hgt);
       if (!bmp) return;
-      const k = Math.max(w / bmp.width, hgt / bmp.height);
-      c2.drawImage(bmp, (w - bmp.width * k) / 2, (hgt - bmp.height * k) / 2, bmp.width * k, bmp.height * k);
+      const size = a.pictureSize || bmp;
+      const k = Math.max(w / size.width, hgt / size.height);
+      c2.drawImage(bmp, (w - size.width * k) / 2, (hgt - size.height * k) / 2, size.width * k, size.height * k);
     };
     draw(null);
-    media.poster(a).then(draw, () => {});
+    const view = { asset: a, draw, request: 0 };
+    if (!posterViews.has(a.hash)) posterViews.set(a.hash, new Set());
+    posterViews.get(a.hash).add(view);
+    loadPoster(view);
     return cv;
   }
 
@@ -532,7 +556,7 @@ export function mediaTab(ctx) {
     const el = asRow
       ? h('button.media-row.folder-row', { type: 'button', draggable: 'true', 'aria-label': label }, h('span.media-row-thumb.folder', icon('folder', 18)), h('span.media-row-text', h('span.media-row-name', b.name), h('span.media-row-facts', { 'aria-hidden': 'true' }, facts)))
       : h('button.tile.folder-tile', { type: 'button', draggable: 'true', 'aria-label': label },
-        h('span.tile-preview.folder-preview', icon('folder', 34), h('span.tile-badge', { 'aria-hidden': 'true' }, String(count))),
+        h('span.tile-preview.folder-preview', icon('folder', 34), tileNote('badge', count)),
         h('span.tile-label', b.name));
     el.addEventListener('click', () => open(b.id));
     el.addEventListener('contextmenu', (e) => {
@@ -709,10 +733,16 @@ export function mediaTab(ctx) {
     menuLabel: 'Sort and filter',
     menuActive: () => typesPref().length > 0 || sortPref().key !== 'added' || sortPref().dir !== 'desc',
     render(cat, q) {
+      posterViews.clear();
       const binView = cat === 'project' || TYPE_CATS.has(cat);
       viewBtn.hidden = !binView;
       layout?.el.querySelector('.asset-menu-btn')?.toggleAttribute('hidden', !binView);
       folderBtn.disabled = !binView;
+      if (!binView) {
+        // Backdrops, timelines and generated results are not project media: nothing stays selected behind them.
+        visible = [];
+        if (selection.size) queueMicrotask(syncSelection);
+      }
       if (cat === 'backdrops') return renderBackdrops(q);
       if (cat === 'timelines') return renderTimelines(ctx, q);
       if (cat === 'generate') return (gen ||= generatePanel(ctx, { getFolder: currentFolder })).el;
@@ -752,7 +782,7 @@ export function mediaTab(ctx) {
     cancelAnimationFrame(pendingRefresh);
     pendingRefresh = requestAnimationFrame(() => {
       if (layout.category === 'generate') return;
-      layout.refresh();
+      keepItemFocus(layout.el, () => layout.refresh());
     });
   };
   // Re-render only when the media list, folders or which media is in use change.
@@ -772,15 +802,20 @@ export function mediaTab(ctx) {
 
   const offProxies = proxies?.on('change', ({ hash } = {}) => repaintProxies(hash));
   const offMissing = media?.on?.('missing', refreshSoon);
+  const offPosters = media?.on?.('poster', repaintPosters);
 
   return {
     el: layout.el,
     openImport: () => fileInput.click(),
     openRecord,
     dispose() {
+      disposed = true;
+      cancelAnimationFrame(pendingRefresh);
+      posterViews.clear();
       off();
       offProxies?.();
       offMissing?.();
+      offPosters?.();
       gen?.dispose?.();
       layout.dispose();
     },

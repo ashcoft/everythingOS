@@ -38,6 +38,7 @@ export async function promptUnlock(
       type: 'password',
       autocomplete: 'off',
       required: true,
+      oninput: () => input.removeAttribute('aria-invalid'),
     });
     const show = el('input', { type: 'checkbox', id: 'unlock-show' });
     show.onchange = () => {
@@ -59,6 +60,8 @@ export async function promptUnlock(
       if (pending) return;
       const password = input.value;
       if (!password) {
+        // Open sits outside the form, so the field's own "required" never spoke up.
+        toast('Enter the password to open the PDF.', { error: true });
         input.focus();
         return;
       }
@@ -76,6 +79,8 @@ export async function promptUnlock(
           error instanceof PasswordError ? 'That password is not right. Try again.' : error.message,
           { error: true },
         );
+        // The field to fix is marked as refused, for screen readers too, until it is changed.
+        input.setAttribute('aria-invalid', 'true');
         input.focus();
         input.select();
       } finally {
@@ -113,6 +118,7 @@ export function promptOwner(protection, { signal, isCurrent = () => true, onOpen
       type: 'password',
       autocomplete: 'off',
       required: true,
+      oninput: () => input.removeAttribute('aria-invalid'),
     });
     const form = el(
       'form',
@@ -153,8 +159,13 @@ export function promptOwner(protection, { signal, isCurrent = () => true, onOpen
       ),
     );
     const unlock = async () => {
-      if (pending || !form.reportValidity()) return;
+      if (pending) return;
       const password = input.value;
+      if (!password) {
+        toast('Enter the permissions password.', { error: true });
+        input.focus();
+        return;
+      }
       pending = true;
       unlockButton.disabled = true;
       try {
@@ -170,6 +181,8 @@ export function promptOwner(protection, { signal, isCurrent = () => true, onOpen
             : error.message,
           { error: true },
         );
+        // The field to fix is marked as refused, for screen readers too, until it is changed.
+        input.setAttribute('aria-invalid', 'true');
         input.focus();
         input.select();
       } finally {

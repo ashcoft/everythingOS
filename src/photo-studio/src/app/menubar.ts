@@ -3,6 +3,7 @@ import { escapeXML } from '../model/assets';
 import { commands, findCommand, menuContributions, type MenuItem } from './registry';
 import { menuSkeleton } from './menus';
 import { formatShortcut } from './shortcuts';
+import { scrollableRow } from './scroll-row';
 import { isHiddenInMenus, menuCustomization, menuTag, type MenuCustomization, type MenuTag } from './menu-custom';
 
 export type Resolved =
@@ -60,6 +61,72 @@ export function resolveMenu(e: Editor, items: MenuItem[], id?: string, custom?: 
   while (out.length && out.at(-1)!.kind === 'separator') out.pop();
   return out;
 }
+/** Open `item`'s submenu (when it has one) and close its siblings' submenus. */
+function toggleSubmenus(item: HTMLElement) {
+  const parent = item.parentElement!;
+  for (const sibling of parent.querySelectorAll<HTMLElement>(':scope > .has-submenu')) {
+    const expanded = sibling === item;
+    sibling.setAttribute('aria-expanded', String(expanded));
+    sibling.classList.toggle('open', expanded);
+    const sub = expanded ? sibling.querySelector<HTMLElement>(':scope > .submenu') : null;
+    if (sub) placeSubmenu(sibling, sub);
+  }
+}
+/** Put an open submenu beside its item, inside the window. Menus taller than
+ * the window scroll, which would clip a submenu placed inside them, so it is
+ * placed on the window (fixed). Narrow windows drop submenus below their
+ * item inside the scrolling menu instead (style.css). */
+function placeSubmenu(item: HTMLElement, sub: HTMLElement) {
+  Object.assign(sub.style, { position: '', left: '', top: '', maxHeight: '', overflowY: '' });
+  const at = item.getBoundingClientRect();
+  const r = sub.getBoundingClientRect();
+  const beside = r.left >= at.right - 1 || r.right <= at.left + 1;
+  if (!beside) return;
+  const room = window.innerHeight - 8;
+  const height = Math.min(r.height, room);
+  const left = at.right + r.width <= window.innerWidth - 4 ? at.right : Math.max(4, at.left - r.width);
+  const top = Math.max(4, Math.min(at.top - 5, window.innerHeight - 4 - height));
+  // Lengths set here are scaled by the menu bar's zoom (Preferences › UI scaling).
+  const z = cssZoom(sub);
+  Object.assign(sub.style, { position: 'fixed', left: `${left / z}px`, top: `${top / z}px`, maxHeight: `${room / z}px`, overflowY: 'auto' });
+}
+/** The CSS zoom that applies to an element's own lengths. */
+const cssZoom = (el: Element) => (el as Element & { currentCSSZoom?: number }).currentCSSZoom || 1;
+/** Let an open menu scroll when it is taller than the room below its top. */
+function fitMenu(pop: HTMLElement) {
+  pop.style.maxHeight = '';
+  const r = pop.getBoundingClientRect();
+  if (!r.height) return;
+  pop.style.maxHeight = `${Math.max(60, window.innerHeight - r.top - 6) / cssZoom(pop)}px`;
+}
+/** Submenus placed on the window follow their item as its menu scrolls;
+ * one whose item scrolled out of sight closes. */
+function followScrolledSubmenus(root: HTMLElement) {
+  root.addEventListener(
+    'scroll',
+    (ev) => {
+      const menu = ev.target as HTMLElement;
+      if (!menu.classList?.contains('menu-pop')) return;
+      // Outer submenus first, so nested ones follow their moved items.
+      for (const open of menu.querySelectorAll<HTMLElement>('.has-submenu.open')) {
+        // Submenus dropped below their item (narrow windows) scroll along.
+        const sub = open.querySelector<HTMLElement>(':scope > .submenu');
+        if (!open.classList.contains('open') || sub?.style.position !== 'fixed') continue;
+        const view = open.parentElement!.getBoundingClientRect();
+        const at = open.getBoundingClientRect();
+        if (at.bottom > view.top && at.top < view.bottom) {
+          placeSubmenu(open, sub);
+          continue;
+        }
+        for (const o of [open, ...open.querySelectorAll<HTMLElement>('.has-submenu.open')]) {
+          o.classList.remove('open');
+          o.setAttribute('aria-expanded', 'false');
+        }
+      }
+    },
+    true,
+  );
+}
 function safe<T>(f: () => T, fallback: T) {
   try {
     return f();
@@ -80,6 +147,9 @@ function renderItems(items: Resolved[]): string {
 
 export class MenuBar {
   private open = -1;
+  // Where the focus was before it entered the menu bar: a command run from a
+  // menu gives it back there, so a dialog it opens returns the focus there too.
+  private returnFocus?: HTMLElement;
   constructor(
     private e: Editor,
     private el: HTMLElement,
@@ -114,15 +184,26 @@ export class MenuBar {
       this.activate(item);
     });
     el.addEventListener('keydown', (ev) => this.key(ev));
+    followScrolledSubmenus(el);
+    // Narrow windows: the menu bar scrolls sideways, also with a mouse wheel
+    // (not while a menu is open: the wheel then scrolls the menu).
+    scrollableRow(el, { fade: false, ignore: (ev) => this.open >= 0 || !!(ev.target as HTMLElement).closest('.menu-pop') });
+    el.addEventListener('focusin', (ev) => {
+      const from = ev.relatedTarget;
+      if (from instanceof HTMLElement && !el.contains(from)) this.returnFocus = from;
+    });
     // Menus opened with the pointer do not take focus; Escape must still close them
     // (and must not reach the canvas, where it would deselect).
+    // The arrows move into such a menu, as they do in one opened from the keyboard.
     document.addEventListener(
       'keydown',
       (ev) => {
-        if (ev.key !== 'Escape' || this.open < 0 || el.contains(document.activeElement)) return;
+        if (this.open < 0 || el.contains(document.activeElement)) return;
+        if (ev.key === 'Escape') this.close();
+        else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') this.focusMenu(this.open, ev.key === 'ArrowDown' ? 'first' : 'last');
+        else return;
         ev.preventDefault();
         ev.stopPropagation();
-        this.close();
       },
       true,
     );
@@ -131,25 +212,15 @@ export class MenuBar {
     });
   }
   private toggleSubmenus(item: HTMLElement) {
-    const parent = item.parentElement!;
-    for (const sibling of parent.querySelectorAll<HTMLElement>(':scope > .has-submenu')) {
-      const expanded = sibling === item;
-      sibling.setAttribute('aria-expanded', String(expanded));
-      sibling.classList.toggle('open', expanded);
-      // Keep a long submenu inside the window: shift it up when it would overflow.
-      const sub = expanded ? sibling.querySelector<HTMLElement>(':scope > .submenu') : null;
-      if (sub) {
-        sub.style.top = '';
-        const r = sub.getBoundingClientRect();
-        const over = r.bottom - (window.innerHeight - 4);
-        if (over > 0) sub.style.top = `${-5 - Math.min(over, r.top - 4)}px`;
-      }
-    }
+    toggleSubmenus(item);
   }
   private activate(item: HTMLElement) {
     if (item.getAttribute('aria-disabled') === 'true') return;
     const id = item.dataset.command!;
     this.close();
+    const back = this.returnFocus;
+    if (back?.isConnected) back.focus({ preventScroll: true });
+    else if (document.activeElement instanceof HTMLElement && this.el.contains(document.activeElement)) document.activeElement.blur();
     void this.e.runCommand(id);
   }
   show(i: number) {
@@ -159,7 +230,9 @@ export class MenuBar {
       entry.querySelector('.menubar-button')!.setAttribute('aria-expanded', String(k === i));
     });
     const m = menuSkeleton[i];
-    entries[i].querySelector('.menu-pop')!.innerHTML = renderItems(resolveMenu(this.e, withContributions(m.id, m.items), m.id, menuCustomization()));
+    const pop = entries[i].querySelector<HTMLElement>('.menu-pop')!;
+    pop.innerHTML = renderItems(resolveMenu(this.e, withContributions(m.id, m.items), m.id, menuCustomization()));
+    fitMenu(pop);
     this.open = i;
   }
   /** Open the menus leading to a command and highlight it (the Assistant's
@@ -183,6 +256,14 @@ export class MenuBar {
     item.classList.add('menu-reveal');
     window.setTimeout(() => item.classList.remove('menu-reveal'), 2400);
     return true;
+  }
+  /** Open menu `i` (wrapping around the menu bar) and focus its first or last item. */
+  private focusMenu(i: number, which: 'first' | 'last') {
+    const count = menuSkeleton.length;
+    const k = (i + count) % count;
+    this.show(k);
+    const items = this.el.querySelectorAll<HTMLElement>('.menubar-entry')[k].querySelectorAll<HTMLElement>(':scope > .menu-pop > .menu-item');
+    (which === 'first' ? items[0] : items[items.length - 1])?.focus();
   }
   close() {
     if (this.open < 0) return;
@@ -220,16 +301,26 @@ export class MenuBar {
     if (!item) return;
     const siblings = [...item.parentElement!.querySelectorAll<HTMLElement>(':scope > .menu-item')];
     const at = siblings.indexOf(item);
+    const inSubmenu = item.parentElement!.classList.contains('submenu');
     if (ev.key === 'ArrowDown') siblings[(at + 1) % siblings.length].focus();
     else if (ev.key === 'ArrowUp') siblings[(at - 1 + siblings.length) % siblings.length].focus();
+    else if (ev.key === 'Home') siblings[0].focus();
+    else if (ev.key === 'End') siblings[siblings.length - 1].focus();
     else if (ev.key === 'ArrowRight' && item.classList.contains('has-submenu')) {
       this.toggleSubmenus(item);
       item.querySelector<HTMLElement>('.submenu > .menu-item')?.focus();
-    } else if (ev.key === 'ArrowLeft' && item.parentElement!.classList.contains('submenu')) {
+    } else if (ev.key === 'ArrowLeft' && inSubmenu) {
       const owner = item.parentElement!.parentElement as HTMLElement;
       owner.classList.remove('open');
       owner.setAttribute('aria-expanded', 'false');
       owner.focus();
+    } else if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
+      // Past the end of a menu level, the arrows move to the next or previous menu.
+      this.focusMenu(this.open + (ev.key === 'ArrowRight' ? 1 : -1), 'first');
+    } else if (ev.key === 'Tab') {
+      // Tab leaves the menu bar, so the menu closes behind it.
+      this.close();
+      return;
     } else if (ev.key === 'Enter' || ev.key === ' ') {
       if (item.classList.contains('has-submenu')) {
         this.toggleSubmenus(item);
@@ -256,9 +347,10 @@ export function showContextMenu(e: Editor, x: number, y: number, items: MenuItem
   pop.setAttribute('role', 'menu');
   pop.innerHTML = renderItems(resolved);
   document.body.append(pop);
+  followScrolledSubmenus(pop);
   const r = pop.getBoundingClientRect();
   pop.style.left = `${Math.max(4, Math.min(alignRight ? x - r.width : x, innerWidth - r.width - 4))}px`;
-  pop.style.top = `${Math.min(y, innerHeight - r.height - 4)}px`;
+  pop.style.top = `${Math.max(4, Math.min(y, innerHeight - r.height - 4))}px`;
   const close = () => {
     pop.remove();
     document.removeEventListener('pointerdown', outside, true);
@@ -272,17 +364,50 @@ export function showContextMenu(e: Editor, x: number, y: number, items: MenuItem
     if (!item) return;
     item.focus({ preventScroll: true });
     if (item.dataset.command) findCommand(item.dataset.command)?.prefetch?.();
-    for (const sibling of item.parentElement!.querySelectorAll<HTMLElement>(':scope > .has-submenu'))
-      sibling.classList.toggle('open', sibling === item);
+    toggleSubmenus(item);
   });
+  const activate = (item: HTMLElement) => {
+    if (item.classList.contains('has-submenu') || item.getAttribute('aria-disabled') === 'true') return;
+    close();
+    // Give focus back before the command runs, so a dialog it opens returns focus there.
+    opener?.focus({ preventScroll: true });
+    void e.runCommand(item.dataset.command!);
+  };
   pop.addEventListener('click', (ev) => {
     const item = (ev.target as HTMLElement).closest<HTMLElement>('.menu-item');
-    if (!item || item.classList.contains('has-submenu') || item.getAttribute('aria-disabled') === 'true') return;
-    close();
-    void e.runCommand(item.dataset.command!);
+    if (item) activate(item);
   });
+  // The menu takes the keyboard while it is open: arrows move between items
+  // (and in and out of submenus), Enter or Space runs one, Escape and Tab close
+  // it. Keys never reach the workspace, where arrows would nudge layers.
   pop.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape') close();
+    ev.stopPropagation();
+    const item = (ev.target as HTMLElement).closest<HTMLElement>('.menu-item');
+    if (ev.key === 'Escape' || ev.key === 'Tab') {
+      close();
+      opener?.focus({ preventScroll: true });
+      if (ev.key === 'Escape') ev.preventDefault();
+      return;
+    }
+    if (!item) return;
+    const siblings = [...item.parentElement!.querySelectorAll<HTMLElement>(':scope > .menu-item')];
+    const at = siblings.indexOf(item);
+    if (ev.key === 'ArrowDown') siblings[(at + 1) % siblings.length].focus();
+    else if (ev.key === 'ArrowUp') siblings[(at - 1 + siblings.length) % siblings.length].focus();
+    else if (ev.key === 'Home') siblings[0].focus();
+    else if (ev.key === 'End') siblings[siblings.length - 1].focus();
+    else if ((ev.key === 'ArrowRight' || ev.key === 'Enter' || ev.key === ' ') && item.classList.contains('has-submenu')) {
+      toggleSubmenus(item);
+      item.querySelector<HTMLElement>(':scope > .submenu > .menu-item')?.focus();
+    } else if (ev.key === 'ArrowLeft' && item.parentElement!.classList.contains('submenu')) {
+      const owner = item.parentElement!.parentElement as HTMLElement;
+      owner.classList.remove('open');
+      owner.setAttribute('aria-expanded', 'false');
+      owner.focus();
+    } else if (ev.key === 'Enter' || ev.key === ' ') activate(item);
+    else return;
+    ev.preventDefault();
   });
+  const opener = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
   pop.querySelector<HTMLElement>('.menu-item')?.focus();
 }

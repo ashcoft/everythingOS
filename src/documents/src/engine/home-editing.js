@@ -1,6 +1,8 @@
 import { locate, paragraphText, RUN_FORMAT, PARAGRAPH_FORMAT, runFormat } from './model.js';
 import { effectiveStyleId, resolveCharacterRun, resolveStyledParagraph, paragraphRunStyle } from './styles.js';
 import { clearedRun, clearParagraph } from './direct-formatting.js';
+import { moveTableRows } from './table-editing.js';
+import { levelFor } from './numbering.js';
 
 /**
  * Home tab editing commands that work on the canvas model through its own
@@ -34,10 +36,15 @@ export function nextCycleCase(text) {
  * Case-converted text with the same length as the source, so run boundaries and positions stay put. A
  * character whose conversion changes length (ß → SS) keeps its original form.
  */
-export function convertCase(text, mode, sentenceStart = true) {
+export function convertCase(text, mode, sentenceStart = true, { before = '', after = '' } = {}) {
   const chars = [...text];
-  let start = sentenceStart, wordStart = true;
-  return chars.map(ch => {
+  // A period, question or exclamation mark (or an ellipsis) ends a sentence once white space follows it, closing
+  // quotes and brackets allowed between: "index.html" and "3.14" go on in lowercase.
+  // A selection that starts inside a word goes on with that word: Capitalize Each Word capitalizes the letters that
+  // start words in the document, not the selection's first letter ("plain" stays "plain", not "plAin").
+  const previous = [...before].at(-1);
+  let start = sentenceStart, wordStart = !previous || !/[\p{L}\p{N}\p{M}'’]/u.test(previous), ended = false;
+  return chars.map((ch, index) => {
     const letter = /\p{L}/u.test(ch);
     let out = ch;
     if (letter) {
@@ -48,19 +55,44 @@ export function convertCase(text, mode, sentenceStart = true) {
       else if (mode === 'title') out = wordStart ? upper : lower;
       else if (mode === 'sentence') out = start ? upper : lower;
       if (out.length !== ch.length) out = ch;
-      start = false;
+      else if (out === 'σ' && ch === 'Σ' && finalSigma(chars, index, before, after)) out = 'ς';
+      start = false; ended = false;
     }
-    if (mode === 'sentence' && /[.!?\n\f\v]/.test(ch)) start = true;
+    if (mode === 'sentence' && !letter) {
+      if (/[\n\f\v]/.test(ch)) start = true;
+      else if (/[.!?…]/.test(ch)) ended = true;
+      else if (/\s/u.test(ch)) { if (ended) start = true; ended = false; }
+      else if (!/[\p{M}"'”’)\]]/u.test(ch)) ended = false;
+    }
     // A combining mark (a decomposed accent) belongs to the letter before it, as digits and apostrophes stay in a word.
     wordStart = !(letter || /[\p{N}\p{M}'’]/u.test(ch));
     return out;
   }).join('');
 }
 
+// Greek capital sigma lowercases to the final form ς at the end of a word (Unicode's Final_Sigma condition): after a
+// cased letter and before none, skipping the marks and apostrophes the case rules ignore. "ΟΔΟΣ" is "οδος".
+const CASED = /\p{Cased}/u, CASE_IGNORABLE = /\p{Case_Ignorable}/u;
+function finalSigma(chars, index, before, after) {
+  // Whether the first letter the case rules do not skip, from `from` by `step`, is cased; null when there is none.
+  const side = (letters, from, step) => {
+    for (let i = from; i >= 0 && i < letters.length; i += step) if (!CASE_IGNORABLE.test(letters[i])) return CASED.test(letters[i]);
+    return null;
+  };
+  const previous = side(chars, index - 1, -1) ?? side([...before], before.length - 1, -1) ?? false;
+  return previous && !(side(chars, index + 1, 1) ?? side([...after], 0, 1) ?? false);
+}
+
 /** Whether the text before a position ends a sentence, so Sentence case capitalizes the first letter. */
+// The spaces, opening quotes and brackets just before a position are found by stepping back over them: a
+// regular expression anchored only at the end (/[\s"…]+$/) tries every start position, so a run of thousands
+// of quotation marks earlier in the paragraph made each change of case take seconds.
 function sentenceStartsAt(text, position) {
-  const before = text.slice(0, position).replace(/[\s"'“‘(\[]+$/u, '');
-  return !before || /[.!?\n\f\v]$/.test(before);
+  let end = position, spaced = false;
+  while (end > 0 && /[\s"'“‘(\[]/u.test(text[end - 1])) { spaced ||= /\s/u.test(text[end - 1]); end--; }
+  const before = text.slice(0, end);
+  // A period ends a sentence only with white space after it (and closing quotes or brackets before that).
+  return !before || /[\n\f\v]$/.test(before) || spaced && /[.!?…]["'”’)\]]*$/.test(before.slice(-32));
 }
 
 /**
@@ -84,7 +116,7 @@ export function changeCase(model, mode) {
     [start, end] = word;
   }
   if (mode === 'cycle') mode = nextCycleCase(text.slice(start, end));
-  const converted = convertCase(text.slice(start, end), mode, sentenceStartsAt(text, start));
+  const converted = convertCase(text.slice(start, end), mode, sentenceStartsAt(text, start), { before: text.slice(Math.max(0, start - 16), start), after: text.slice(end, end + 16) });
   if (converted === text.slice(start, end)) return false;
   const changes = [];
   let at = 0;
@@ -157,8 +189,25 @@ export function captureFormat(model) {
   return {
     characterStyle: model.stylesEnabled ? run.styleId || '' : null,
     run: directRun(model, run, p),
-    paragraph: wholeParagraph ? { styleId: model.stylesEnabled ? effectiveStyleId(p, model.styles) || '' : null, format: directParagraph(model, p) } : null,
+    paragraph: wholeParagraph ? { styleId: model.stylesEnabled ? effectiveStyleId(p, model.styles) || '' : null, format: directParagraph(model, p),
+      // The list the paragraph is an item of in its own right (not through its style, which the style brings along).
+      list: p.list?.direct ? { numId: p.list.numId, level: p.list.level } : null } : null,
   };
+}
+
+/**
+ * Paint a paragraph's list membership, as Word's Format Painter does: the selected paragraphs become items of the
+ * copied paragraph's list at its level, or, copied from a paragraph that is no list item in its own right, stop
+ * being items of a list of their own. A list this document does not have (formatting copied in another one) is
+ * left alone.
+ */
+function paintList(model, list) {
+  if (list) { try { levelFor(model.numbering, list); } catch { return; } }
+  const targets = model.selectedParagraphs.filter(p => list ? p.list?.numId !== list.numId || p.list.level !== list.level || !p.list.direct : p.list?.direct);
+  if (!targets.length) return;
+  model.checkpoint();
+  for (const p of targets) { p.list = list ? { numId: list.numId, level: list.level, direct: true } : null; p.listChanged = true; }
+  model.didChange();
 }
 
 // Each property applies on its own: one the target cannot take (a page break in a table cell) is skipped
@@ -190,6 +239,7 @@ export function applyFormat(model, captured) {
     if (styleId === '' || styleId && model.styles.definitions[styleId]?.type === 'paragraph') model.setParagraphStyle(styleId);
     model.clearDirectParagraphFormatting();
     applyEach(format, patch => model.setParagraphFormat(patch));
+    if (captured.paragraph.list !== undefined) paintList(model, captured.paragraph.list);
   }
   return model.revision !== before;
 }
@@ -258,10 +308,12 @@ export function sortParagraphs(model, { type = 'text', descending = false, caseS
 /**
  * Alt+Shift+Up/Down: move the selected paragraphs above the previous paragraph or below the next one,
  * keeping the selection on them. Only body paragraphs outside tables move, and they do not cross a
- * table, section break, content control or frame.
+ * table, section break, content control or frame. In a table its rows move (moveTableRows).
  */
 export function moveParagraphs(model, direction) {
   const targets = model.selectedParagraphs, first = model.paragraphs.indexOf(targets[0]), last = first + targets.length - 1;
+  // In a table the caret's rows move instead, as in Word.
+  if (targets.every(p => p.cellId)) return moveTableRows(model, direction);
   const neighbour = model.paragraphs[direction < 0 ? first - 1 : last + 1];
   const movable = p => p && !p.cellId && !p.sectionEnd && !p.blockControls?.length && !p.frame;
   if (!neighbour || !targets.every(movable) || !movable(neighbour)) return false;

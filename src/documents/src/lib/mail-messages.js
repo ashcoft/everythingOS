@@ -4,6 +4,8 @@
  * available.
  */
 
+import { physicalAlignment } from '../engine/rtl-paragraph.js';
+
 const escape = text => String(text ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 // Hidden text is neither shown nor printed, so a merged message leaves it out too.
 const paragraphText = p => p.runs.map(r => r.vanish ? '' : r.text).join('');
@@ -30,13 +32,19 @@ export function plainText(model) {
   return finalParagraphs(model.paragraphs).map(paragraphText).join('\n').replace(/\v/g, '\n').replace(/[\f\u000e]/g, '\n\n').replace(/￼/g, '').replace(/\n{3,}/g, '\n\n').trim() + '\n';
 }
 
+// Only the values the editor writes go into a style attribute: a document shared for co-editing holds what
+// anyone in the room wrote, and a color of `000"><img src=…>` became markup in every merged message.
+const hexColor = value => typeof value === 'string' && /^[0-9a-fA-F]{6}$/.test(value) ? value : null;
+const pointSize = value => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+const ALIGNMENTS = { center: 'center', right: 'right', both: 'justify', distribute: 'justify', thaiDistribute: 'justify' };
+
 function runHtml(run) {
   if (!run.text || run.image || run.vanish) return '';
   let text = escape(run.text.replace(/￼/g, '')).replace(/\v/g, '<br>').replace(/\t/g, '&emsp;');
   if (!text) return '';
-  const style = [];
-  if (run.color && run.color !== 'auto') style.push(`color:#${run.color}`);
-  if (run.fontSize && run.fontSize !== 12) style.push(`font-size:${run.fontSize}pt`);
+  const style = [], color = hexColor(run.color), size = pointSize(run.fontSize);
+  if (color) style.push(`color:#${color}`);
+  if (size && size !== 12) style.push(`font-size:${size}pt`);
   if (style.length) text = `<span style="${style.join(';')}">${text}</span>`;
   if (run.underline || (run.underlineStyle && run.underlineStyle !== 'none')) text = `<u>${text}</u>`;
   if (run.italic) text = `<i>${text}</i>`;
@@ -46,7 +54,10 @@ function runHtml(run) {
   return text;
 }
 const paragraphHtml = p => {
-  const align = p.format?.alignment && p.format.alignment !== 'left' ? ` style="text-align:${p.format.alignment === 'both' ? 'justify' : p.format.alignment}"` : '';
+  // A right-to-left paragraph (w:bidi) says so, and its stored alignment is relative to its right-hand start.
+  const rtl = !!p.format?.bidi, side = physicalAlignment(p.format?.alignment ?? 'left', rtl);
+  const alignment = rtl && side === 'left' ? 'left' : Object.hasOwn(ALIGNMENTS, side) && !(rtl && side === 'right') ? ALIGNMENTS[side] : null;
+  const align = (rtl ? ' dir="rtl"' : '') + (alignment ? ` style="text-align:${alignment}"` : '');
   return `<p${align}>${p.runs.map(runHtml).join('') || '&nbsp;'}</p>`;
 };
 

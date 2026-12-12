@@ -5,21 +5,40 @@
  * tested without a canvas.
  */
 
+let segmenter;
+/**
+ * The letters of a string as a reader counts them: an emoji with its skin
+ * tone, a flag, a family joined by zero-width joiners or a letter with its
+ * accent is one, though each is several code points. Drawn or measured code
+ * point by code point they fall apart (a flag becomes two boxed letters).
+ */
+export function graphemes(str) {
+  const s = String(str);
+  // Plain text (the usual case) has nothing to join.
+  if (!/[^\u0000-\u024F]/.test(s)) return [...s];
+  if (segmenter === undefined) segmenter = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+  return segmenter ? Array.from(segmenter.segment(s), (x) => x.segment) : [...s];
+}
+
 /**
  * Split text into lines. Explicit newlines always break; when maxW > 0,
  * words wrap to fit and a word wider than the box breaks between letters.
- * measure(str) returns the drawn width of str.
+ * measure(str) returns the drawn width of str. The lines that go on with a
+ * word broken off the line before are listed in the result's joins (a Set of
+ * line numbers): they start no new word.
  */
 export function wrapLines(text, maxW, measure) {
   const paragraphs = String(text).split('\n');
   if (!(maxW > 0)) return paragraphs;
   const out = [];
+  const joins = new Set();
   // Pieces of a word wider than the box: all but the last become lines.
   const breakWord = (word) => {
     let piece = '';
-    for (const ch of word) {
+    for (const ch of graphemes(word)) {
       if (piece && measure(piece + ch) > maxW) {
         out.push(piece);
+        joins.add(out.length);
         piece = '';
       }
       piece += ch;
@@ -42,6 +61,26 @@ export function wrapLines(text, maxW, measure) {
     }
     out.push(line.replace(/\s+$/, ''));
   }
+  // Kept off the list of the array's own items, so the lines still compare as plain lines.
+  if (joins.size) Object.defineProperty(out, 'joins', { value: joins });
+  return out;
+}
+
+/**
+ * Where each line starts in the text it was wrapped from, counted in letters
+ * with line breaks left out: the spaces a wrap swallows are not in the lines,
+ * so counting through the lines alone runs ahead of the text.
+ */
+export function lineOffsets(text, lines) {
+  const raw = graphemes(String(text).replace(/\n/g, ''));
+  const out = [];
+  let pos = 0;
+  for (const line of lines) {
+    const first = graphemes(line)[0];
+    if (first !== undefined) while (pos < raw.length && raw[pos] !== first && /\s/.test(raw[pos])) pos++;
+    out.push(pos);
+    pos += graphemes(line).length;
+  }
   return out;
 }
 
@@ -53,7 +92,7 @@ export function wrapLines(text, maxW, measure) {
  *  measurePlain(ch)    width of a single glyph without spacing
  */
 export function lineGlyphs(line, measureSpaced, measurePlain) {
-  const chars = [...line];
+  const chars = graphemes(line);
   const out = [];
   let prev = 0;
   let prefix = '';
@@ -66,6 +105,61 @@ export function lineGlyphs(line, measureSpaced, measurePlain) {
   return out;
 }
 
+// Letters of right-to-left scripts (Hebrew, Arabic, Syriac, Thaana, NKo, ...) and of left-to-right ones.
+const RTL_CHAR = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
+const LTR_CHAR = /[0-9A-Za-z\u00C0-\u024F\u0370-\u052F\u1E00-\u1FFF]/;
+
+/**
+ * Left edges, in drawing order, of a line's glyphs (from lineGlyphs, in the
+ * order they are typed) when the line holds right-to-left letters: a line
+ * that starts with one is laid out from the right, with its Hebrew or Arabic
+ * runs right to left and Latin words and numbers inside it left to right;
+ * right-to-left words inside a left-to-right line read right to left too
+ * (a simple form of the Unicode bidi rules). Returns null for a line without
+ * right-to-left letters, whose glyph x positions stand as they are.
+ */
+export function bidiPositions(glyphs) {
+  const n = glyphs.length;
+  if (!glyphs.some((g) => RTL_CHAR.test(g.ch))) return null;
+  const type = glyphs.map((g) => (RTL_CHAR.test(g.ch) ? 'R' : LTR_CHAR.test(g.ch) ? 'L' : 'N'));
+  const base = type.find((t) => t !== 'N');
+  // Spaces and punctuation between two runs of one direction join them, else follow the line.
+  const prev = new Array(n);
+  let last = null;
+  for (let i = 0; i < n; i++) {
+    prev[i] = last;
+    if (type[i] !== 'N') last = type[i];
+  }
+  let next = null;
+  for (let i = n - 1; i >= 0; i--) {
+    if (type[i] === 'N') type[i] = prev[i] && prev[i] === next ? next : base;
+    else next = type[i];
+  }
+  const xs = new Array(n);
+  let total = 0;
+  for (const g of glyphs) total += g.adv;
+  let cursor = base === 'R' ? total : 0;
+  for (let i = 0; i < n;) {
+    let j = i;
+    let w = 0;
+    while (j < n && type[j] === type[i]) w += glyphs[j++].adv;
+    const left = base === 'R' ? cursor - w : cursor;
+    let pos = type[i] === 'R' ? left + w : left;
+    for (let k = i; k < j; k++) {
+      if (type[i] === 'R') {
+        pos -= glyphs[k].adv;
+        xs[k] = pos;
+      } else {
+        xs[k] = pos;
+        pos += glyphs[k].adv;
+      }
+    }
+    cursor = base === 'R' ? left : left + w;
+    i = j;
+  }
+  return xs;
+}
+
 /** Word and letter indices for glyphs across lines (spaces get no index). */
 export function indexGlyphs(lines) {
   let ci = 0;
@@ -73,7 +167,8 @@ export function indexGlyphs(lines) {
   let inWord = false;
   const wordLens = [];
   for (const line of lines) {
-    inWord = false;
+    // A line that goes on with a word broken by wrapping is still in that word.
+    if (!line.joins) inWord = false;
     for (const g of line.glyphs) {
       if (/\s/.test(g.ch)) {
         g.ci = -1;

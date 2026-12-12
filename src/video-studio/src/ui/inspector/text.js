@@ -14,10 +14,10 @@ import { createElement, AlignVerticalJustifyStart, AlignVerticalJustifyCenter, A
 import { h, announce } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
 import { FONTS, TEXT_PRESETS } from '../../model/catalog.js';
-import { DEFAULT_TEXT_STYLE } from '../../model/project.js';
+import { DEFAULT_TEXT_STYLE, TEXT_MAX } from '../../model/project.js';
 import { allClips } from '../../model/timeline.js';
 import { setKey, removeKey, keyIndexAt, valueAt } from '../../model/keyframes.js';
-import { caseOf, COLOR_KEYS, hasColorKeys, hexToRgb, textColorAt } from '../../model/text-style.js';
+import { caseOf, COLOR_KEYS, hasColorKeys, hexToRgb, textColorAt, dropColorKeys } from '../../model/text-style.js';
 import { rasterizeText } from '../../engine/text.js';
 import { FONT_ACCEPT, importFontFile } from '../../media/fonts.js';
 import { segmented, section, colorField } from '../controls.js';
@@ -28,6 +28,7 @@ import { bubbleTab } from './text-bubble.js';
 import { effectsTab } from './text-effects.js';
 import { lookCanvas } from '../text-thumbs.js';
 import { wordsOf, pickKeywords } from '../../model/text-marks.js';
+import { remapMarks } from '../../model/find-replace.js';
 
 const fontCss = (id) => FONTS.find((f) => f.id === id)?.css || `'${id.replace(/'/g, '')}', sans-serif`;
 
@@ -42,10 +43,18 @@ const DEF = DEFAULT_TEXT_STYLE;
 /** Text box bound to clip.text; typing merges into one undo step per pause. */
 function textBox(view) {
   const id = uidFor('text');
-  const ta = h('textarea.textarea.insp-textarea', { id, rows: 3, spellcheck: true });
+  // As long as a saved project keeps, so the text does not get shorter on the next open.
+  const ta = h('textarea.textarea.insp-textarea', { id, rows: 3, spellcheck: true, maxLength: TEXT_MAX });
   ta.value = view.clip.text;
   ta.addEventListener('input', () => {
+    if (ta.value.length > TEXT_MAX) ta.value = ta.value.slice(0, TEXT_MAX);
     view.edit('Edit text', (c) => {
+      // Highlighted words follow their words (word indexes shift as words come and go).
+      if (c.marks?.length) {
+        const marks = remapMarks(c.marks, c.text, ta.value);
+        if (marks.length) c.marks = marks;
+        else delete c.marks;
+      }
       c.text = ta.value;
     }, { key: 'text', final: false });
   });
@@ -53,6 +62,7 @@ function textBox(view) {
   ta.addEventListener('keydown', (e) => {
     // Typing must not trigger editor shortcuts (space plays, Delete removes the clip).
     e.stopPropagation();
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') ta.blur();
   });
   const sync = () => {
@@ -132,11 +142,14 @@ function presetsRow(view) {
     value: view.clip.preset || null,
     onPick: (id) => {
       const p = TEXT_PRESETS.find((x) => x.id === id);
+      // The preset's color replaces a keyed one too (as Reset does), else the keys would hide it.
+      let unkeyed = false;
       view.edit('Text style', (c) => {
         c.style = { ...DEFAULT_TEXT_STYLE, ...p.style };
         c.preset = p.id;
+        unkeyed = dropColorKeys(c);
       });
-      announce(`${p.label} style applied`);
+      announce(`${p.label} style applied${unkeyed ? '. Color keyframes removed' : ''}`);
     },
   });
   view.bind(() => grid.set(view.clip?.preset || null));
@@ -575,15 +588,19 @@ function basicPanel(view) {
       const style = structuredClone(view.clip.style);
       let n = 0;
       view.store.update('Apply caption style', (p) => {
-        for (const x of allClips(p)) {
-          if (x.type === 'text' && x.caption && x.id !== view.id) {
-            x.style = structuredClone(style);
-            n++;
+        // Captions on locked tracks keep their style, as with every other edit.
+        for (const t of p.tracks) {
+          if (t.locked) continue;
+          for (const x of t.clips) {
+            if (x.type === 'text' && x.caption && x.id !== view.id) {
+              x.style = structuredClone(style);
+              n++;
+            }
           }
         }
         return n > 0;
       }, { structural: false });
-      announce(n ? `Style applied to ${n} captions` : 'No other captions');
+      announce(n ? `Style applied to ${n} caption${n === 1 ? '' : 's'}` : 'No other captions to style');
     });
     captionAll = b;
   }
@@ -598,7 +615,7 @@ function basicPanel(view) {
     onReset: () => view.edit('Reset text style', (x) => {
       const preset = TEXT_PRESETS.find((p) => p.id === x.preset);
       x.style = { ...DEFAULT_TEXT_STYLE, ...(preset?.style || {}) };
-      for (const k of COLOR_KEYS) delete x.keyframes[k];
+      dropColorKeys(x);
     }),
   });
   const fill = propSection('Fill', [row('Type', fillType.el), solid.el, g1.el, g2.el, thirdRow, g3.el, angle.el, fillOpacity.el], {

@@ -16,10 +16,10 @@
  * canvas (tests, workers) it measures with registered opentype.js fonts,
  * and falls back to an approximation.
  */
-import { styledRuns, paragraphRanges, paraAt, baseStyle } from './text-runs.js';
+import { styledRuns, paragraphRanges, paraAt, baseStyle, clusterAt } from './text-runs.js';
 import { flattenPath, pathBounds } from './bezier.js';
 import { hyphenationOf, hyphenPoints } from './hyphenate.js';
-import { kinsokuAllows, hangsOut, applyMojikumi, isCJKChar } from './cjk.js';
+import { kinsokuAllows, hangsOut, applyMojikumi, isCJKChar, VERTICAL_FORMS, TURNS_IN_VERTICAL } from './cjk.js';
 
 // ---- font hooks and caches ----
 
@@ -83,6 +83,7 @@ export function invalidateTextLayout() {
   inkCache.clear();
   icfCache = new Map();
   ensured.clear();
+  clearComposeCache();
 }
 
 export function fontGeneration() {
@@ -486,9 +487,10 @@ function measureChars(node, text, vertical, tm = TYPE_METRICS) {
         if (ch !== SHY) prev = null;
         continue;
       }
+      if (vertical && VERTICAL_FORMS.has(d.c)) out.disp[i] = d.c = VERTICAL_FORMS.get(d.c);
       const w = (width100(st, key, d.c) * size) / 100;
       out.gw[i] = w * hs;
-      if (vertical && st.verticalRoman && !isCJKChar(d.c) && !isSpace(ch)) {
+      if (vertical && ((st.verticalRoman && !isCJKChar(d.c) && !isSpace(ch)) || TURNS_IN_VERTICAL.has(d.c))) {
         // Turned sideways: the glyph's width runs down the column.
         (out.rot || (out.rot = zeros(n)))[i] = 1;
         out.adv[i] = w * hs + track;
@@ -504,6 +506,7 @@ function measureChars(node, text, vertical, tm = TYPE_METRICS) {
     }
     if (textHooks.shape && run.end > run.start && textHooks.shape(st, text, run.start, Math.min(run.end, n), out, key)) out.shaped = true;
   }
+  mergeClusters(text, out);
   if (vertical) groupTcy(text, out);
   else applySpacing(node, text, out);
   applyEastAsian(node, text, out);
@@ -544,6 +547,43 @@ function groupTcy(text, out) {
       if (out.rot) out.rot[k] = 0;
     }
     i = j;
+  }
+}
+
+const graphemeSegmenter = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+const CLUSTER_HINT = /[\p{M}\u200d\u1100-\u11ff\ud7b0-\ud7ff]/u;
+
+/**
+ * User-perceived characters made of several code units (emoji, flags, a
+ * letter with its marks, an Indic conjunct) are measured and drawn whole:
+ * the first unit carries the cluster, the others take no room. Measured
+ * apart, an emoji drew as two replacement glyphs on a path or in vertical
+ * type, and marks drifted away from their letters.
+ */
+function mergeClusters(text, out) {
+  if (!graphemeSegmenter || !(/[\ud800-\udfff]/.test(text) || CLUSTER_HINT.test(text))) return;
+  for (const { index: a, segment } of graphemeSegmenter.segment(text)) {
+    const b = a + segment.length;
+    if (b - a < 2 || /[\n\r\t\u2028]/.test(segment)) continue;
+    const st = out.sty[a];
+    if (!st) continue;
+    let whole = true;
+    for (let k = a; k < b && whole; k++) if (out.sty[k] !== st || out.size[k] !== out.size[a] || out.glyph?.[k] != null) whole = false;
+    if (!whole) continue; // styled apart or shaped by the font: keep per character
+    const str = out.disp.slice(a, b).join('');
+    const hs = (st.horizontalScale ?? 100) / 100;
+    const w = ((width100(st, fontKey(st), str) * out.size[a]) / 100) * hs;
+    out.disp[a] = str;
+    out.gw[a] = w;
+    if (!out.vertical || out.rot?.[a]) out.adv[a] = w + ((st.tracking || 0) / 1000) * st.fontSize;
+    for (let k = a + 1; k < b; k++) {
+      out.disp[k] = '';
+      out.adv[k] = 0;
+      out.gw[k] = 0;
+      out.kern[k] = 0;
+      out.manual[k] = 0;
+      if (out.rot) out.rot[k] = 0;
+    }
   }
 }
 
@@ -1447,7 +1487,7 @@ function flowAreaPass(node, text, ch, vertical, frames, wraps, markers, shifts) 
                 const rest = Math.max(1, s.x1 - s.x0 - lineLeft(para, false, null) - (para.indentRight || 0));
                 const width = first ? avail : rest;
                 if (!plan || !plan.has(p) || Math.abs(plan.width - width) > 0.5) {
-                  plan = composeParagraph(text, ch, p, pr.end, Math.max(1, avail), rest, para, hyS, hc);
+                  plan = composeCached(text, ch, p, pr.end, Math.max(1, avail), rest, para, hyS, hc);
                   if (plan) plan.width = width;
                 }
                 step = plan?.get(p) || null;
@@ -1667,6 +1707,150 @@ function composeParagraph(text, ch, from, pe, availFirst, availRest, para, hyS, 
   return plan;
 }
 
+// ---- every-line composer cache ----
+//
+// Typing re-lays out the whole story, and composing every paragraph again
+// made each keystroke in long every-line text slow. composeParagraph is a pure
+// function of the paragraph's characters, their measurements and styles, the
+// widths, the paragraph's justification and hyphenation settings and the
+// hyphenated lines before it (plus font and hyphenation state, which drop the
+// cache through invalidateTextLayout), so its plan is reused while all of
+// those are equal: the paragraph text and settings key the entry and the
+// measurement arrays are compared one by one. Plans are kept relative to the
+// paragraph's start, so a paragraph moved by an edit before it still hits.
+
+let composeCache = new Map(); // key -> { n, arrays..., plan: [start, end, hyph]* relative }
+let composeChars = 0;
+let composeOn = true;
+const COMPOSE_CACHE_CHARS = 200000; // characters of cached paragraphs (oldest dropped first)
+let styleIds = new WeakMap(); // style object -> id of its settings
+let styleKeys = new Map(); // JSON of a style -> id
+
+function clearComposeCache() {
+  composeCache = new Map();
+  composeChars = 0;
+  styleIds = new WeakMap();
+  styleKeys = new Map();
+}
+
+/** Turn the composer cache off (tests compare layouts with and without it). */
+export function setComposeCache(on) {
+  composeOn = Boolean(on);
+  clearComposeCache();
+}
+
+function styleId(st) {
+  if (!st) return 0;
+  let id = styleIds.get(st);
+  if (id === undefined) {
+    // Paints never change how a paragraph breaks (and can be large).
+    const { fill, stroke, ...rest } = st;
+    const k = JSON.stringify(rest);
+    id = styleKeys.get(k);
+    if (id === undefined) styleKeys.set(k, (id = styleKeys.size + 1));
+    styleIds.set(st, id);
+  }
+  return id;
+}
+
+/** The inputs composeParagraph reads from the measured characters of [from, pe). */
+function composeInputs(ch, from, pe) {
+  const n = pe - from;
+  const sid = new Array(n);
+  let last = null;
+  let lastId = 0;
+  for (let k = 0; k < n; k++) {
+    const st = ch.sty[from + k];
+    if (st !== last) {
+      last = st;
+      lastId = styleId(st);
+    }
+    sid[k] = lastId;
+  }
+  const tcy = ch.tcy ? new Array(n) : null;
+  if (tcy)
+    for (let k = 0; k < n; k++) tcy[k] = ch.tcy[from + k] ? ch.tcy[from + k].s - from - k : 0;
+  return {
+    sid,
+    adv: ch.adv.slice(from, pe),
+    kern: ch.kern.slice(from, pe),
+    manual: ch.manual.slice(from, pe),
+    gw: ch.gw.slice(from, pe),
+    size: ch.size.slice(from, pe),
+    glyph: ch.glyph ? ch.glyph.slice(from, pe) : null,
+    kin: ch.kin ? ch.kin.slice(from, pe) : null,
+    tcy,
+  };
+}
+
+function sameSlice(a, src, from) {
+  if (!a) return src == null;
+  if (!src) return false;
+  for (let k = 0; k < a.length; k++) if (a[k] !== src[from + k]) return false;
+  return true;
+}
+
+function sameInputs(e, ch, from, pe) {
+  if (
+    !sameSlice(e.adv, ch.adv, from) ||
+    !sameSlice(e.kern, ch.kern, from) ||
+    !sameSlice(e.manual, ch.manual, from)
+  )
+    return false;
+  if (!sameSlice(e.gw, ch.gw, from) || !sameSlice(e.size, ch.size, from)) return false;
+  if (!sameSlice(e.glyph, ch.glyph, from) || !sameSlice(e.kin, ch.kin, from)) return false;
+  if (Boolean(e.tcy) !== Boolean(ch.tcy)) return false;
+  if (e.tcy)
+    for (let k = 0; k < e.tcy.length; k++)
+      if (e.tcy[k] !== (ch.tcy[from + k] ? ch.tcy[from + k].s - from - k : 0)) return false;
+  let last = null;
+  let lastId = 0;
+  for (let k = 0; k < e.sid.length; k++) {
+    const st = ch.sty[from + k];
+    if (st !== last) {
+      last = st;
+      lastId = styleId(st);
+    }
+    if (lastId !== e.sid[k]) return false;
+  }
+  return true;
+}
+
+/** composeParagraph, reusing the plan of a paragraph composed from the same inputs. */
+function composeCached(text, ch, from, pe, availFirst, availRest, para, hyS, hyCount0) {
+  if (!composeOn || pe - from < 2)
+    return composeParagraph(text, ch, from, pe, availFirst, availRest, para, hyS, hyCount0);
+  const key = `${availFirst}|${availRest}|${hyCount0}|${para.align || ''}|${para.burasagari || ''}|${JSON.stringify(para.justification ?? null)}|${hyS ? JSON.stringify(hyS) : ''}|${text.slice(from, pe)}`;
+  const hit = composeCache.get(key);
+  if (hit && sameInputs(hit, ch, from, pe)) {
+    composeCache.delete(key);
+    composeCache.set(key, hit);
+    if (!hit.plan) return null;
+    const plan = new Map();
+    for (let k = 0; k < hit.plan.length; k += 3)
+      plan.set(from + hit.plan[k], { end: from + hit.plan[k + 1], hyph: hit.plan[k + 2] });
+    return plan;
+  }
+  const plan = composeParagraph(text, ch, from, pe, availFirst, availRest, para, hyS, hyCount0);
+  const e = composeInputs(ch, from, pe);
+  e.n = pe - from;
+  e.plan = null;
+  if (plan) {
+    e.plan = [];
+    for (const [a, st] of plan) e.plan.push(a - from, st.end - from, st.hyph);
+  }
+  if (hit) composeChars -= hit.n;
+  composeCache.delete(key);
+  composeCache.set(key, e);
+  composeChars += e.n;
+  for (const [k, old] of composeCache) {
+    if (composeChars <= COMPOSE_CACHE_CHARS || old === e) break;
+    composeCache.delete(k);
+    composeChars -= old.n;
+  }
+  return plan;
+}
+
 function flowPoint(node, text, ch, anchorX, markers = null) {
   const ranges = paragraphRanges(text);
   const lines = [];
@@ -1712,8 +1896,11 @@ function pathFrame(node) {
   const cum = zeros(pts.length);
   for (let i = 1; i < pts.length; i++) cum[i] = cum[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
   const length = pts.length ? cum[pts.length - 1] : 0;
+  const closed = Boolean(node.pathClosed) && length > 0;
   const at = (u) => {
     if (pts.length < 2) return { x: pts[0]?.x || 0, y: pts[0]?.y || 0, tx: 1, ty: 0 };
+    // A closed path has no ends: positions past its seam continue round the loop.
+    if (closed && (u < 0 || u > length)) u -= Math.floor(u / length) * length;
     const uu = Math.max(0, Math.min(length, u));
     let lo = 0;
     let hi = pts.length - 1;
@@ -1765,7 +1952,7 @@ function pathFrame(node) {
     }
     center = { x: sx / pts.length, y: sy / pts.length };
   }
-  return { pts, length, at, project, center, closed: Boolean(node.pathClosed) };
+  return { pts, length, at, project, center, closed };
 }
 
 function flowPath(node, text, ch, frame, vertical) {
@@ -1796,16 +1983,20 @@ function flowPath(node, text, ch, frame, vertical) {
     adj[n] = add;
   }
   const width = rel[n] + adj[n];
+  // Type on a closed path runs once round the loop from the start, across the path's seam.
+  const end = frame.closed ? start + L : L;
   let u0 = start;
   const align = para.align || 'left';
-  if (align === 'center' || align === 'justify-center') u0 = start + (L - start - width) / 2;
-  else if (align === 'right' || align === 'justify-right') u0 = L - width;
+  // Text longer than the path starts at the start bracket and overflows at the end, whatever its alignment.
+  if (width > end - start) u0 = start;
+  else if (align === 'center' || align === 'justify-center') u0 = start + (end - start - width) / 2;
+  else if (align === 'right' || align === 'justify-right') u0 = end - width;
   const xs = zeros(n + 1);
   for (let k = 0; k <= n; k++) xs[k] = u0 + rel[k] + adj[k];
   // Characters whose center falls beyond the path end overflow.
   let visibleEnd = n;
   for (let i = 0; i < n; i++) {
-    if (xs[i] + ch.adv[i] / 2 > L + 0.01) {
+    if (xs[i] + ch.adv[i] / 2 > end + 0.01) {
       visibleEnd = i;
       break;
     }
@@ -1903,9 +2094,13 @@ function buildLayout(node, wraps, tm) {
       const p = path.at(u);
       return { x: p.x - p.ty * v, y: p.y + p.tx * v };
     };
+    const xs = flow.lines[0].xs;
+    const off = (u) => Math.max(0, xs[0] - u, u - xs[xs.length - 1]);
     fromLocal = (x, y) => {
       const pr = path.project(x, y);
-      return { u: pr.u, v: pr.v ?? 0 };
+      // On a closed path the text can run past the seam: use the loop position nearer the text.
+      const u = path.closed && off(pr.u + path.length) < off(pr.u) ? pr.u + path.length : pr.u;
+      return { u, v: pr.v ?? 0 };
     };
   } else if (kind === 'area') {
     flow = flowArea(node, text, ch, vertical, [node], wraps ? [wraps] : null, markers);
@@ -2124,7 +2319,7 @@ export function glyphPlacements(lay) {
     const last = lay.kind === 'path' ? Math.min(line.contentEnd, line.visibleEnd ?? line.contentEnd) : line.contentEnd;
     for (let i = line.start; i < last; i++) {
       const c = text[i];
-      if (c === '\n' || c === '\t' || c === ' ' || c === '　' || c === LINE_SEP || c === SHY) continue;
+      if (c === '\n' || c === '\t' || c === ' ' || c === '　' || c === LINE_SEP || c === SHY || !ch.disp[i]) continue;
       const glyph = ch.glyph ? ch.glyph[i] : undefined;
       if (glyph === -1) continue; // part of the ligature drawn at an earlier character
       const st = ch.sty[i];
@@ -2274,6 +2469,15 @@ export function indexInLine(lay, li, u) {
     if (d < bestD) {
       bestD = d;
       best = i;
+    }
+  }
+  // Never inside an emoji or between a letter and its marks: the nearer edge of that character.
+  if (lay.text && best > l.start && best < last) {
+    const [a, b] = clusterAt(lay.text, best);
+    if (a < best) {
+      const ia = Math.max(a, l.start);
+      const ib = Math.min(b, last);
+      best = Math.abs(l.xs[ib - l.start] - u) < Math.abs(l.xs[ia - l.start] - u) ? ib : ia;
     }
   }
   return best;

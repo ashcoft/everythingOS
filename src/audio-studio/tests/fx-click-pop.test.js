@@ -147,6 +147,11 @@ describe('Click/Pop Eliminator dialog', () => {
     dlg.set({ rejectMin: mid, rejectAvg: mid, rejectMax: mid });
     expect(dlg.state().chosen.has(weakP.id)).toBe(false);
     expect(dlg.state().chosen.has(strongP.id)).toBe(true);
+    // Only the ticks changed: the same rows are restyled (thousands of clicks made every change rebuild them).
+    const after = root.querySelectorAll('.cpe-table tbody tr');
+    expect([...after].every((tr, i) => tr === rows[i])).toBe(true);
+    expect([...after].map((tr) => tr.querySelector('input').checked)).toEqual(list.map((p) => dlg.state().chosen.has(p.id)));
+    expect([...after].map((tr) => tr.getAttribute('aria-selected'))).toEqual(list.map((p) => String(dlg.state().chosen.has(p.id))));
     // Arrow keys move a curve point.
     const handle = root.querySelector('.cpe-handle.reject');
     const before = dlg.state().values.rejectMax;
@@ -169,6 +174,21 @@ describe('Click/Pop Eliminator dialog', () => {
     expect(dlg.state().list.map((p) => p.id)).toEqual([weakP.id]);
     expect(scan.found.length).toBeGreaterThanOrEqual(list.length);
     expect(doc.history.undoLabel).toMatch(/Click\/Pop Eliminator: Repair/);
+    root.querySelector('.dialog-head .icon-btn').click();
+    await dlg;
+  });
+
+  it('keeps keyboard focus in the dialog while its buttons are disabled', async () => {
+    const { app, doc } = setup(withClicks(music(RATE / 2), [6000]));
+    // Opens with focus on Find Clicks, which the automatic scan disables at once.
+    const dlg = openClickPopDialog(app, doc);
+    const root = [...document.querySelectorAll('.cpe-dialog')].at(-1);
+    expect(document.activeElement.textContent).toBe('Cancel');
+    expect(root.contains(document.activeElement)).toBe(true);
+    const caption = () => root.querySelector('.cpe-caption').textContent;
+    await expect.poll(caption, { timeout: 5000 }).toMatch(/detected/);
+    expect(document.activeElement).toBe(root.querySelector('.cpe-toolbar .btn'));
+    expect(document.activeElement.textContent).toBe('Scan Again');
     root.querySelector('.dialog-head .icon-btn').click();
     await dlg;
   });

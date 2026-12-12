@@ -4,9 +4,10 @@
 import type { Editor } from '../../editor';
 import { registerPanel, type Panel } from '../../app/registry';
 import { escapeXML } from '../../model/assets';
-import { BUNDLED_FONTS, ensureFont, findBundled, loadFontFile } from '../../imaging/text/fonts';
+import { BUNDLED_FONTS, discardFontFile, ensureFont, findBundled, loadFontFile } from '../../imaging/text/fonts';
 import { parseFont } from '../../imaging/text/sfnt';
-import { focusInput, insert, onSessionChange, session, startEdit, styleContext } from './session';
+import { focusInput, insert, onSessionChange, ordered, session, startEdit, styleContext } from './session';
+import { charStyleAt, type CharStyle } from '../../imaging/text/model';
 import { familyList, familyStyles, styleName } from './options';
 import './type-panels.css';
 
@@ -41,7 +42,14 @@ export function codePointsFor(family: string, italic: boolean): Promise<number[]
   let p = fontCodePoints.get(key);
   if (!p) {
     p = bundled
-      ? loadFontFile(bundled.family, italic).then((buf) => parseFont(buf).codePoints().filter(isPrintable))
+      ? loadFontFile(bundled.family, italic).then(async (buf) => {
+        try {
+          return parseFont(buf).codePoints().filter(isPrintable);
+        } catch (error) {
+          await discardFontFile(bundled.family, italic, buf);
+          throw error;
+        }
+      })
       : Promise.resolve(COMMON_RANGES.flatMap(([a, b]) => Array.from({ length: b - a + 1 }, (_, i) => a + i)).filter(isPrintable));
     p.catch(() => fontCodePoints.delete(key));
     fontCodePoints.set(key, p);
@@ -55,7 +63,7 @@ type Recent = { cp: number; family: string };
 function recentGlyphs(): Recent[] {
   try {
     const v = JSON.parse(localStorage.getItem(recentKey) ?? '[]');
-    return Array.isArray(v) ? v.filter((r) => r && Number.isInteger(r.cp) && typeof r.family === 'string').slice(0, 24) : [];
+    return Array.isArray(v) ? v.filter((r) => r && Number.isInteger(r.cp) && r.cp >= 0 && r.cp <= 0x10ffff && typeof r.family === 'string').slice(0, 24) : [];
   } catch {
     return [];
   }
@@ -70,7 +78,7 @@ function remember(r: Recent) {
 }
 
 /** Insert a character into the text being edited (or the selected text layer). */
-export async function insertGlyph(e: Editor, ch: string, family?: string) {
+export async function insertGlyph(e: Editor, ch: string, family?: string, face?: { weight: number; italic: boolean }) {
   if (!session) {
     const l = e.layer;
     if (l?.kind !== 'text') {
@@ -78,16 +86,39 @@ export async function insertGlyph(e: Editor, ch: string, family?: string) {
       return false;
     }
     if (!e.tool.startsWith('type')) e.setTool('type');
-    await startEdit(e, l.id, 'end');
+    let inserted = false;
+    await startEdit(e, l.id, 'end', undefined, () => {
+      inserted = insertIntoText(e, ch, family, face, true);
+    });
+    return inserted;
   }
+  return insertIntoText(e, ch, family, face);
+}
+
+function insertIntoText(e: Editor, ch: string, family?: string, face?: { weight: number; italic: boolean }, softFocus = false) {
   if (!session) return false;
-  insert(e, ch, 'glyph');
-  focusInput(e);
+  // A glyph from another font than the text's is inserted in that font.
+  let style: CharStyle | undefined;
+  if (family) {
+    const s = session;
+    const [a, b] = ordered(s);
+    const base = a === b && s.caretStyle ? s.caretStyle : charStyleAt(s.data.content, a === b ? a : a + 1);
+    const next = { ...base, family, ...(face ?? {}) };
+    if (next.family !== base.family || next.weight !== base.weight || next.italic !== base.italic) {
+      style = next;
+    }
+  }
+  insert(e, ch, 'glyph', style);
+  focusInput(e, softFocus);
   if (family) remember({ cp: ch.codePointAt(0)!, family });
   return true;
 }
 
 const state = { family: '', italic: false, weight: 400, follow: true, category: 'all' as GlyphCategory, size: 30 };
+// The font a cell inserts in: a recent glyph's own family, else the panel's
+// family (and style, once one was chosen here rather than followed from the text).
+const glyphFont = (c: HTMLElement): [string, { weight: number; italic: boolean } | undefined] =>
+  c.dataset.family ? [c.dataset.family, undefined] : [state.family, state.follow ? undefined : { weight: state.weight, italic: state.italic }];
 const fontCss = (family: string) => `"${family.replace(/"/g, '')}", sans-serif`;
 
 export const glyphsPanel: Panel = {
@@ -126,17 +157,27 @@ export const glyphsPanel: Panel = {
       state.size = Number(t.value);
       el.style.setProperty('--glyph-size', `${state.size}px`);
     });
+    el.addEventListener('click', (ev) => {
+      const retry = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-gl-retry]');
+      if (!retry) return;
+      retry.disabled = true;
+      retry.textContent = 'Retrying…';
+      el.querySelector('.gl-info')!.textContent = 'Loading glyphs…';
+      renderedKey = '';
+      void render(e, el);
+    });
     const cell = (ev: Event) => (ev.target as HTMLElement).closest<HTMLElement>('[data-cp]');
     el.addEventListener('dblclick', (ev) => {
       const c = cell(ev);
       if (!c) return;
-      void insertGlyph(e, String.fromCodePoint(Number(c.dataset.cp)), c.dataset.family ?? state.family).then((ok) => ok && renderRecent(el));
+      void insertGlyph(e, String.fromCodePoint(Number(c.dataset.cp)), ...glyphFont(c)).then((ok) => ok && renderRecent(el));
     });
     el.addEventListener('keydown', (ev) => {
       const c = cell(ev);
       if (c && ev.key === 'Enter') {
         ev.preventDefault();
-        void insertGlyph(e, String.fromCodePoint(Number(c.dataset.cp)), c.dataset.family ?? state.family).then((ok) => ok && renderRecent(el));
+        ev.stopPropagation();
+        void insertGlyph(e, String.fromCodePoint(Number(c.dataset.cp)), ...glyphFont(c)).then((ok) => ok && renderRecent(el));
       }
     });
     const info = (ev: Event) => {
@@ -181,7 +222,10 @@ async function render(e: Editor, el: HTMLElement) {
   try {
     cps = await codePointsFor(state.family, state.italic);
   } catch {
-    cps = [];
+    if (renderedKey !== key) return;
+    grid.innerHTML = '<button type="button" class="gl-retry secondary" data-gl-retry>Retry</button>';
+    el.querySelector('.gl-info')!.textContent = 'Could not load glyphs. Try again.';
+    return;
   }
   if (renderedKey !== key) return;
   const shown = state.category === 'all' ? cps : cps.filter((cp) => glyphCategory(cp) === state.category);

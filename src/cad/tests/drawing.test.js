@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { Drawing } from '../src/core/drawing.js';
+import { freeTableName } from '../src/core/schema.js';
 
 const line = (x1, y1, x2, y2) => ({ type: 'line', layer: '0', color: 256, linetype: 'ByLayer', lineweight: -1, ltscale: 1, x1, y1, x2, y2 });
 
@@ -105,6 +106,21 @@ describe('Drawing', () => {
     expect([...changes[2].headerKeys]).toEqual(['ltscale']);
   });
 
+  it('does not record a header change to the current values', () => {
+    const d = new Drawing();
+    const changes = [];
+    d.on((c) => changes.push(c));
+    d.transaction('Same', () => d.setHeader({ ltscale: d.header.ltscale, clayer: d.header.clayer }));
+    expect(changes).toHaveLength(0);
+    expect(d.canUndo).toBe(false);
+    expect(d.modified).toBe(false);
+    d.transaction('New key', () => d.setHeader({ someNewKey: undefined }));
+    expect(d.canUndo).toBe(true);
+    d.transaction('Partly new', () => d.setHeader({ ltscale: d.header.ltscale, textHeight: 7 }));
+    expect(d.header.textHeight).toBe(7);
+    expect(changes).toHaveLength(2);
+  });
+
   it('reorders draw order and undoes it', () => {
     const d = new Drawing();
     const ids = d.transaction('Add', () => [d.add(line(0, 0, 1, 1)).id, d.add(line(0, 0, 2, 2)).id, d.add(line(0, 0, 3, 3)).id]);
@@ -123,6 +139,21 @@ describe('Drawing', () => {
     d.undo();
     expect([...d.entities.keys()]).toEqual(ids);
     expect(changes[0].resort).toBe(true);
+  });
+
+  it('merges several restored objects back into place, with later additions kept last', () => {
+    const d = new Drawing();
+    const ids = d.transaction('Add', () => [1, 2, 3, 4, 5, 6].map((i) => d.add(line(0, 0, i, i)).id));
+    d.transaction('Erase', () => [ids[4], ids[0], ids[2]].forEach((id) => d.remove(id)));
+    d.transaction('Erase', () => d.remove(ids[5]));
+    d.undo();
+    d.undo();
+    expect([...d.entities.keys()]).toEqual(ids);
+    d.redo();
+    const extra = d.transaction('Add', () => d.add(line(0, 0, 9, 9)).id);
+    d.transaction('Erase', () => d.remove(ids[3]));
+    d.undo();
+    expect([...d.entities.keys()]).toEqual([ids[1], ids[3], ids[5], extra]);
   });
 
   it('keeps an erased object in place across a later reorder', () => {
@@ -184,5 +215,96 @@ describe('Drawing', () => {
     expect(d.layerVisible('Locked')).toBe(true);
     expect(d.layerEditable('Locked')).toBe(false);
     expect(d.layerEditable('0')).toBe(true);
+  });
+
+  it('picks a free table name in any letter case', () => {
+    const t = new Map([['LAYER1', {}], ['layer2', {}]]);
+    expect(freeTableName(t, 'Layer')).toBe('Layer3');
+    expect(freeTableName(new Map(), 'Style')).toBe('Style1');
+  });
+
+  it('records nothing for an edit that leaves an entity as it was', () => {
+    const d = new Drawing();
+    let id, pid;
+    d.transaction('Add', () => {
+      id = d.add(line(0, 0, 1, 1)).id;
+      pid = d.add({ type: 'hatch', layer: '0', loops: [[0, 0, 0, 4, 0, 0.5, 4, 4, 0]], pattern: 'SOLID', opts: { a: [1, { b: 2 }] } }).id;
+    });
+    d.markSaved();
+    let seen = 0;
+    d.on(() => seen++);
+    const before = d.get(id),
+      hatch = d.get(pid);
+    d.transaction('Move by nothing', () => {
+      // equal copies, as a transform by zero makes them
+      d.replace(id, { ...before });
+      d.replace(pid, { ...hatch, loops: [hatch.loops[0].slice()], opts: { a: [1, { b: 2 }] } });
+      expect(d.update(pid, { loops: [hatch.loops[0].slice()] })).toBe(d.get(pid));
+    });
+    expect(seen).toBe(0);
+    expect(d.undoStack).toHaveLength(1);
+    expect(d.modified).toBe(false);
+    expect(d.get(id)).toBe(before);
+    expect(d.get(pid)).toBe(hatch);
+    // any difference still counts: a value, a length, a missing or extra key, -0 and NaN aside
+    const edits = [
+      { ...hatch, loops: [[0, 0, 0, 4, 0, 0.5, 4, 5, 0]] },
+      { ...hatch, loops: [[0, 0, 0, 4, 0, 0.5]] },
+      { ...hatch, loops: [hatch.loops[0], hatch.loops[0]] },
+      { ...hatch, opts: { a: [1, { b: 3 }] } },
+      { ...hatch, opts: { a: [1, { b: 2, c: undefined }] } },
+      { ...hatch, extra: undefined },
+      { type: 'hatch', layer: '0', loops: hatch.loops, pattern: 'SOLID', id: pid },
+    ];
+    for (const next of edits) {
+      d.transaction('Edit', () => d.replace(pid, next));
+      expect(d.undoStack).toHaveLength(2);
+      d.undo();
+      expect(d.get(pid)).toBe(hatch);
+    }
+  });
+
+  it('is saved again after undo or redo returns to the saved state', () => {
+    const d = new Drawing();
+    d.transaction('A', () => d.add(line(0, 0, 1, 1)));
+    d.markSaved();
+    d.transaction('B', () => d.add(line(1, 1, 2, 2)));
+    expect(d.modified).toBe(true);
+    d.undo();
+    expect(d.modified).toBe(false);
+    d.undo();
+    expect(d.modified).toBe(true);
+    d.redo();
+    expect(d.modified).toBe(false);
+    d.redo();
+    expect(d.modified).toBe(true);
+    // a different edit from the saved state is not the saved state, even after its undo/redo
+    d.undo();
+    d.transaction('C', () => d.add(line(5, 5, 6, 6)));
+    expect(d.modified).toBe(true);
+    d.undo();
+    expect(d.modified).toBe(false);
+    d.redo();
+    expect(d.modified).toBe(true);
+  });
+
+  it('keeps a save taken mid-way apart from later states', () => {
+    const d = new Drawing();
+    d.transaction('A', () => d.add(line(0, 0, 1, 1)));
+    const rev = d.revision; // what a slow save captured
+    d.transaction('B', () => d.add(line(1, 1, 2, 2)));
+    d.markSaved(rev);
+    expect(d.modified).toBe(true);
+    d.undo();
+    expect(d.modified).toBe(false);
+    // steps merged into one no longer know their revisions: never falsely "saved"
+    const at = d.undoStack.length;
+    d.transaction('C', () => d.add(line(2, 2, 3, 3)));
+    d.transaction('D', () => d.add(line(3, 3, 4, 4)));
+    d.mergeSince(at, 'CD');
+    d.undo();
+    expect(d.modified).toBe(true);
+    d.redo();
+    expect(d.modified).toBe(true);
   });
 });

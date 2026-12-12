@@ -6,6 +6,7 @@
  * pulls a clip's source range through the mixdown decoder.
  */
 import { US } from '../lib/time.js';
+import { abortable } from '../lib/abort.js';
 import { Biquad, FFT, sqrtHann } from './audio-fx.js';
 import { NOISE_BANDS, NOISE_BAND_EDGES, sourceRange } from '../model/audio.js';
 
@@ -48,6 +49,15 @@ export function integratedLoudness(channels, sr) {
   const rel = lufs(mean(abs)) - 10;
   const gated = abs.filter((p) => lufs(p) > rel);
   return lufs(mean(gated.length ? gated : abs));
+}
+
+/**
+ * Loudness of a clip's sound as it plays in the project: the mix is stereo
+ * and a mono source plays on both sides, which sounds 3 dB louder than the
+ * mono channel measured alone. Normalization targets are met with this one.
+ */
+export function clipLoudness(channels, sr) {
+  return integratedLoudness(channels.length === 1 ? [channels[0], channels[0]] : channels, sr);
 }
 
 /* ---- Noise profile -------------------------------------------------------------- */
@@ -339,15 +349,34 @@ export function downmix(channels) {
  * open: asset => source (audio-mix mediabunnyOpener(library) or a test stub).
  */
 export async function decodeClipSound(open, asset, clip, { maxSeconds = 1200, signal, onProgress } = {}) {
-  const src = await open(asset);
+  let src;
+  try {
+    await abortable(async () => {
+      const opened = await open(asset);
+      // Custom openers may finish after cancellation; release their source
+      // without starting another read for the abandoned analysis.
+      if (signal?.aborted) opened?.close?.();
+      else src = opened;
+    }, signal);
+    signal?.throwIfAborted();
+  } catch (err) {
+    src?.close?.();
+    throw err;
+  }
   if (!src) return null;
   const [from, to0] = sourceRange(clip);
   const to = Math.min(to0, from + maxSeconds);
   const parts = [];
   let rate = src.sampleRate;
   let nch = 1;
+  let have = 0;
+  let chunks;
   try {
-    for await (const chunk of src.read(from)) {
+    chunks = src.read(from)[Symbol.asyncIterator]();
+    while (true) {
+      const next = await abortable(() => chunks.next(), signal);
+      if (next.done) break;
+      const chunk = next.value;
       if (signal?.aborted) throw new DOMException('Canceled', 'AbortError');
       rate = chunk.sampleRate;
       nch = Math.max(nch, chunk.channels.length);
@@ -357,13 +386,27 @@ export async function decodeClipSound(open, asset, clip, { maxSeconds = 1200, si
       if (t1 <= from) continue;
       const a = Math.max(0, Math.round((from - t0) * rate));
       const b = Math.min(n, Math.round((to - t0) * rate));
-      if (b > a) parts.push(chunk.channels.map((c) => c.slice(a, b)));
+      if (b > a) {
+        // Sound that starts late or has a hole keeps its place: the gap becomes silence, so
+        // times measured in the result (beats, lyrics, lip movements) still match the clip.
+        const gap = Math.round((t0 + a / rate - from) * rate) - have;
+        if (gap > rate * 0.005) {
+          parts.push(chunk.channels.map(() => new Float32Array(gap)));
+          have += gap;
+        }
+        parts.push(chunk.channels.map((c) => c.slice(a, b)));
+        have += b - a;
+      }
       onProgress?.(Math.min(1, (t1 - from) / Math.max(1e-6, to - from)));
       if (t1 >= to) break;
     }
   } finally {
     src.close?.();
+    const closed = chunks?.return?.();
+    if (signal?.aborted) Promise.resolve(closed).catch(() => {});
+    else await closed;
   }
+  signal?.throwIfAborted();
   const total = parts.reduce((s, p) => s + p[0].length, 0);
   const channels = [];
   for (let c = 0; c < Math.min(2, nch); c++) {

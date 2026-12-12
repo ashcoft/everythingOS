@@ -3,7 +3,7 @@
 // the common controls (with their keyboard shortcuts), the command's label,
 // shortcut and description for command buttons, else its visible label.
 import { commands } from './registry';
-import { formatShortcut } from './shortcuts';
+import { formatShortcut, isMac } from './shortcuts';
 
 const tips: Record<string, string> = {
   // Brushes (painting and retouching tools).
@@ -18,6 +18,7 @@ const tips: Record<string, string> = {
   'tool-strength': 'Strength of the effect per stroke',
   'tone-range': 'Tones the tool changes most',
   'tone-exposure': 'Strength of the effect per stroke',
+  'sponge-flow': 'How much the saturation changes per stroke',
   'protect-tones': 'Keeps hues from shifting and clipping while dodging or burning',
   'sponge-mode': 'Remove or add color saturation',
   'pattern-scale': 'Size of the pattern relative to its definition',
@@ -45,7 +46,8 @@ const tips: Record<string, string> = {
   'object-mode': 'Draw a rectangle or a lasso around the object',
   'sample-size': 'Average of the pixels around the click',
   'sampler-size': 'Average of the pixels around each sampler',
-  'sample-layers': 'Sample the current layer or all layers',
+  'sample-layers': 'Sample the current layer, the current layer and those below it, or all layers, optionally without adjustment layers',
+  'wand-sample-size': 'Compare with the clicked pixel or the average of the pixels around it',
   // Healing and removal.
   'spot-type': 'How the spot is replaced',
   'spot-all': 'Sample the merged visible layers instead of the current layer',
@@ -108,7 +110,7 @@ const tips: Record<string, string> = {
   'count-label': 'Size of the numbers',
   'note-tool-author': 'Name shown on new notes',
   // Move and view.
-  'auto-select': 'Click selects the topmost layer under the pointer (or hold Mod)',
+  'auto-select': `Click selects the topmost layer under the pointer (or hold ${isMac ? '⌘' : 'Ctrl'})`,
   'transform-snap': 'Snap to guides, layers and the canvas while transforming',
   'transform-proportions': 'Keep the proportions while scaling (Shift switches)',
   'view-angle': 'Rotation of the view in degrees',
@@ -183,9 +185,9 @@ export const toolTips: Record<string, string> = {
   'polygon-shape': 'Draw polygons and stars',
   'line-shape': 'Draw lines and arrows',
   'custom-shape': 'Draw shapes from the shape library',
-  hand: 'Pan the view (or hold Space with any tool)',
+  hand: 'Pan the view (or hold Space with any tool); double-click to fit the image on screen',
   'rotate-view': 'Rotate the view without changing the image',
-  zoom: 'Zoom in by clicking or dragging (Alt zooms out)',
+  zoom: 'Zoom in by clicking or dragging (Alt zooms out); double-click for 100%',
 };
 /** The toolbar tooltip of a tool: name, key and what it does. */
 export function toolTitle(t: { id: string; label: string; key?: string }) {

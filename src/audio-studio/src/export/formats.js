@@ -17,7 +17,10 @@ export const FORMATS = [
     mime: 'audio/wav',
     lossy: false,
     bitDepths: [8, 16, 24, 32],
-    maxChannels: 8,
+    // 32 bits is floating point unless options.int32 asks for integers.
+    int32: true,
+    // As many channels as the format holds: multitrack recorder files often have 10 or more.
+    maxChannels: 65535,
     markers: true,
     settings: [],
   },
@@ -29,7 +32,8 @@ export const FORMATS = [
     mime: 'audio/aiff',
     lossy: false,
     bitDepths: [8, 16, 24, 32],
-    maxChannels: 8,
+    int32: true,
+    maxChannels: 32767,
     markers: true,
     settings: [],
   },
@@ -43,7 +47,7 @@ export const FORMATS = [
     bitDepths: [8, 16, 24],
     maxChannels: 8,
     maxRate: 655350,
-    markers: false,
+    markers: true,
     settings: [{ id: 'level', label: 'Compression Level', options: [0, 1, 2, 3, 4, 5, 6, 7, 8].map((v) => ({ value: v, label: v === 0 ? '0 (Fastest)' : v === 8 ? '8 (Smallest)' : v === 5 ? '5 (Default)' : String(v) })), default: 5 }],
   },
   {
@@ -55,7 +59,7 @@ export const FORMATS = [
     lossy: true,
     rates: MP3_RATES,
     maxChannels: 2,
-    markers: false,
+    markers: true,
     defaultDither: 'none',
     settings: [{ id: 'bitrate', label: 'Bitrate (CBR)', options: (o) => mp3Bitrates(o.sampleRate).map((b) => ({ value: b, label: `${b} kbps` })), default: 192, unit: 'kbps' }],
   },
@@ -68,7 +72,7 @@ export const FORMATS = [
     lossy: true,
     rates: [48000],
     maxChannels: 2,
-    markers: false,
+    markers: true,
     webcodecs: true,
     settings: [{ id: 'bitrate', label: 'Bitrate', options: [32, 48, 64, 96, 128, 160, 192, 256].map((b) => ({ value: b, label: `${b} kbps` })), default: 128, unit: 'kbps' }],
   },
@@ -81,7 +85,7 @@ export const FORMATS = [
     lossy: true,
     rates: [44100, 48000],
     maxChannels: 2,
-    markers: false,
+    markers: true,
     webcodecs: true,
     // 96 to 192 kbps is what every platform AAC encoder accepts (Windows Media
     // Foundation allows only these; macOS rejects 64 kbps stereo).
@@ -124,6 +128,7 @@ export function defaultOptions(source, formatId = 'wav') {
     sampleRate: source.sampleRate,
     channels: source.channels,
     bitDepth: source.bitDepth ?? 32,
+    int32: source.int32,
     dither: 'triangular',
     settings,
     markers: true,
@@ -155,6 +160,9 @@ export function conformOptions(formatId, input) {
       o.bitDepth = to;
     }
   } else o.bitDepth = undefined;
+  // 32-bit integer samples: only where the format stores them, and only at 32 bits.
+  if (f.int32 && o.bitDepth === 32 && o.int32) o.int32 = true;
+  else delete o.int32;
   if (!['none', 'triangular', 'shaped'].includes(o.dither)) o.dither = f.defaultDither || 'triangular';
   for (const s of f.settings) {
     const opts = typeof s.options === 'function' ? s.options(o) : s.options;
@@ -198,7 +206,7 @@ export function channelLabel(n) {
 
 /** "48000 Hz Stereo, 24-bit" */
 export function describeSampleType(o) {
-  const depth = o.bitDepth === undefined ? '' : o.bitDepth === 32 ? ', 32-bit (float)' : `, ${o.bitDepth}-bit`;
+  const depth = o.bitDepth === undefined ? '' : o.bitDepth === 32 ? (o.int32 ? ', 32-bit integer' : ', 32-bit (float)') : `, ${o.bitDepth}-bit`;
   return `${o.sampleRate} Hz ${channelLabel(o.channels)}${depth}`;
 }
 
@@ -206,7 +214,7 @@ export function describeSampleType(o) {
 export function describeSettings(o) {
   const f = getFormat(o.format);
   if (!f) return '';
-  if (f.id === 'wav' || f.id === 'aiff') return o.bitDepth === 32 ? 'Uncompressed, 32-bit floating point' : 'Uncompressed, integer';
+  if (f.id === 'wav' || f.id === 'aiff') return o.bitDepth === 32 && !o.int32 ? 'Uncompressed, 32-bit floating point' : `Uncompressed, ${o.bitDepth}-bit integer`;
   if (f.id === 'flac') return `Lossless, level ${o.settings.level}`;
   if (f.id === 'mp3') return `${o.settings.bitrate} kbps CBR`;
   return `${o.settings.bitrate} kbps`;
@@ -217,6 +225,17 @@ export function outputFrames(frames, from, to) {
   return from === to ? frames : Math.round((frames * to) / from);
 }
 
+/**
+ * Why `frames` output frames cannot be written in this format, or ''. Only WAV and AIFF hold
+ * no audio at all: an empty FLAC, MP3, Opus or AAC file is one browsers cannot decode, so it
+ * would open again only as "damaged".
+ */
+export function emptyExportError(formatId, frames) {
+  if (frames > 0 || formatId === 'wav' || formatId === 'aiff') return '';
+  const ext = getFormat(formatId)?.ext || formatId;
+  return `There is no audio to save, and an empty .${ext} file cannot be opened again. Choose WAV or AIFF to save an empty file.`;
+}
+
 /** Markers moved into an export range and scaled to the output rate. */
 export function exportMarkers(markers, start, end, from, to) {
   const k = to / from;
@@ -225,10 +244,19 @@ export function exportMarkers(markers, start, end, from, to) {
     .map((m) => ({ ...m, start: Math.round((m.start - start) * k), duration: Math.round(Math.min(m.duration || 0, end - m.start) * k) }));
 }
 
+/**
+ * `name` without a file extension. Only a suffix with a letter counts, so the
+ * version in "Mix 1.5" is kept (".wav", ".mp3" and ".m4a" are removed).
+ */
+export function stripExtension(name) {
+  return String(name).replace(/\.(?=[0-9]*[a-z])[a-z0-9]{1,5}$/i, '');
+}
+
 /** Replaces the extension of `name` with the format's. */
 export function withExtension(name, formatId) {
   const f = getFormat(formatId);
-  const base = String(name || 'Untitled').replace(/\.[a-z0-9]{1,5}$/i, '');
+  // Trailing dots go first ("Song." is not "Song..wav"); most file systems drop them anyway.
+  const base = stripExtension(String(name || 'Untitled').replace(/\.+$/, ''));
   return `${base}.${f ? f.ext : 'wav'}`;
 }
 

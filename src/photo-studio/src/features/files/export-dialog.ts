@@ -3,7 +3,7 @@
 import type { PhotoDocument } from '../../model/document';
 import type { Editor } from '../../editor';
 import { download } from '../../persistence/puter';
-import { canEncodeAvif, exportFileName, formatInfo, outputSize, type ExportFormat, type ExportSettings, type SourceImage } from './encode';
+import { canEncodeAvif, exportBaseName, exportFileName, formatInfo, outputSize, type ExportFormat, type ExportSettings, type SourceImage } from './encode';
 import { rgba16To8 } from './png';
 import { bytesBlob, documentSource, encodeDocument, formatBytes, isDeep, loadSettings, mustConvert, saveSettings } from './pipeline';
 import { cloudSaveAs } from './cloud';
@@ -54,16 +54,16 @@ export async function exportAsDialog(e: Editor, initial: Partial<ExportSettings>
       `)}
       ${sectionHtml('Image Size', `
         <div class="export-size-grid">
-          ${row('Width', `<input type="number" name="outWidth" min="1" max="8192" step="1">`)}
-          ${row('Height', `<input type="number" name="outHeight" min="1" max="8192" step="1">`)}
-          ${row('Scale %', `<input type="number" name="scale" min="1" max="1000" step="any">`)}
+          ${row('Width', `<input type="number" name="outWidth" aria-label="Image width" min="1" max="8192" step="1">`)}
+          ${row('Height', `<input type="number" name="outHeight" aria-label="Image height" min="1" max="8192" step="1">`)}
+          ${row('Scale %', `<input type="number" name="scale" min="0.01" max="819200" step="any">`)}
         </div>
         ${row('Resample', `<select name="resample"><option value="bicubic">Bicubic</option><option value="lanczos">Lanczos (sharper)</option><option value="bilinear">Bilinear</option><option value="nearest">Nearest neighbor (hard edges)</option></select>`)}
       `)}
       <div data-show="raster">${sectionHtml('Canvas Size', `
         <div class="export-size-grid">
-          ${row('Width', `<input type="number" name="canvasWidth" min="1" max="8192" step="1">`)}
-          ${row('Height', `<input type="number" name="canvasHeight" min="1" max="8192" step="1">`)}
+          ${row('Width', `<input type="number" name="canvasWidth" aria-label="Canvas width" min="1" max="8192" step="1">`)}
+          ${row('Height', `<input type="number" name="canvasHeight" aria-label="Canvas height" min="1" max="8192" step="1">`)}
           <button type="button" class="export-reset-canvas">Reset</button>
         </div>
       `)}</div>
@@ -73,7 +73,7 @@ export async function exportAsDialog(e: Editor, initial: Partial<ExportSettings>
         <p class="export-note" data-show="prov-unsigned">This format gets the record only; signed manifests go into PNG and JPEG.</p>
       `)}</div>
       <div data-show="color">${sectionHtml('Color Space', `
-        ${check('convertSrgb', forced ? 'Convert to sRGB (required for this document)' : 'Convert to sRGB')}
+        ${check('convertSrgb', 'Convert to sRGB')}
         ${check('embedIcc', 'Embed color profile', 'icc')}
         <p class="export-note">${hasProfile ? 'The document has an embedded ICC profile.' : forced ? 'This 32-bit document uses linear sRGB.' : 'The document uses sRGB.'}</p>
       `)}</div>
@@ -109,8 +109,6 @@ export async function exportAsDialog(e: Editor, initial: Partial<ExportSettings>
     field<HTMLInputElement>('matte')!.value = /^#[0-9a-f]{6}$/i.test(s.matte) ? s.matte : '#ffffff';
     field<HTMLSelectElement>('resample')!.value = s.resample;
     field<HTMLSelectElement>('metadata')!.value = s.metadata;
-    field<HTMLInputElement>('convertSrgb')!.checked = forced || s.convertSrgb;
-    field<HTMLInputElement>('convertSrgb')!.disabled = forced || !hasProfile;
     field<HTMLInputElement>('embedIcc')!.checked = s.embedIcc;
     field<HTMLSelectElement>('provenance')!.value = provenance;
     syncSize();
@@ -124,8 +122,18 @@ export async function exportAsDialog(e: Editor, initial: Partial<ExportSettings>
     if (active !== field('canvasWidth')) field<HTMLInputElement>('canvasWidth')!.value = String(s.canvasWidth || w);
     if (active !== field('canvasHeight')) field<HTMLInputElement>('canvasHeight')!.value = String(s.canvasHeight || h);
   };
+  // Formats that cannot carry the profile are always converted (see convertsToSrgb).
+  const formatForces = (f: ExportFormat) => hasProfile && !formatInfo[f].icc;
+  const syncConvert = () => {
+    const box = field<HTMLInputElement>('convertSrgb')!;
+    const byFormat = formatForces(s.format);
+    box.checked = forced || byFormat || s.convertSrgb;
+    box.disabled = forced || byFormat || !hasProfile;
+    box.nextElementSibling!.textContent = forced ? 'Convert to sRGB (required for this document)' : byFormat ? 'Convert to sRGB (required for this format)' : 'Convert to sRGB';
+  };
   const visibility = () => {
     const info = formatInfo[s.format];
+    syncConvert();
     const tags = new Set<string>([s.format]);
     if (info.lossy) tags.add('lossy');
     if (info.alpha) tags.add('alpha');
@@ -142,6 +150,7 @@ export async function exportAsDialog(e: Editor, initial: Partial<ExportSettings>
     for (const o of dialog.querySelectorAll<HTMLOutputElement>('output[data-for]')) o.value = field<HTMLInputElement>(o.dataset.for!)!.value;
   };
   const read = (changed?: string) => {
+    const shownFormat = s.format;
     s.format = field<HTMLSelectElement>('format')!.value as ExportFormat;
     s.quality = Number(field<HTMLInputElement>('quality')!.value);
     s.transparency = field<HTMLInputElement>('transparency')!.checked;
@@ -153,7 +162,7 @@ export async function exportAsDialog(e: Editor, initial: Partial<ExportSettings>
     s.matte = field<HTMLInputElement>('matte')!.value;
     s.resample = field<HTMLSelectElement>('resample')!.value as ExportSettings['resample'];
     s.metadata = field<HTMLSelectElement>('metadata')!.value as ExportSettings['metadata'];
-    if (!forced && hasProfile) s.convertSrgb = field<HTMLInputElement>('convertSrgb')!.checked;
+    if (!forced && hasProfile && !formatForces(shownFormat)) s.convertSrgb = field<HTMLInputElement>('convertSrgb')!.checked;
     s.embedIcc = field<HTMLInputElement>('embedIcc')!.checked;
     provenance = field<HTMLSelectElement>('provenance')!.value as typeof provenance;
     const num = (name: string) => Number(field<HTMLInputElement>(name)!.value);
@@ -175,7 +184,7 @@ export async function exportAsDialog(e: Editor, initial: Partial<ExportSettings>
   let generation = 0,
     timer = 0,
     url = '';
-  let last: { key: string; bytes: Uint8Array; mime: string } | undefined;
+  let last: { key: string; bytes: Uint8Array; mime: string; prepared?: SourceImage } | undefined;
   const key = () => JSON.stringify(s);
   const schedule = () => {
     clearTimeout(timer);
@@ -184,9 +193,10 @@ export async function exportAsDialog(e: Editor, initial: Partial<ExportSettings>
   const encode = async () => {
     const k = key();
     if (last?.key === k) return last;
+    const settings = { ...s };
     source ??= await documentSource(e, doc);
-    const out = await encodeDocument(e, { ...s }, doc, source);
-    last = { key: k, bytes: out.bytes, mime: out.mime };
+    const out = await encodeDocument(e, settings, doc, source);
+    last = { key: k, bytes: out.bytes, mime: out.mime, prepared: undisplayable.has(settings.format) ? out.prepared : undefined };
     return { ...last, prepared: out.prepared, width: out.width, height: out.height };
   };
   const refresh = async () => {
@@ -236,7 +246,9 @@ export async function exportAsDialog(e: Editor, initial: Partial<ExportSettings>
   dialog.querySelector('.export-stage')!.addEventListener('click', (ev) => (ev.currentTarget as HTMLElement).classList.toggle('actual'));
 
   return new Promise<void>((resolve) => {
+    let closed = false;
     const close = () => {
+      closed = true;
       clearTimeout(timer);
       generation++;
       dialog.close();
@@ -250,18 +262,24 @@ export async function exportAsDialog(e: Editor, initial: Partial<ExportSettings>
     });
     dialog.querySelector('[data-act="cancel"]')!.addEventListener('click', close);
     const finish = async (puter: boolean) => {
-      const buttons = dialog.querySelectorAll<HTMLButtonElement>('.export-actions button');
-      buttons.forEach((b) => (b.disabled = true));
+      // Cancel stays available: closing the dialog abandons the export.
+      const controls = [...dialog.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>('input, select, button:not([data-act="cancel"])')];
+      const disabled = controls.map((c) => c.disabled);
+      controls.forEach((c) => (c.disabled = true));
+      clearTimeout(timer);
+      generation++;
       busy.hidden = false;
       busy.textContent = 'Encoding…';
       try {
         const out = await encode();
+        if (closed) return;
         saveSettings(s);
-        const name = exportFileName(doc.info?.title?.trim() || doc.name, s.format);
+        const name = exportFileName(exportBaseName(doc), s.format);
         // The export is noted in the document's provenance record either way.
         const { withProvenance } = await import('../provenance/export');
         const [w, h] = outputSize(baseW, baseH, s);
         const bytes = await withProvenance(e.session, out.bytes, name, provenance, { prompts: e.preferences.provenancePrompts, width: s.canvasWidth || w, height: s.canvasHeight || h });
+        if (closed) return;
         const blob = bytesBlob(bytes, out.mime);
         close();
         if (puter) {
@@ -278,7 +296,7 @@ export async function exportAsDialog(e: Editor, initial: Partial<ExportSettings>
           void emitAppEvent('export', e.session);
         }
       } catch (error) {
-        buttons.forEach((b) => (b.disabled = false));
+        controls.forEach((c, i) => (c.disabled = disabled[i]));
         busy.textContent = error instanceof Error ? error.message : String(error);
       }
     };

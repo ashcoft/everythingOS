@@ -1,20 +1,25 @@
 import type { Editor } from '../../editor';
 import { registerPanel, registerCommand, commands, type Panel } from '../../app/registry';
-import { layersPanel } from './layers';
-import { propertiesPanel } from './properties';
+import { isMac } from '../../app/shortcuts';
+import { layersPanel, layersPanelOptionsCommand } from './layers';
+import { propertiesPanel, propertiesSectionCommands } from './properties';
 import { ColorControls } from '../../ui/color';
 import { escapeXML } from '../../model/assets';
 import { svg } from '../../app/icons';
-import { findLayer } from '../../model/document';
+import { findLayer, type Layer } from '../../model/document';
+import { layerLock } from '../../model/locks';
 import { readRGBA } from '../../model/tiles';
 import { canvasRect } from '../../model/selection';
 import { commitSelectionMask, selectionOp } from '../selection';
 import { compositeRGBA, hexRgb, rgbHex } from '../pixels';
 import type { RGBA8 } from '../../imaging/types';
-import { sessionSnapshots } from '../history-tools';
+import { historySourceId, sessionSnapshots } from '../history-tools';
 import { infoPanel } from '../measure/info';
+import { histogramPanel } from './histogram';
 import { centerPoint, panToCenter } from '../../app/view-transform';
 
+// The History panel's last markup, to skip redraws that change nothing.
+const historyMarkup = new WeakMap<HTMLElement, string>();
 const historyPanel: Panel = {
   id: 'history',
   title: 'History',
@@ -35,23 +40,43 @@ const historyPanel: Panel = {
       }
       const row = (ev.target as HTMLElement).closest<HTMLElement>('[data-history]');
       if (!row) return;
-      e.transform.apply();
-      e.history.goto(Number(row.dataset.history));
-      e.restoreSelection();
+      void e.run(async () => {
+        const position = e.history.holdPosition(Number(row.dataset.history));
+        try {
+          e.transform.apply();
+          await Promise.all([e.modal?.apply(), e.session.waitForEdits()]);
+          position.restore();
+        } finally {
+          position.release();
+          e.restoreSelection();
+        }
+      });
     });
   },
   update: (e, el) => {
     const done = e.history.labels,
       undone = e.history.redoLabels;
-    const rows = [
-      `<button class="history-row ${done.length === 0 ? 'current' : ''}" data-history="0">${svg('image', 14)}<span>${escapeXML(e.doc.name)}</span></button>`,
-      ...done.map((l, i) => `<button class="history-row ${i === done.length - 1 ? 'current' : ''}" data-history="${i + 1}">${svg('history', 14)}<span>${escapeXML(l)}</span></button>`),
-      ...undone.map((l, i) => `<button class="history-row undone" data-history="${done.length + i + 1}">${svg('history', 14)}<span>${escapeXML(l)}</span></button>`),
+    // Screen readers hear which state the document is in and which steps are undone.
+    const current = (on: boolean) => (on ? 'aria-current="step"' : '');
+    // The start screen has no document: no steps, and nothing to snapshot.
+    const rows = !e.hasDocument ? [] : [
+      // Once older steps are dropped, the first row is the result of the
+      // latest dropped step rather than the opened document.
+      e.history.baseLabel
+        ? `<button class="history-row ${done.length === 0 ? 'current' : ''}" data-history="0" ${current(done.length === 0)} title="Earlier steps are no longer kept">${svg('history', 14)}<span>${escapeXML(e.history.baseLabel)}</span></button>`
+        : `<button class="history-row ${done.length === 0 ? 'current' : ''}" data-history="0" ${current(done.length === 0)}>${svg('image', 14)}<span>${escapeXML(e.doc.name)}</span></button>`,
+      ...done.map((l, i) => `<button class="history-row ${i === done.length - 1 ? 'current' : ''}" data-history="${i + 1}" ${current(i === done.length - 1)}>${svg('history', 14)}<span>${escapeXML(l)}</span></button>`),
+      ...undone.map((l, i) => `<button class="history-row undone" data-history="${done.length + i + 1}">${svg('history', 14)}<span>${escapeXML(l)}</span><span class="sr-only">(undone)</span></button>`),
     ];
     const snaps = sessionSnapshots(e);
-    const source = (e.settings.historySource as string | undefined) ?? '';
+    const source = historySourceId(e) ?? '';
     const snapRows = snaps.map((sn) => `<div class="history-snapshot"><button class="history-source" data-history-source="${sn.id}" aria-pressed="${source === sn.id}" title="Set the source for the History Brush" aria-label="Use ${escapeXML(sn.name)} as History Brush source">${svg('history', 13)}</button><button class="history-row" data-snapshot="${sn.id}">${svg('camera', 14)}<span>${escapeXML(sn.name)}</span></button></div>`).join('');
-    el.innerHTML = `${snapRows ? `<div class="history-snapshots">${snapRows}</div>` : ''}<div class="history-entries">${rows.join('')}</div><div class="history-controls"><button data-command="history.snapshot" aria-label="Create new snapshot" title="Create new snapshot">${svg('camera', 15)}</button><button data-command="edit.undo" aria-label="Undo" title="Undo" ${e.history.canUndo ? '' : 'disabled'}>${svg('undo-2', 15)}</button><button data-command="edit.redo" aria-label="Redo" title="Redo" ${e.history.canRedo ? '' : 'disabled'}>${svg('redo-2', 15)}</button></div>`;
+    const html = `${snapRows ? `<div class="history-snapshots">${snapRows}</div>` : ''}<div class="history-entries">${rows.join('')}</div><div class="history-controls"><button data-command="history.snapshot" aria-label="Create new snapshot" title="Create new snapshot" ${e.hasDocument ? '' : 'disabled'}>${svg('camera', 15)}</button><button data-command="edit.undo" aria-label="Undo" title="Undo" ${e.history.canUndo || e.session.hasPendingEdits ? '' : 'disabled'}>${svg('undo-2', 15)}</button><button data-command="edit.redo" aria-label="Redo" title="Redo" ${e.history.canRedo ? '' : 'disabled'}>${svg('redo-2', 15)}</button></div>`;
+    // Unchanged (an update that is not a history step): keep the list as it
+    // is, scrolled where the user left it.
+    if (historyMarkup.get(el) === html) return;
+    historyMarkup.set(el, html);
+    el.innerHTML = html;
     const list = el.querySelector('.history-entries')!;
     list.querySelector('.current')?.scrollIntoView({ block: 'nearest' });
   },
@@ -118,20 +143,27 @@ export function replaceSwatches(e: Editor, colors: string[]) {
   saveSwatches();
   e.dock.update();
 }
+const swatchMarkup = new WeakMap<HTMLElement, string>();
 const swatchesPanel: Panel = {
   id: 'swatches',
   title: 'Swatches',
   icon: 'swatch-book',
   location: 'dock-top',
   mount: (e, el) => {
+    const remove = (b: HTMLElement) => {
+      const i = Number(b.dataset.index);
+      const focused = b === document.activeElement;
+      swatches.splice(i, 1);
+      saveSwatches();
+      e.dock.update();
+      // The grid is rebuilt: keep the keyboard on the swatch that took its place.
+      if (focused) el.querySelector<HTMLElement>(`[data-index="${Math.min(i, swatches.length - 1)}"]`)?.focus();
+    };
     el.addEventListener('click', (ev) => {
       const b = (ev.target as HTMLElement).closest<HTMLElement>('[data-swatch]');
       if (b) {
-        if (ev.altKey) {
-          swatches.splice(Number(b.dataset.index), 1);
-          saveSwatches();
-          e.dock.update();
-        } else if (ev.metaKey || ev.ctrlKey) e.setBackground(b.dataset.swatch!);
+        if (ev.altKey) remove(b);
+        else if (ev.metaKey || ev.ctrlKey) e.setBackground(b.dataset.swatch!);
         else e.setForeground(b.dataset.swatch!);
         return;
       }
@@ -141,9 +173,25 @@ const swatchesPanel: Panel = {
         e.dock.update();
       }
     });
+    // Keyboard equivalents of the modified clicks: Delete removes a swatch,
+    // Mod+Enter makes it the background color.
+    el.addEventListener('keydown', (ev) => {
+      const b = (ev.target as HTMLElement).closest<HTMLElement>('[data-swatch]');
+      if (!b) return;
+      if (ev.key === 'Delete' || ev.key === 'Backspace' || (ev.key === 'Enter' && ev.altKey)) remove(b);
+      else if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey)) e.setBackground(b.dataset.swatch!);
+      else return;
+      ev.preventDefault();
+      ev.stopPropagation();
+    });
   },
   update: (e, el) => {
-    el.innerHTML = `<div class="swatch-grid" role="list">${swatches.map((c, i) => `<button role="listitem" data-swatch="${c}" data-index="${i}" style="--swatch:${c}" title="${c} — click: foreground, ${'⌘'}-click: background, Alt-click: delete" aria-label="Swatch ${c}"></button>`).join('')}<button data-add-swatch title="Add foreground color" aria-label="Add swatch from foreground color">${svg('plus', 13)}</button></div>`;
+    const html = `<div class="swatch-grid" role="group" aria-label="Swatches">${swatches.map((c, i) => `<button data-swatch="${c}" data-index="${i}" style="--swatch:${c}" title="${c} — click: foreground, ${isMac ? '⌘' : 'Ctrl'}-click: background, Alt-click or Delete: remove" aria-label="Swatch ${c}" aria-keyshortcuts="Delete"></button>`).join('')}<button data-add-swatch title="Add foreground color" aria-label="Add swatch from foreground color">${svg('plus', 13)}</button></div>`;
+    // Updates run after every edit; rebuilding unchanged buttons would cost
+    // time and take the keyboard focus off the swatch just chosen.
+    if (swatchMarkup.get(el) === html) return;
+    swatchMarkup.set(el, html);
+    el.innerHTML = html;
     void e;
   },
   // Library and harmony commands come from the color feature (features/color/swatches.ts).
@@ -204,6 +252,17 @@ const navigatorPanel: Panel = {
   },
   update: (e, el) => {
     const canvas = el.querySelector('canvas')!;
+    // No document (the start screen): nothing to show or zoom, and the last
+    // closed image's thumbnail must not stay behind.
+    const none = !e.hasDocument;
+    el.querySelectorAll<HTMLInputElement | HTMLButtonElement>('.navigator-zoom :is(input, button)').forEach((c) => (c.disabled = none));
+    el.querySelector<HTMLElement>('.navigator-box')!.hidden = none;
+    if (none) {
+      clearTimeout(snapshotTimer);
+      canvas.getContext('2d')!.clearRect(0, 0, canvas.width, canvas.height);
+      el.querySelector('output')!.textContent = '';
+      return;
+    }
     const s = Math.min(canvas.width / e.doc.width, canvas.height / e.doc.height);
     const ox = (canvas.width - e.doc.width * s) / 2,
       oy = (canvas.height - e.doc.height * s) / 2;
@@ -219,9 +278,9 @@ const navigatorPanel: Panel = {
     const range = el.querySelector<HTMLInputElement>('input[type=range]')!;
     range.value = String(((Math.log(e.zoom) - Math.log(0.01)) / (Math.log(64) - Math.log(0.01))) * 100);
     el.querySelector('output')!.textContent = `${Math.round(e.zoom * 100)}%`;
-    if (!e.hasDocument) return;
     later(e, async () => {
       const img = await compositeSnapshot(e);
+      if (!e.hasDocument) return;
       const tmp = new OffscreenCanvas(img.width, img.height);
       tmp.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(img.data), img.width, img.height), 0, 0);
       const c = canvas.getContext('2d')!;
@@ -230,63 +289,11 @@ const navigatorPanel: Panel = {
     });
   },
 };
-const histogramPanel: Panel = {
-  id: 'histogram',
-  title: 'Histogram',
-  icon: 'chart-column',
-  location: 'strip',
-  mount: (e, el) => {
-    el.innerHTML = `<label>Channel <select class="histogram-channel"><option value="rgb">RGB</option><option value="lum">Luminosity</option><option value="r">Red</option><option value="g">Green</option><option value="b">Blue</option></select></label><svg class="histogram" viewBox="0 0 256 100" preserveAspectRatio="none" role="img" aria-label="Histogram"></svg><div class="histogram-stats muted"></div>`;
-    el.querySelector('select')!.addEventListener('change', () => histogramPanel.update!(e, el));
-  },
-  update: (e, el) => {
-    if (!e.hasDocument) return;
-    later(e, async () => {
-      const img = await compositeSnapshot(e);
-      const channel = el.querySelector<HTMLSelectElement>('select')!.value;
-      const bins = [new Float64Array(256), new Float64Array(256), new Float64Array(256), new Float64Array(256)];
-      let count = 0,
-        sum = 0;
-      const d = img.data;
-      for (let i = 0; i < d.length; i += 4) {
-        if (!d[i + 3]) continue;
-        bins[0][d[i]]++;
-        bins[1][d[i + 1]]++;
-        bins[2][d[i + 2]]++;
-        const l = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
-        bins[3][l]++;
-        count++;
-        sum += l;
-      }
-      const path = (b: Float64Array, max: number) => `M0 100${Array.from(b, (v, i) => `L${i} ${100 - (v / max) * 100}`).join('')}L255 100Z`;
-      const max = (arr: Float64Array[]) => Math.max(1, ...arr.map((b) => Math.max(...b)));
-      let html = '';
-      if (channel === 'rgb') {
-        const m = max(bins.slice(0, 3));
-        html = `<path d="${path(bins[0], m)}" fill="rgba(255,60,60,.55)"/><path d="${path(bins[1], m)}" fill="rgba(60,220,60,.55)"/><path d="${path(bins[2], m)}" fill="rgba(70,110,255,.55)"/>`;
-      } else {
-        const b = bins[{ lum: 3, r: 0, g: 1, b: 2 }[channel as 'lum' | 'r' | 'g' | 'b']];
-        html = `<path d="${path(b, max([b]))}" fill="currentColor" opacity=".8"/>`;
-      }
-      el.querySelector('svg')!.innerHTML = html;
-      const mean = count ? sum / count : 0;
-      let acc = 0,
-        median = 0;
-      for (let i = 0; i < 256; i++) {
-        acc += bins[3][i];
-        if (acc >= count / 2) {
-          median = i;
-          break;
-        }
-      }
-      el.querySelector('.histogram-stats')!.textContent = `Mean ${mean.toFixed(2)} · Median ${median} · Pixels ${count.toLocaleString()}`;
-    });
-  },
-};
-
 export function installPanels(e: Editor) {
   registerPanel(colorPanel, swatchesPanel, propertiesPanel, layersPanel, historyPanel, navigatorPanel, infoPanel, histogramPanel);
   registerCommand(
+    layersPanelOptionsCommand,
+    ...propertiesSectionCommands,
     {
       id: 'swatches.reset',
       label: 'Reset Swatches',
@@ -338,8 +345,15 @@ export function installPanels(e: Editor) {
       run: (e) => {
         const l = e.layer;
         if (l?.kind !== 'solid') return;
-        void import('../color/picker').then(({ pickColor }) => pickColor(e, l.color, 'Fill Color')).then((c) => {
+        const id = l.id;
+        // The canvas previews the color while picking, as the gradient and
+        // pattern fill and adjustment Properties do; Cancel shows it as it was.
+        const recolor = (layers: Layer[], color: string): Layer[] =>
+          layers.map((x) => (x.id === id ? { ...x, color } : x.children.length ? { ...x, children: recolor(x.children, color) } : x));
+        const preview = layerLock(e.doc.layers, id, 'all') ? undefined : (c: string) => e.preview({ ...e.doc, layers: recolor(e.doc.layers, c) });
+        void import('../color/picker').then(({ pickColor }) => pickColor(e, l.color, 'Fill Color', preview)).then((c) => {
           if (c) e.editLayer('Change Fill Color', (x) => (x.color = c));
+          else e.preview(e.displayDoc);
         });
       },
     },

@@ -11,7 +11,7 @@ import { withProgress } from './progress.js';
 import { openEffectDialog } from './dialog.js';
 import * as E from '../model/edits.js';
 import { editSmoothFrames } from '../editor/view-prefs.js';
-import { routeMask } from './routing.js';
+import { routeMask, recallRoute, rememberRoute } from './routing.js';
 
 const audio = (app) => (app.active?.kind === 'audio' ? app.active : null);
 
@@ -37,12 +37,13 @@ export async function applyEffectToDoc(app, doc, def, values, { applyChain = laz
   const hadSelection = doc.hasSelection;
   const selBefore = [doc.selection.start, doc.selection.end];
   const before = doc.state;
+  const mask = doc.channelMask?.slice() ?? null;
   try {
     let { state, length } = await withProgress(app, `Applying ${def.name}`, (signal, onProgress) =>
-      renderEffect({ def, values, state: before, start, end, mask: doc.channelMask, route, signal, onProgress, doc, app, applyChain }),
+      renderEffect({ def, values, state: before, start, end, mask, route, signal, onProgress, doc, app, applyChain }),
     );
     // Preferences > Data: crossfade the processed range into the audio around it.
-    if (length === end - start) state = E.smoothBoundaries(before, state, start, end, editSmoothFrames(app, before.sampleRate), route ? routeMask(route, before.channels.length, doc.channelMask) : doc.channelMask);
+    if (length === end - start) state = E.smoothBoundaries(before, state, start, end, editSmoothFrames(app, before.sampleRate), route ? routeMask(route, before.channels.length, mask) : mask);
     if (doc.state !== before) {
       app.notify(`${def.name} was not applied because the file changed while it was processing.`, { error: true });
       return false;
@@ -68,14 +69,22 @@ export async function runEffect(app, id, args = {}) {
   if (!def || !doc) return false;
   let values = args.values;
   let route = null;
-  if (!values && (args.repeat || !def.params.length)) values = lastValues(app.prefs, def);
+  if (!values && (args.repeat || !def.params.length)) {
+    values = lastValues(app.prefs, def);
+    // Repeating (Repeat Without Dialog) also keeps the channel map it was last applied with.
+    if (args.repeat && doc.state.channels.length === 2) route = recallRoute(def.id);
+  }
   if (!values) {
     const routing = {};
-    values = await openEffectDialog(app, def, { mode: 'apply', doc, routing });
+    values = await openEffectDialog(app, def, { mode: 'apply', doc, routing, modeless: true });
     if (!values) return false;
     route = routing.route || null;
   }
-  return applyEffectToDoc(app, doc, def, values, { route });
+  const ok = await applyEffectToDoc(app, doc, def, values, { route });
+  // Settings given directly (favorites, scripts) apply without a channel map, so the
+  // effect's remembered map no longer describes its last use (Repeat, the next dialog).
+  if (ok && args.values) rememberRoute(def.id, null);
+  return ok;
 }
 
 /** Registers fx.<id> for one definition unless another feature owns that command. */

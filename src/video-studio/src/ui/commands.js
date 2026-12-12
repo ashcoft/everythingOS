@@ -85,10 +85,13 @@ export function createCommands(ctx) {
     { id: 'removeSilences', label: 'Remove silences', group: 'Editing', keys: [], run: () => actions.removeSilences() },
     { id: 'dub', label: 'Dub into another language', group: 'Editing', keys: [], run: () => import('./dub-dialog.js').then((m) => m.openDubDialog(ctx)) },
     { id: 'assistant', label: 'AI assistant', group: 'Editing', keys: ['Mod+K'], run: () => ctx.assistant?.toggle() },
-    { id: 'trackMotion', label: 'Track motion', group: 'Editing', keys: [], run: () => ctx.openTracking?.(), enabled: () => Boolean(store.selected && 'transform' in store.selected.clip) },
+    { id: 'trackMotion', label: 'Track motion', group: 'Editing', keys: [], run: () => ctx.openTracking?.(), enabled: () => Boolean(store.selected && !store.selected.track.locked && 'transform' in store.selected.clip) },
     { id: 'savePreset', label: 'Save clip as preset', group: 'Editing', keys: [], run: () => import('./clip-presets.js').then((m) => m.saveClipPreset(ctx)), enabled: () => Boolean(store.selected) },
     { id: 'managePresets', label: 'Manage clip presets', group: 'Editing', keys: [], run: () => import('./clip-presets.js').then((m) => m.managePresets(ctx)) },
-    { id: 'removeBackground', label: 'Remove background', group: 'Editing', keys: [], run: () => actions.removeBackground(), enabled: () => [...store.selection].some((id) => /^(video|image)$/.test(findClip(store.project, id)?.clip.type || '')) },
+    { id: 'removeBackground', label: 'Remove background', group: 'Editing', keys: [], run: () => actions.removeBackground(), enabled: () => [...store.selection].some((id) => {
+      const f = findClip(store.project, id);
+      return f && !f.track.locked && /^(video|image)$/.test(f.clip.type);
+    }) },
     { id: 'stabilize', label: 'Stabilize', group: 'Editing', keys: [], run: () => actions.stabilize(), enabled: () => store.selected?.clip.type === 'video' },
     { id: 'removeFlicker', label: 'Remove flicker', group: 'Editing', keys: [], run: () => actions.removeFlicker(), enabled: () => store.selected?.clip.type === 'video' && !store.selected.clip.freeze },
     { id: 'extractAudio', label: 'Extract audio', group: 'Editing', keys: [], run: () => actions.extractAudio(), enabled: () => store.selected?.clip.type === 'video' && Boolean(store.project.assets[store.selected.clip.assetId]?.hasAudio) },
@@ -149,16 +152,16 @@ export function createCommands(ctx) {
     { id: 'renameTimeline', label: 'Rename timeline', group: 'File', keys: [], run: () => ctx.timelines?.rename() },
     { id: 'prevTimeline', label: 'Previous timeline', group: 'File', keys: [], run: () => stepTimeline(-1), enabled: () => (ctx.timelines?.list().length || 0) > 1 },
     { id: 'nextTimeline', label: 'Next timeline', group: 'File', keys: [], run: () => stepTimeline(1), enabled: () => (ctx.timelines?.list().length || 0) > 1 },
-    { id: 'export', label: 'Export', group: 'File', keys: ['Mod+E'], run: () => ctx.openExport?.() },
+    { id: 'export', label: 'Export', group: 'File', keys: ['Mod+E'], run: () => ctx.openExport?.(), typing: 'fields' },
     { id: 'scriptToVideo', label: 'Script to video', group: 'File', keys: [], run: () => ctx.openScriptVideo?.() },
     { id: 'shareReview', label: 'Share for review', group: 'File', keys: [], run: () => ctx.openShareReview?.() },
     { id: 'reviewComments', label: 'Show review comments', group: 'File', keys: [], run: () => ctx.review?.toggle() },
-    { id: 'save', label: 'Save now', group: 'File', keys: ['Mod+S'], run: () => ctx.saveNow?.() },
+    { id: 'save', label: 'Save now', group: 'File', keys: ['Mod+S'], run: () => ctx.saveNow?.(), typing: 'anywhere' },
 
-    { id: 'preferences', label: 'Preferences', group: 'File', keys: ['Mod+Comma'], run: () => ctx.openPreferences?.() },
+    { id: 'preferences', label: 'Preferences', group: 'File', keys: ['Mod+Comma'], run: () => ctx.openPreferences?.(), typing: 'fields' },
 
     // Help
-    { id: 'shortcuts', label: 'Keyboard shortcuts', group: 'Help', keys: ['Mod+Slash'], run: () => ctx.openShortcuts?.() },
+    { id: 'shortcuts', label: 'Keyboard shortcuts', group: 'Help', keys: ['Mod+Slash'], run: () => ctx.openShortcuts?.(), typing: 'fields' },
   ];
 
   // Each command's own keys, then the chosen keyboard layout (its defaultKeys), then the user's rebinding on top.
@@ -239,10 +242,17 @@ export function createCommands(ctx) {
     keyFor(id) {
       return byId.get(id)?.keys?.[0] || '';
     },
-    /** Dispatch a keydown; returns true when handled. */
-    handleKey(e) {
+    /**
+     * Dispatch a keydown; returns true when handled. where 'field' (typing in a text field) or
+     * 'dialog' (a dialog is open) only runs the few commands marked to work there, and only
+     * from a key with the command modifier, so typed characters stay with the field.
+     */
+    handleKey(e, { where } = {}) {
       for (const c of list) {
+        if (where === 'field' && !c.typing) continue;
+        if (where === 'dialog' && c.typing !== 'anywhere') continue;
         for (const k of c.keys) {
+          if (where && !/^(Mod|Ctrl)\+/.test(k)) continue;
           if (matchShortcut(e, k)) {
             if (c.enabled && !c.enabled()) return true;
             c.run();

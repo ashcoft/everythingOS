@@ -71,6 +71,11 @@ function errorScreen(title, message, retry) {
   );
 }
 
+function reloadForAccount() {
+  location.hash = '';
+  location.reload();
+}
+
 async function startApp(backend, user, env) {
   loading();
   const store = new Store(backend);
@@ -87,12 +92,21 @@ async function startApp(backend, user, env) {
     env,
     onSignOut: env === 'app' ? null : async () => {
       await puter.auth.signOut();
-      location.hash = '';
-      location.reload();
+      reloadForAccount();
     },
+    // <puter-user-menu> signed in or out by itself: the notebooks are the new account's.
+    onSessionChange: reloadForAccount,
   });
   window.notesApp = app;
   await app.start();
+  try {
+    // Double-click or Open with on the Puter desktop, in a desktop window or a browser tab it opened. Registered
+    // once the notebooks are open, as the files are imported into the section that is shown. (Files dragged in
+    // from desktop folders arrive as drop events, see App.bindDriveDrops.)
+    if (typeof puter !== 'undefined') puter.ui?.onLaunchedWithItems?.((items) => app.openLaunchItems(items).catch((err) => app.reportError(err)));
+  } catch {
+    /* an SDK without launch items */
+  }
 }
 
 /** Public read-only view of a published page: #view=<read URL>. */
@@ -133,7 +147,7 @@ async function viewShared(url) {
   // Tab stop: arrow keys and Page Down then scroll it.
   editor.scroller.tabIndex = 0;
   const outlines = Array.isArray(data.outlines)
-    ? data.outlines.map((o, i) => ({ id: `s${i}`, x: Number(o.x) || 0, y: Number(o.y) || 0, w: Number(o.w) || null, html: sanitizeHtml(o.html || '') }))
+    ? data.outlines.map((o, i) => ({ id: `s${i}`, x: Number(o?.x) || 0, y: Number(o?.y) || 0, w: Number(o?.w) || null, html: sanitizeHtml(str(o?.html)) }))
     : [{ id: 's0', x: 48, y: 140, w: 760, html: sanitizeHtml(data.html || '') }];
   // Shared ink is untrusted: keep only well-formed numbers and hex colors.
   const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
@@ -153,7 +167,15 @@ async function viewShared(url) {
 async function boot() {
   const hash = location.hash;
   if (hash.startsWith('#view=')) {
-    viewShared(decodeURIComponent(hash.slice(6)));
+    let url;
+    try {
+      url = decodeURIComponent(hash.slice(6));
+    } catch {
+      // A link cut short or mangled on the way: not a blank page.
+      errorScreen("This link doesn't work", 'It may have been cut short. Ask the person who shared it to send it again.');
+      return;
+    }
+    viewShared(url);
     return;
   }
   if (import.meta.env.DEV && new URLSearchParams(location.search).has('local')) {
@@ -179,5 +201,20 @@ async function boot() {
   if (env === 'app' || puter.auth.isSignedIn()) begin();
   else signInScreen(begin);
 }
+
+// A shared link pasted into a tab that already shows the app (or a link to
+// the app pasted into a shared page) only changes the hash: the page that
+// is loaded can't show it, so load the one that can.
+window.addEventListener('hashchange', (e) => {
+  const shared = (url) => {
+    try {
+      return new URL(url).hash.startsWith('#view=');
+    } catch {
+      return false;
+    }
+  };
+  const now = location.hash.startsWith('#view=');
+  if (now !== shared(e.oldURL) || (now && e.oldURL !== e.newURL)) location.reload();
+});
 
 boot();

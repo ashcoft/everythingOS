@@ -22,7 +22,15 @@ export function num(v: number, digits = 4): string {
   return s === '-0' ? '0' : s;
 }
 
+/** Like num, but a value under 1 keeps six significant digits (a part's volume in m³ is not 0). */
+export function qty(v: number, digits: number): string {
+  return Math.abs(v) >= 1 || v === 0 || !Number.isFinite(v) ? num(v, digits) : String(Number(v.toPrecision(6)));
+}
+
 export class Units {
+  /** Told when an expression over variables is taken as its value now (coordinates and shape sizes do not stay linked). */
+  onUnlinked: ((what: string, expr: string, mm: number) => void) | null = null;
+
   constructor(private store: DocStore) {}
 
   get scale(): number {
@@ -35,16 +43,17 @@ export class Units {
 
   /** A length in mm as display-unit text. */
   len(mm: number, withUnit = false): string {
-    const s = num(mm / this.scale, this.scale >= 25 ? 5 : 4);
+    // A ten-thousandth of a millimetre in every unit (metres need 7 decimals, not 5).
+    const s = num(mm / this.scale, 4 + Math.max(0, Math.round(Math.log10(this.scale))));
     return withUnit ? `${s} ${this.unit}` : s;
   }
 
   area(mm2: number): string {
-    return `${num(mm2 / this.scale ** 2, 3)} ${this.unit}²`;
+    return `${qty(mm2 / this.scale ** 2, 3)} ${this.unit}²`;
   }
 
   volume(mm3: number): string {
-    return `${num(mm3 / this.scale ** 3, 3)} ${this.unit}³`;
+    return `${qty(mm3 / this.scale ** 3, 3)} ${this.unit}³`;
   }
 
   pt(p: Vec3 | Vec2): string {
@@ -63,7 +72,18 @@ export class Units {
   /** A stored parameter as the model sees it: a number in display units (or degrees), or the expression. */
   param(p: Param, kind: Kind): number | string {
     if (typeof p === 'string') return p;
-    return kind === 'length' ? Number(num(p / this.scale, 6)) : Number(num(p, 6));
+    // A millionth of a millimetre in every unit, as len gives lengths: a value copied back keeps its size.
+    return kind === 'length' ? Number(num(p / this.scale, 6 + Math.max(0, Math.round(Math.log10(this.scale))))) : Number(num(p, 6));
+  }
+
+  /** A stored length parameter's value now in mm (NaN when it does not evaluate). */
+  evalLength(p: Param): number {
+    try { return this.store.evalParam(p, 'length'); } catch { return NaN; }
+  }
+
+  /** A stored angle parameter's value now in degrees (NaN when it does not evaluate). */
+  evalAngle(p: Param): number {
+    try { return this.store.evalParam(p, 'angle'); } catch { return NaN; }
   }
 
   /** Evaluated value of a stored parameter, as display text with unit. */
@@ -84,9 +104,14 @@ export class Units {
    * a unit. Expressions that use variables are kept so they stay linked.
    */
   parseParam(v: unknown, kind: Kind, what: string): Param {
+    // A count of 2.5 was built as 3 copies and reported done.
+    const whole = (n: number) => {
+      if (!Number.isInteger(n)) throw new ToolError(`${what}: a whole number of instances, not ${num(n, 6)}`);
+      return n;
+    };
     if (typeof v === 'number') {
       if (!Number.isFinite(v)) throw new ToolError(`${what}: not a finite number`);
-      if (kind === 'count') return Math.round(v);
+      if (kind === 'count') return whole(v);
       return kind === 'length' ? v * this.scale : v;
     }
     if (typeof v !== 'string' || !v.trim()) throw new ToolError(`${what}: expected a number or an expression`);
@@ -94,10 +119,11 @@ export class Units {
     const evalKind = kind === 'count' ? 'none' : kind;
     const bareScale = kind === 'length' ? this.scale : 1;
     // Plain values ("12", "12mm", "0.5in", "2*pi") need no variables.
+    let r: number | null = null;
     try {
-      const r = evaluate(text, { kind: evalKind, bareScale });
-      return kind === 'count' ? Math.round(r) : r;
+      r = evaluate(text, { kind: evalKind, bareScale });
     } catch { /* may use variables */ }
+    if (r != null) return kind === 'count' ? whole(r) : r;
     const { values, errors } = evaluateVariables(this.store.doc.variables);
     try {
       evaluate(text, { kind: evalKind, bareScale, lookup: (n) => values.get(n) });
@@ -113,7 +139,9 @@ export class Units {
     if (typeof v === 'string' && v.trim()) {
       const p = this.parseParam(v, 'length', what);
       if (typeof p === 'number') return p;
-      return this.store.evalParam(p, 'length');
+      const mm = this.store.evalParam(p, 'length');
+      this.onUnlinked?.(what, p, mm);
+      return mm;
     }
     if (typeof v !== 'number' || !Number.isFinite(v)) throw new ToolError(`${what}: expected a number`);
     return v * this.scale;

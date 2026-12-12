@@ -23,7 +23,8 @@ function writeList(key, list) { try { localStore()?.setItem(key, JSON.stringify(
 /**
  * The title bar: AutoSave, the quick access toolbar (customizable), the classic menu bar, the document's
  * name with its details, and on the right the command search box, the Editing / Reviewing / Viewing
- * switch, Comments, Share and the account button.
+ * switch, Comments, Share, the Apps button and the account button (`account`: both, or Settings and
+ * puter.js's <puter-user-menu>, see accountControls).
  */
 export function createTitleBar({ w, c, a, local, title, status, account, menus, focusEditor, entries, openShortcuts, keymapShortcut = () => null }) {
   /* ---- Quick access ---- */
@@ -68,11 +69,23 @@ export function createTitleBar({ w, c, a, local, title, status, account, menus, 
   const quick = el('div.ed-quick', { role: 'toolbar', 'aria-label': 'Quick access' });
   function renderQuick() {
     quick.replaceChildren(...chosen.map(nodeFor).filter(Boolean));
+    fitQuick();
+  }
+  // Commands that do not fit go, from the end, rather than run over the menu bar and the document's name; the
+  // Customize button's menu lists them to run from there.
+  function fitQuick() {
+    const items = [...quick.children];
+    for (const item of items) item.classList.remove('is-overflow');
+    for (let i = items.length - 1; i >= 0 && quick.isConnected && quick.scrollWidth > quick.clientWidth + 1; i--) items[i].classList.add('is-overflow');
     refreshQuickStop();
   }
+  const overflowed = () => chosen.filter(id => nodeFor(id)?.classList.contains('is-overflow'));
+  const quickButton = id => { const node = nodeFor(id); return node?.matches('button') ? node : node?.querySelector('button'); };
   for (const b of [homeButton, saveQuick, printQuick]) b.addEventListener('mousedown', e => e.preventDefault());
   const customize = el('button.ed-quick-customize', { type: 'button', 'aria-label': 'Customize Quick Access Toolbar', title: 'Customize Quick Access Toolbar', 'aria-haspopup': 'menu',
     onclick: e => openMenu({ anchor: customize, label: 'Customize Quick Access Toolbar', minWidth: 240, pointer: !!e.detail, onClose: e.detail ? focusEditor : null, items: [
+      ...(overflowed().length ? [{ header: 'No room in the title bar' },
+        ...overflowed().map(id => ({ label: LABELS[id], disabled: !!quickButton(id)?.disabled, onSelect: () => quickButton(id)?.click() })), { separator: true }] : []),
       { header: 'Show in the title bar' },
       ...available().map(id => ({ label: LABELS[id], checked: chosen.includes(id), onSelect: () => toggleQuick(id) })),
       { separator: true },
@@ -108,13 +121,15 @@ export function createTitleBar({ w, c, a, local, title, status, account, menus, 
   const autosave = !local && w.setAutosave ? el('label.ed-autosave', { title: 'Save every change automatically' }, el('span.ed-autosave-label', {}, 'AutoSave'), autosaveInput, el('span.ed-switch', { 'aria-hidden': 'true' })) : null;
 
   /* ---- Menu bar ---- */
-  const menubar = createMenubar(menus.map(menu => ({ label: menu.label, open: (anchor, { pointer } = {}) => openMenu({ anchor, label: menu.label, minWidth: 240, items: menu.items(), pointer, onClose: pointer ? focusEditor : null, align: 'start' }) })), { label: 'Menu bar' });
+  // A menu's items with the shortcuts the keymap runs now (Customize Keyboard can move a chord to another command).
+  const shownItems = menu => (w.menuShortcuts ? w.menuShortcuts(menu.items(), `menu:${menu.id}`) : menu.items());
+  const menubar = createMenubar(menus.map(menu => ({ label: menu.label, open: (anchor, { pointer } = {}) => openMenu({ anchor, label: menu.label, minWidth: 240, items: shownItems(menu), pointer, onClose: pointer ? focusEditor : null, align: 'start' }) })), { label: 'Menu bar' });
   menubar.el.classList.add('ed-menubar');
   menubar.buttons.forEach((button, i) => { button.dataset.menu = menus[i].id; button.addEventListener('mousedown', e => { if (document.activeElement?.matches?.('.canvas-input')) e.preventDefault(); }); });
   // Narrow windows fold the menus into one button.
   const allMenus = el('button.ed-menus-button', { type: 'button', 'aria-label': 'Menus', title: 'Menus', 'aria-haspopup': 'menu',
     onclick: e => openMenu({ anchor: allMenus, label: 'Menus', minWidth: 200, pointer: !!e.detail, onClose: e.detail ? focusEditor : null,
-      items: menus.map(menu => ({ label: menu.label, items: menu.items() })) }) }, commandIconEl('menus', 16));
+      items: menus.map(menu => ({ label: menu.label, items: shownItems(menu) })) }) }, commandIconEl('menus', 16));
 
   /* ---- Document name: rename in place, details in a popover ---- */
   const details = el('button.ed-title-details', { type: 'button', 'aria-label': 'Document details', title: 'Location and details', 'aria-haspopup': 'dialog',
@@ -214,6 +229,10 @@ export function createTitleBar({ w, c, a, local, title, status, account, menus, 
   const right = el('div.canvas-title-actions', {}, search, modeButton, comments, share, local ? c.exportButton : account);
   const node = el('div.ed-titlebar', {}, left, middle, right);
   renderQuick();
+  // The room changes with the window and with what the rest of the title bar shows: the menu names and the actions
+  // also widen when their font arrives after the first fit. (Not the toolbar itself, which fitting resizes.)
+  const quickRoom = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => fitQuick());
+  for (const part of [node, menubar.el, right]) quickRoom?.observe(part);
 
   function refresh() {
     const searchKey = keymapShortcut('app.search');
@@ -236,7 +255,7 @@ export function createTitleBar({ w, c, a, local, title, status, account, menus, 
     focusSearch() { searchInput.focus(); searchInput.select(); },
     focusMenubar() { menubar.buttons.find(b => getComputedStyle(b).display !== 'none')?.focus() || allMenus.focus(); },
     openMenu(id) { const i = menus.findIndex(m => m.id === id); menubar.buttons[i]?.click(); },
-    destroy() { menubar.destroy(); closeMenu(); },
+    destroy() { menubar.destroy(); closeMenu(); quickRoom?.disconnect(); },
   };
 }
 

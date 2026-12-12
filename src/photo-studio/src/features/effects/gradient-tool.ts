@@ -7,10 +7,11 @@ import { readMask, readRGBA, writeRect, type TileGrid } from '../../model/tiles'
 import type { IRect, Mask8, RGBA8 } from '../../imaging/types';
 import { renderGradientInto, type GradientType } from '../../imaging/gradient/gradient';
 import { gradientToCss } from '../../imaging/gradient/edit';
-import { compositeRGBA8 } from '../../imaging/blend/composite';
+import { compositeRGBA8, compositeRGBA8KeepAlpha } from '../../imaging/blend/composite';
 import type { BlendMode } from '../../imaging/blend/modes';
 import { commitTarget, pixelTarget, previewTarget, type PixelTarget } from '../pixels';
 import { blendOptions, openGradientPicker } from './controls';
+import { sampleColorAt } from '../layer-tools';
 import { colors, effectsState, resolveGradient } from './state';
 
 // Gradient tool: drag to set the start and end of the current gradient
@@ -66,8 +67,9 @@ function compose(e: Editor, d: Drag): RGBA8 | Mask8 {
   }
   const base = d.base as RGBA8;
   const out: RGBA8 = { width: base.width, height: base.height, data: new Uint8ClampedArray(base.data) };
-  compositeRGBA8(out, grad, o.mode, o.opacity, d.cover);
-  if (d.preserveAlpha) for (let i = 3; i < out.data.length; i += 4) out.data[i] = base.data[i];
+  // Locked transparency: colors move by the gradient's coverage, alpha stays.
+  if (d.preserveAlpha) compositeRGBA8KeepAlpha(out, grad, o.mode, o.opacity, d.cover);
+  else compositeRGBA8(out, grad, o.mode, o.opacity, d.cover);
   return out;
 }
 function constrain(start: { x: number; y: number }, p: CanvasPointer) {
@@ -132,7 +134,12 @@ export const gradientTool: Tool = {
     );
     const on = (sel: string, f: (t: HTMLInputElement) => void) => el.querySelector<HTMLInputElement>(sel)?.addEventListener('change', (ev) => f(ev.target as HTMLInputElement));
     on('#gradient-mode', (t) => (o.mode = t.value as BlendMode));
-    on('#gradient-opacity', (t) => (o.opacity = Math.max(0.01, Math.min(1, Number(t.value) / 100 || 1))));
+    on('#gradient-opacity', (t) => {
+      // Out-of-range entries clamp to 1–100%; a blank or invalid entry keeps the opacity. The field shows what applies.
+      const v = Number(t.value);
+      if (t.value.trim() !== '' && Number.isFinite(v)) o.opacity = Math.max(0.01, Math.min(1, v / 100));
+      t.value = String(Math.round(o.opacity * 100));
+    });
     on('#gradient-reverse', (t) => (o.reverse = t.checked));
     on('#gradient-dither', (t) => (o.dither = t.checked));
     on('#gradient-transparency', (t) => (o.transparency = t.checked));
@@ -150,6 +157,11 @@ export const gradientTool: Tool = {
     if (drag) cancel(e);
   },
   pointerDown: async (e, p) => {
+    // Alt-click (Option-click) picks the foreground color.
+    if (p.alt) {
+      await sampleColorAt(e, p);
+      return;
+    }
     const start = { x: p.x, y: p.y };
     pending = { start };
     const target = await pixelTarget(e);

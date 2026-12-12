@@ -23,6 +23,7 @@ import {
   allLayers,
   blends,
   layer,
+  MAX_LAYERS,
   newDocument,
   type Layer,
   type PhotoDocument,
@@ -82,6 +83,8 @@ import {
   psdMetadataMimeType,
 } from "./psd-metadata";
 import { validatePsdHeader } from "./psd-header";
+import { appendPsdChannels, splitPsdChannels, type PsdExtraChannel } from "./psd-extra-channels";
+import { gridFromImage } from "./tiles";
 import { exportPsdText, importPsdText, type ImportedText } from "./psd-text";
 import { documentPpi, syncLegacyFields, textMatrix } from "./text-layer";
 import { findBundled, isFontAvailable } from "../imaging/text/fonts";
@@ -175,7 +178,9 @@ export async function openPsd(blob: Blob, name: string, engine?: ImageEngine) {
   validatePsdHeader(header);
   const channelDepth = new DataView(header.buffer).getUint16(22);
   const bytes = new Uint8Array(await blob.arrayBuffer());
-  const psd = readPsdWithPatternResources(bytes, {
+  // Alpha and spot channels are read here; the codec gets the file without them.
+  const split = splitPsdChannels(bytes, memoryLimit);
+  const psd = readPsdWithPatternResources(split?.bytes ?? bytes, {
     useImageData: true,
     // High-depth transparency is straight channel data. The codec's eager
     // composite path incorrectly applies its byte-only white-matte removal.
@@ -221,6 +226,14 @@ export async function openPsd(blob: Blob, name: string, engine?: ImageEngine) {
   if (channelDepth > 8) document.bitsPerChannel = channelDepth as 16 | 32;
   if (psd.imageResources?.resolutionInfo)
     document.resolution = { ...psd.imageResources.resolutionInfo };
+  // Canvas guides (resource 1032 stores 1/32 pixels as unsigned 32-bit values;
+  // guides left of or above the canvas wrap around).
+  const guides = psd.imageResources?.gridAndGuidesInformation?.guides;
+  if (guides?.length)
+    document.guides = guides.map((g) => ({
+      orientation: g.direction,
+      position: g.location >= 0x4000000 ? g.location - 0x8000000 : g.location,
+    }));
   const aspect = psd.imageResources?.pixelAspectRatio?.aspect;
   if (aspect && Number.isFinite(aspect) && aspect >= 0.1 && aspect <= 10 && Math.abs(aspect - 1) > 1e-6)
     document.pixelAspect = aspect;
@@ -245,7 +258,7 @@ export async function openPsd(blob: Blob, name: string, engine?: ImageEngine) {
   const check = (items: PsdLayer[], depth = 0) => {
     if (depth > 12) throw new Error("Too many nested PSD groups.");
     for (const item of items) {
-      if (++count > 200) throw new Error("PSD exceeds 200 layers.");
+      if (++count > MAX_LAYERS) throw new Error(`PSD exceeds ${MAX_LAYERS} layers.`);
       if (item.imageData)
         assertSize(item.imageData.width, item.imageData.height);
       if (item.children) check(item.children, depth + 1);
@@ -261,7 +274,16 @@ export async function openPsd(blob: Blob, name: string, engine?: ImageEngine) {
           data: pixels.data as RasterPixels["data"],
         })
       : addPixels(assets, pixels, (encoder ??= new ImageEngine()));
-  let decodedBytes = 0;
+  let decodedBytes = (split?.extras.length ?? 0) * psd.width * psd.height;
+  if (split?.extras.length)
+    document.channels = split.extras.map((c) => ({
+      id: crypto.randomUUID(),
+      name: c.name.slice(0, 255),
+      grid: gridFromImage(assets.tiles, { width: psd.width, height: psd.height, data: c.data }),
+      ...(c.color ? { color: c.color } : {}),
+      ...(c.opacity !== undefined ? { opacity: c.opacity } : {}),
+      ...(c.spot ? { spot: true } : {}),
+    }));
   const reserve = (width: number, height: number) => {
     assertSize(width, height);
     decodedBytes += width * height * 4 * (channelDepth / 8);
@@ -496,7 +518,9 @@ export async function savePsd(
   readMaskGrid?: ReadPsdMaskGrid,
   // Without a composite ("maximize compatibility" off) the merged image is
   // left blank: smaller files that other readers rebuild from the layers.
-  options: { composite?: boolean } = {},
+  // Alpha and spot channels (document-sized 8-bit planes), written after
+  // the color and transparency channels of the merged image.
+  options: { composite?: boolean; channels?: PsdExtraChannel[] } = {},
 ): Promise<Blob> {
   validateDocument(doc);
   if (doc.psdOriginal) return (await saveOriginalPsd(doc, readMetadata)).blob;
@@ -866,7 +890,10 @@ export async function savePsd(
         Number.isInteger(t.x) &&
         Number.isInteger(t.y) &&
         t.width === l.sourceWidth &&
-        t.height === l.sourceHeight;
+        t.height === l.sourceHeight &&
+        // Pixel content transformed past the document size limits is written
+        // as it shows on the canvas, a layer every reader (this one too) opens.
+        withinDocumentLimits(l.sourceWidth, l.sourceHeight);
       if (plainRaster) {
         // Layer rectangles are signed 32-bit coordinates in PSD and PSB.
         if (
@@ -929,7 +956,7 @@ export async function savePsd(
       if (l.kind === "text" && l.textData) {
         // Path and area text have no PSD equivalent here: their pixels are
         // written, and .photo projects keep them editable.
-        if (!l.textData.path && !l.textData.block) result.text = exportPsdText(l.textData, textMatrix(l), documentPpi(doc));
+        if (!l.textData.path && !l.textData.block && !l.textData.fit) result.text = exportPsdText(l.textData, textMatrix(l), documentPpi(doc));
         const crop = cropToInk(result.imageData!);
         if (crop) {
           result.imageData = crop.pixels;
@@ -953,6 +980,14 @@ export async function savePsd(
     imageResources: {
       resolutionInfo: doc.resolution ? { ...doc.resolution } : undefined,
       pixelAspectRatio: doc.pixelAspect ? { aspect: doc.pixelAspect } : undefined,
+      gridAndGuidesInformation: doc.guides?.length
+        ? {
+            guides: doc.guides.map((g) => ({
+              location: Math.round(g.position * 32) / 32,
+              direction: g.orientation,
+            })),
+          }
+        : undefined,
       iccUntaggedProfile: doc.iccUntaggedProfile,
       versionInfo: {
         hasRealMergedData: composite,
@@ -978,7 +1013,18 @@ export async function savePsd(
   if (metadata) buffer = restorePsdMetadata(new Uint8Array(buffer), metadata);
   if (resources)
     buffer = restorePsdImageResources(new Uint8Array(buffer), resources);
+  if (options.channels?.length)
+    buffer = appendPsdChannels(new Uint8Array(buffer), options.channels).buffer as ArrayBuffer;
   return new Blob([buffer], { type: "image/vnd.adobe.photoshop" });
+}
+
+function withinDocumentLimits(width: number, height: number) {
+  try {
+    assertSize(width, height);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function narrowComposite(buffer: ArrayBuffer, pixels: PixelData): ArrayBuffer {

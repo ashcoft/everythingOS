@@ -2,7 +2,8 @@
 // new state (or the input unchanged) and never mutates its arguments.
 //
 // State shape (times in frames at the session rate):
-//   { sampleRate, bitDepth, tempo, beatsPerBar, metronome, metronomeSound?, autoCrossfade,
+//   { sampleRate, bitDepth, tempo, beatsPerBar, metronome, metronomeSound?, metronomePattern?
+//     (per beat 'down'|'up'|'sub'|'none', see session-graph metronomeBar), autoCrossfade,
 //     tracks: Track[],          audio and bus tracks in display order
 //     master: Track,            the master (mix) track
 //     clips: Clip[],            flat list; clip.trackId says where it lives
@@ -12,20 +13,28 @@
 //   id), fx: Effects Rack slots { id, effect, values, enabled } (nulls allowed), fxPower,
 //   fxIn/fxOut (rack input/output gain, dB), fxMix (rack dry/wet, 0..1), invert
 //   (polarity), mode ('off'|'read'|'write'|'latch'|'touch'),
-//   automation: { volume: [{t, v dB}], pan: [{t, v}] }, showAutomation,
-//   autoParam, height, minimized, hidden }
+//   automation: { volume: [{t, v dB}], pan: [{t, v}], mute: [{t, v 0|1}] } (a point with
+//   `hold` keeps its value until the next point), showAutomation, lanes (parameters shown
+//   as automation lanes, in order), laneHeight, autoParam (the first lane), height,
+//   minimized, hidden }
 // Clip: { id, trackId, sourceId, name, color, start, offset, length, gain (dB),
-//   fadeIn: { length, curve, xf? }, fadeOut: { length, curve, xf? }, crossfade
-//   ('symmetric'|'asymmetric'), volumeEnv: [{t, v dB}], panEnv: [{t, v}],
+//   fadeIn/out: { length, curve, xf?, duration?, offset? } (see clip-fades.js), crossfade
+//   ('symmetric'|'asymmetric'), volumeEnv: [{t, v dB}], panEnv: [{t, v}], volumeSpline,
+//   panSpline (smooth curves through the envelope keyframes), fxEnv (clip effect setting
+//   envelopes by fx.<slot>.<param>, clip-relative), channelMap ([l, r] source
+//   channel indices the clip plays, or null),
 //   mute, locked, loop, groupId, z, fx: clip effect slots { id, effect, values,
 //   enabled } (Sound Assistant chains), soundAssistant: Sound Assistant settings or null,
 //   stretch: time stretch and pitch settings or null (see clip-stretch.js),
-//   remix: remix settings and segments or null (see clip-remix.js) }
+//   remix: remix settings and segments or null (see clip-remix.js),
+//   mergeLayout?: baked overlap geometry (see merge-layout.js) }
 // Envelope times are relative to the clip start; fade curves follow
 // mixcore.fadeShape (0 linear, > 0 logarithmic, < 0 exponential, 2 cosine).
 // A fade's optional `xf` overrides automatic crossfading at that end (see
 // overlapCrossfades).
 
+import { copyMergeLayout, mergeScene, relocateMergeLayouts, splitMergeLayout, retargetSplitLayouts } from './merge-layout.js';
+import { sliceFade, restartFade } from './clip-fades.js';
 import { shiftMarkersForDelete } from './markers.js';
 
 let counter = 0;
@@ -52,6 +61,171 @@ export const MAX_DB = 15;
 
 export const FADE_CURVES = { linear: 0, log: 0.5, cosine: 2 };
 
+/** Track parameters that can be automated, in menu order. */
+export const AUTOMATION_PARAMS = [
+  { id: 'volume', label: 'Volume' },
+  { id: 'mute', label: 'Mute' },
+  { id: 'pan', label: 'Pan' },
+];
+
+/** Default height of one automation lane (CSS px). */
+export const LANE_HEIGHT = 46;
+
+function copyFxEnv(e) {
+  const out = {};
+  for (const [k, v] of Object.entries(e || {})) if (fxParamRef(k) && Array.isArray(v) && v.length) out[k] = v.slice();
+  return out;
+}
+
+/** A clip with `fn(points)` applied to each of its effect envelopes. */
+export function mapFxEnv(c, fn) {
+  if (!c.fxEnv || !Object.keys(c.fxEnv).length) return c.fxEnv || {};
+  return Object.fromEntries(Object.entries(c.fxEnv).map(([k, v]) => [k, fn(v)]));
+}
+
+function copyLanes(a) {
+  const out = {};
+  for (const [k, v] of Object.entries(a || {})) if ((sendIndexOf(k) >= 0 || fxParamRef(k)) && Array.isArray(v)) out[k] = v.slice();
+  return out;
+}
+
+/** Automation parameter of send `i` (0-based): its level, in dB. */
+export const sendParam = (i) => `send${i + 1}`;
+
+/** The send index (0-based) a parameter automates, or -1. */
+export function sendIndexOf(param) {
+  const m = /^send([1-8])$/.exec(param || '');
+  return m ? Number(m[1]) - 1 : -1;
+}
+
+/**
+ * Parameters a track can automate: volume, mute and pan (the master has no pan), and the level
+ * of each routed send. `t` is a track, or just its type (then without sends).
+ */
+export function automationParams(t) {
+  const type = typeof t === 'string' ? t : t.type;
+  const base = AUTOMATION_PARAMS.filter((p) => type !== 'master' || p.id !== 'pan').map((p) => p.id);
+  const sends = typeof t === 'string' ? [] : (t.sends || []).map((x, i) => (x?.target ? sendParam(i) : null)).filter(Boolean);
+  return [...base, ...sends];
+}
+
+/** Automation parameter of an effect setting: `fx.<slot id>.<param id>` (the track's rack; slot `eq` is the track EQ). */
+export const fxParam = (slotId, paramId) => `fx.${slotId}.${paramId}`;
+
+/** { slotId, paramId } of an effect automation parameter, or null. */
+export function fxParamRef(param) {
+  const m = /^fx\.([^.]+)\.(.+)$/.exec(param || '');
+  return m ? { slotId: m[1], paramId: m[2] } : null;
+}
+
+/** A parameter's own (unautomated) value: the switch, knob, send level or effect setting (undefined: its default). */
+export function staticValue(t, param) {
+  const ref = fxParamRef(param);
+  if (ref) return (ref.slotId === 'eq' ? t.eq : t.fx?.find((x) => x?.id === ref.slotId))?.values?.[ref.paramId];
+  const i = sendIndexOf(param);
+  if (i >= 0) return t.sends?.[i]?.level ?? 0;
+  return param === 'mute' ? Number(t.mute) : t[param];
+}
+
+function cleanLanes(type, lanes, first) {
+  const ok = (p) => automationParams(type).includes(p) || (type !== 'master' && sendIndexOf(p) >= 0) || Boolean(fxParamRef(p));
+  const list = (Array.isArray(lanes) && lanes.length ? lanes : [first || 'volume']).filter((p, i, a) => ok(p) && a.indexOf(p) === i);
+  return list.length ? list : ['volume'];
+}
+
+/** Automation lanes shown under a track (none while its lanes are closed); lanes of removed sends drop out. */
+export function trackLanes(t) {
+  if (!t.showAutomation) return [];
+  const has = (p) => {
+    const ref = fxParamRef(p);
+    if (ref) return ref.slotId === 'eq' || t.fx?.some((x) => x?.id === ref.slotId);
+    return sendIndexOf(p) < 0 || Boolean(t.sends?.[sendIndexOf(p)]);
+  };
+  const list = (t.lanes || [t.type === 'master' ? 'volume' : t.autoParam || 'volume']).filter(has);
+  return list.length ? list : ['volume'];
+}
+
+/** Sets the parameters shown as lanes (first one also becomes autoParam). */
+export function setTrackLanes(state, trackId, lanes) {
+  return updateTrack(state, trackId, (t) => {
+    const list = cleanLanes(t.type, lanes, t.autoParam);
+    return { lanes: list, autoParam: list[0] };
+  });
+}
+
+/**
+ * A smooth curve through envelope keyframes as dense breakpoints (monotone cubic, so it never
+ * overshoots the keyframe values); segments after a hold point stay flat.
+ */
+export function splineEnvelope(points, steps = 16) {
+  if (!points || points.length < 3) return points;
+  const n = points.length;
+  const d = [];
+  for (let i = 0; i < n - 1; i++) d.push((points[i + 1].v - points[i].v) / (points[i + 1].t - points[i].t || 1));
+  const m = new Array(n);
+  m[0] = d[0];
+  m[n - 1] = d[n - 2];
+  for (let i = 1; i < n - 1; i++) m[i] = d[i - 1] * d[i] <= 0 ? 0 : (d[i - 1] + d[i]) / 2;
+  for (let i = 0; i < n - 1; i++) {
+    if (d[i] === 0) {
+      m[i] = 0;
+      m[i + 1] = 0;
+      continue;
+    }
+    const a = m[i] / d[i];
+    const b = m[i + 1] / d[i];
+    const sq = a * a + b * b;
+    if (sq > 9) {
+      const tau = 3 / Math.sqrt(sq);
+      m[i] = tau * a * d[i];
+      m[i + 1] = tau * b * d[i];
+    }
+  }
+  const out = [];
+  for (let i = 0; i < n - 1; i++) {
+    const p = points[i];
+    const q = points[i + 1];
+    out.push(p);
+    const h = q.t - p.t;
+    if (p.hold || h < steps) continue;
+    for (let k = 1; k < steps; k++) {
+      const s = k / steps;
+      const s2 = s * s;
+      const s3 = s2 * s;
+      const v = (2 * s3 - 3 * s2 + 1) * p.v + (s3 - 2 * s2 + s) * h * m[i] + (-2 * s3 + 3 * s2) * q.v + (s3 - s2) * h * m[i + 1];
+      out.push({ t: Math.round(p.t + s * h), v });
+    }
+  }
+  out.push(points[n - 1]);
+  return out;
+}
+
+/** The shape a clip envelope plays: its keyframes, or the smooth curve through them. */
+export function clipEnvelope(c, param) {
+  return param === 'pan' ? (c.panSpline ? splineEnvelope(c.panEnv) : c.panEnv) : c.volumeSpline ? splineEnvelope(c.volumeEnv) : c.volumeEnv;
+}
+
+/** Mute automation always steps: every point holds until the next. */
+export function muteSteps(points) {
+  return points?.length && !points.every((p) => p.hold) ? points.map((p) => (p.hold ? p : { ...p, hold: true })) : points;
+}
+
+/**
+ * Envelope points with every hold point turned into a step (an extra point just
+ * before the next one), for consumers that only interpolate linearly.
+ */
+export function expandHolds(points) {
+  if (!points?.some((p) => p.hold)) return points;
+  const out = [];
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    const next = points[i + 1];
+    out.push(p.hold ? { t: p.t, v: p.v } : p);
+    if (p.hold && next && next.t - 1 > p.t) out.push({ t: next.t - 1, v: p.v });
+  }
+  return out;
+}
+
 export function createTrack(o = {}) {
   const type = o.type || 'audio';
   return {
@@ -70,18 +244,26 @@ export function createTrack(o = {}) {
     output: type === 'master' ? null : o.output || 'master',
     fx: o.fx ? o.fx.map((s) => (s ? { ...s, values: { ...(s.values || {}) } } : null)) : [],
     fxPower: o.fxPower ?? true,
+    // Effects after the track volume and pan (post-fader) instead of before.
+    fxPost: Boolean(o.fxPost),
+    // Frozen: the clips and effects play from a pre-render (see multitrack/freeze.js).
+    freeze: Boolean(o.freeze),
     fxIn: o.fxIn ?? 0,
     fxOut: o.fxOut ?? 0,
     fxMix: o.fxMix ?? 1,
     invert: Boolean(o.invert),
     mode: o.mode || 'read',
-    automation: { volume: (o.automation?.volume || []).slice(), pan: (o.automation?.pan || []).slice() },
+    // Send level lanes (send1..send8) and effect setting lanes (fx.<slot>.<param>) are kept too.
+    automation: { ...copyLanes(o.automation), volume: (o.automation?.volume || []).slice(), pan: (o.automation?.pan || []).slice(), mute: (o.automation?.mute || []).slice() },
     showAutomation: Boolean(o.showAutomation),
     autoParam: o.autoParam || 'volume',
+    lanes: cleanLanes(type, o.lanes, o.autoParam),
+    laneHeight: o.laneHeight || LANE_HEIGHT,
     height: o.height || 124,
     minimized: Boolean(o.minimized),
     hidden: Boolean(o.hidden),
-    sends: type === 'master' ? [] : (o.sends || []).map(createSend),
+    // Empty entries (from sessions saved with gaps between sends) become unrouted sends.
+    sends: type === 'master' ? [] : Array.from(o.sends || [], (x) => createSend(x || {})),
     eq: { on: Boolean(o.eq?.on), values: { ...(o.eq?.values || {}) } },
     // Surround panner settings for 5.1 sessions (see engine/surround.js); null = defaults.
     surround: o.surround ? { ...o.surround } : null,
@@ -115,11 +297,21 @@ export function createClip(o = {}) {
     crossfade: o.crossfade || 'symmetric',
     volumeEnv: (o.volumeEnv || []).slice(),
     panEnv: (o.panEnv || []).slice(),
+    // Clip effect envelopes: { 'fx.<slot id>.<param>': [{ t, v }] } for the clip's effect chain.
+    fxEnv: copyFxEnv(o.fxEnv),
+    // Envelopes drawn as smooth curves through their keyframes (see splineEnvelope).
+    volumeSpline: Boolean(o.volumeSpline),
+    panSpline: Boolean(o.panSpline),
+    // Source channel routing: the source channel each clip channel plays (null = as recorded).
+    channelMap: Array.isArray(o.channelMap) && o.channelMap.length === 2 ? o.channelMap.map((i) => Math.max(0, Math.round(Number(i) || 0))) : null,
     mute: Boolean(o.mute),
     locked: Boolean(o.locked),
     loop: Boolean(o.loop),
     groupId: o.groupId || null,
+    // Loop-recorded takes of one pass share a take group (see selectTake).
+    takeGroup: o.takeGroup || null,
     z: o.z || 0,
+    ...(o.mergeLayout ? { mergeLayout: copyMergeLayout(o.mergeLayout) } : {}),
     fx: Array.isArray(o.fx) ? o.fx.filter(Boolean).map((x) => ({ ...x, values: { ...(x.values || {}) } })) : [],
     // `essential` is the name used by earlier versions.
     soundAssistant: structuredClone(o.soundAssistant || o.essential || null),
@@ -130,18 +322,63 @@ export function createClip(o = {}) {
   };
 }
 
+/**
+ * A clip's frame positions and lengths at another sample rate (`r` = new rate / old rate): start,
+ * offset and length, fades, envelopes (volume, pan, effects) and remix segments. Baked overlap
+ * geometry is dropped (the destination works it out again).
+ */
+export function conformClip(c, r) {
+  if (r === 1) return c;
+  const f = (n) => Math.round(n * r);
+  const fade = (x) => ({ ...x, length: f(x.length), ...(x.duration != null ? { duration: f(x.duration) } : {}), ...(x.offset != null ? { offset: f(x.offset) } : {}) });
+  const env = (pts) => (pts || []).map((p) => ({ ...p, t: f(p.t) }));
+  const { mergeLayout, ...rest } = c;
+  return {
+    ...rest,
+    start: f(c.start),
+    offset: f(c.offset),
+    length: Math.max(1, f(c.length)),
+    fadeIn: fade(c.fadeIn),
+    fadeOut: fade(c.fadeOut),
+    volumeEnv: env(c.volumeEnv),
+    panEnv: env(c.panEnv),
+    fxEnv: Object.fromEntries(Object.entries(c.fxEnv || {}).map(([k, v]) => [k, env(v)])),
+    remix: c.remix ? { ...c.remix, target: c.remix.target != null ? f(c.remix.target) : c.remix.target, ...(c.remix.offset != null ? { offset: f(c.remix.offset) } : {}), ...(c.remix.length != null ? { length: f(c.remix.length) } : {}), segments: c.remix.segments.map(([a, b]) => [f(a), f(b)]) } : c.remix,
+    soundAssistant: c.soundAssistant?.duration?.orig ? { ...c.soundAssistant, duration: { ...c.soundAssistant.duration, orig: { ...c.soundAssistant.duration.orig, offset: f(c.soundAssistant.duration.orig.offset || 0), length: f(c.soundAssistant.duration.orig.length || 0) } } } : c.soundAssistant,
+  };
+}
+
+/** Remaps every audio reference when a clip moves between independent source pools. */
+export function remapClipSources(c, ids) {
+  const sourceId = (id) => id ? ids.get(id) : id;
+  return {
+    ...c,
+    sourceId: sourceId(c.sourceId),
+    stretch: c.stretch ? { ...c.stretch, sourceId: sourceId(c.stretch.sourceId) } : c.stretch,
+    remix: c.remix ? { ...c.remix, sourceId: sourceId(c.remix.sourceId) } : c.remix,
+    soundAssistant: c.soundAssistant?.duration?.orig ? {
+      ...c.soundAssistant,
+      duration: { ...c.soundAssistant.duration, orig: { ...c.soundAssistant.duration.orig, sourceId: sourceId(c.soundAssistant.duration.orig.sourceId) } },
+    } : c.soundAssistant,
+  };
+}
+
 /** A new session state with `tracks` stereo audio tracks and a stereo (or mono) master. */
 export function createSessionState({ sampleRate = 48000, bitDepth = 32, tracks = 6, template, autoCrossfade = true, masterChannels = 2 } = {}) {
   let list;
   if (Array.isArray(template)) list = template.map((t, i) => createTrack({ color: TRACK_COLORS[i % TRACK_COLORS.length], ...t }));
   else list = Array.from({ length: tracks }, (_, i) => createTrack({ name: `Track ${i + 1}`, color: TRACK_COLORS[i % TRACK_COLORS.length] }));
-  // Template tracks may name a bus by its name for their output.
-  for (const t of list) {
-    if (t.output !== 'master' && !list.some((b) => b.id === t.output)) {
-      const bus = list.find((b) => b.type === 'bus' && b.name === t.output);
-      t.output = bus ? bus.id : 'master';
-    }
-  }
+  // Template tracks may name a bus by its name for their output and sends; saved templates also
+  // give its position among the tracks (outputIndex, targetIndex), which tells same-named buses apart.
+  const busId = (name) => list.find((b) => b.type === 'bus' && b.name === name)?.id;
+  const busAt = (i, self) => (Number.isInteger(i) && list[i]?.type === 'bus' && list[i] !== self ? list[i].id : undefined);
+  list.forEach((t, i) => {
+    const raw = Array.isArray(template) ? template[i] : null;
+    if (t.output !== 'master' && !list.some((b) => b.id === t.output)) t.output = busAt(raw?.outputIndex, t) || busId(t.output) || 'master';
+    t.sends.forEach((x, k) => {
+      if (x.target && !list.some((b) => b.id === x.target)) x.target = busAt(raw?.sends?.[k]?.targetIndex, t) || busId(x.target) || null;
+    });
+  });
   return {
     sampleRate,
     bitDepth,
@@ -224,7 +461,7 @@ export function wouldCycle(state, trackId, output) {
     const t = state.tracks.find((x) => x.id === cur);
     if (!t) continue;
     stack.push(t.output);
-    for (const snd of t.sends || []) stack.push(snd.target);
+    for (const snd of t.sends || []) stack.push(snd?.target);
   }
   return false;
 }
@@ -232,14 +469,29 @@ export function wouldCycle(state, trackId, output) {
 /** Replaces one send of a track (or adds it when `index` is past the end). */
 export function setSend(state, trackId, index, patch) {
   return updateTrack(state, trackId, (t) => {
-    const sends = (t.sends || []).slice();
-    sends[index] = createSend({ ...(sends[index] || {}), ...patch });
+    // Sends before `index` that do not exist yet are added unrouted, so the list has no gaps.
+    const sends = Array.from({ length: Math.max(index + 1, t.sends?.length || 0) }, (_, i) => t.sends?.[i] || createSend());
+    sends[index] = createSend({ ...sends[index], ...patch });
     return { sends: sends.slice(0, MAX_SENDS) };
   });
 }
 
 export function removeSend(state, trackId, index) {
-  return updateTrack(state, trackId, (t) => ({ sends: (t.sends || []).filter((_, i) => i !== index) }));
+  return updateTrack(state, trackId, (t) => {
+    // Later sends move up one place, and their automation lanes with them.
+    const automation = {};
+    for (const [k, v] of Object.entries(t.automation)) {
+      const i = sendIndexOf(k);
+      if (i < 0) automation[k] = v;
+      else if (i > index) automation[sendParam(i - 1)] = v;
+      else if (i < index) automation[k] = v;
+    }
+    const lanes = (t.lanes || []).flatMap((p) => {
+      const i = sendIndexOf(p);
+      return i < 0 || i < index ? [p] : i > index ? [sendParam(i - 1)] : [];
+    });
+    return { sends: (t.sends || []).filter((_, i) => i !== index), automation, lanes: lanes.length ? lanes : ['volume'] };
+  });
 }
 
 // ------------------------------------------------------------------ tracks
@@ -291,7 +543,8 @@ export function duplicateTrack(state, id) {
   if (i < 0) return state;
   const src = state.tracks[i];
   const copy = createTrack({ ...src, id: undefined, name: `${src.name} Copy` });
-  const clips = state.clips.filter((c) => c.trackId === id).map((c) => ({ ...c, id: uid('c'), trackId: copy.id, groupId: null }));
+  const original = state.clips.filter((c) => c.trackId === id);
+  const clips = relocateMergeLayouts(original, original.map((c) => ({ ...c, id: uid('c'), trackId: copy.id, groupId: null })));
   const tracks = state.tracks.slice();
   tracks.splice(i + 1, 0, copy);
   return { ...state, tracks, clips: [...state.clips, ...clips] };
@@ -308,6 +561,17 @@ export function removeEmptyTracks(state) {
 export function addClips(state, clips) {
   if (!clips.length) return state;
   return { ...state, clips: [...state.clips, ...clips] };
+}
+
+/**
+ * Adds clips in front of the clips already there (keeping their order among
+ * themselves), so audio just recorded, pasted or inserted over other clips is heard.
+ */
+export function addClipsOnTop(state, clips) {
+  if (!clips.length) return state;
+  const top = Math.max(0, ...state.clips.map((c) => c.z)) + 1;
+  const low = Math.min(...clips.map((c) => c.z || 0));
+  return addClips(state, relocateMergeLayouts(clips, clips.map((c) => ({ ...c, z: top + (c.z || 0) - low }))));
 }
 
 export function removeClips(state, ids) {
@@ -334,25 +598,29 @@ export function audioTracks(state) {
 }
 
 /**
- * Moves clips by `dt` frames and `dTrack` audio-track positions. Locked clips
- * stay. The move is clamped so no clip starts before 0 or leaves the audio tracks.
+ * Moves clips by `dt` frames and `dTrack` positions among the shown (not
+ * hidden) audio tracks. Locked clips stay, and clips on hidden tracks only move
+ * in time. The move is clamped so no clip starts before 0 or leaves the shown audio tracks.
  */
 export function moveClips(state, ids, dt, dTrack = 0, { copy = false } = {}) {
   const set = new Set(ids);
   const moving = state.clips.filter((c) => set.has(c.id) && !c.locked);
   if (!moving.length || (!dt && !dTrack && !copy)) return state;
-  const audio = audioTracks(state);
+  // Clips never land on hidden tracks, where they could not be seen.
+  const audio = audioTracks(state).filter((t) => !t.hidden);
   const index = new Map(audio.map((t, i) => [t.id, i]));
   const minStart = Math.min(...moving.map((c) => c.start));
   dt = Math.max(-minStart, Math.round(dt));
-  const idx = moving.map((c) => index.get(c.trackId) ?? 0);
-  dTrack = Math.max(-Math.min(...idx), Math.min(audio.length - 1 - Math.max(...idx), dTrack));
+  const idx = moving.filter((c) => index.has(c.trackId)).map((c) => index.get(c.trackId));
+  dTrack = idx.length ? Math.max(-Math.min(...idx), Math.min(audio.length - 1 - Math.max(...idx), dTrack)) : 0;
+  // Already at the start or at the top or bottom track: nothing moves.
+  if (!dt && !dTrack && !copy) return state;
   // Moved and copied clips come to the front, as the clip you just placed should.
   const z = Math.max(0, ...state.clips.map((c) => c.z)) + 1;
   const moved = new Map();
   for (const c of moving) {
-    const ti = (index.get(c.trackId) ?? 0) + dTrack;
-    moved.set(c.id, { start: c.start + dt, trackId: audio[ti]?.id ?? c.trackId, z });
+    const i = index.get(c.trackId);
+    moved.set(c.id, { start: c.start + dt, trackId: i === undefined ? c.trackId : audio[i + dTrack].id, z });
   }
   if (copy) {
     // Copies keep their group relations among themselves.
@@ -365,9 +633,12 @@ export function moveClips(state, ids, dt, dTrack = 0, { copy = false } = {}) {
       }
       return { ...c, ...moved.get(c.id), id: uid('c'), groupId };
     });
-    return { ...state, clips: [...state.clips, ...copies] };
+    return { ...state, clips: [...state.clips, ...relocateMergeLayouts(moving, copies)] };
   }
-  return { ...state, clips: state.clips.map((c) => (moved.has(c.id) ? { ...c, ...moved.get(c.id) } : c)) };
+  if (!moving.some((c) => c.mergeLayout)) return { ...state, clips: state.clips.map((c) => (moved.has(c.id) ? { ...c, ...moved.get(c.id) } : c)) };
+  const relocated = relocateMergeLayouts(moving, moving.map((c) => ({ ...c, ...moved.get(c.id) })));
+  const byId = new Map(relocated.map((c) => [c.id, c]));
+  return { ...state, clips: state.clips.map((c) => byId.get(c.id) || c) };
 }
 
 /** Splits an envelope at clip-relative frame `at` into [left, right(shifted)]. */
@@ -376,10 +647,12 @@ export function splitEnvelope(points, at, fallback) {
   const v = envelopeValue(points, at, fallback);
   const left = points.filter((p) => p.t < at);
   const right = points.filter((p) => p.t > at).map((p) => ({ ...p, t: p.t - at }));
-  return [[...left, { t: at, v }], [{ t: 0, v }, ...right]];
+  // Inside a held step the right part starts held too.
+  const held = left.length && left[left.length - 1].hold ? { hold: true } : {};
+  return [[...left, { t: at, v }], [{ t: 0, v, ...held }, ...right]];
 }
 
-/** Evaluates a breakpoint envelope (linear between points) at t. */
+/** Evaluates a breakpoint envelope (linear between points, flat after a hold point) at t. */
 export function envelopeValue(points, t, fallback = 0) {
   if (!points || !points.length) return fallback;
   if (t <= points[0].t) return points[0].v;
@@ -394,6 +667,7 @@ export function envelopeValue(points, t, fallback = 0) {
   }
   const a = points[lo];
   const b = points[hi];
+  if (a.hold) return a.v;
   return a.v + ((b.v - a.v) * (t - a.t)) / (b.t - a.t || 1);
 }
 
@@ -404,19 +678,22 @@ export function splitClip(c, at) {
   const cut = at - c.start;
   const [lv, rv] = splitEnvelope(c.volumeEnv, cut, 0);
   const [lp, rp] = splitEnvelope(c.panEnv, cut, 0);
-  const left = { ...c, length: cut, fadeOut: { length: 0, curve: c.fadeOut.curve }, fadeIn: { ...c.fadeIn, length: Math.min(c.fadeIn.length, cut) }, volumeEnv: lv, panEnv: lp };
+  const fxParts = mapFxEnv(c, (pts) => splitEnvelope(pts, cut, pts[0]?.v ?? 0));
+  const fxSide = (i) => Object.fromEntries(Object.entries(fxParts).map(([k, v]) => [k, v[i]]));
+  const left = { ...c, length: cut, fadeOut: sliceFade(c.fadeOut, c.length - cut, c.length), fadeIn: sliceFade(c.fadeIn, 0, cut), volumeEnv: lv, panEnv: lp, fxEnv: fxSide(0) };
   const right = {
     ...c,
     id: uid('c'),
     start: at,
     offset: c.offset + cut,
     length: c.length - cut,
-    fadeIn: { length: 0, curve: c.fadeIn.curve },
-    fadeOut: { ...c.fadeOut, length: Math.min(c.fadeOut.length, c.length - cut) },
+    fadeIn: sliceFade(c.fadeIn, cut, c.length),
+    fadeOut: sliceFade(c.fadeOut, 0, c.length - cut),
     volumeEnv: rv,
     panEnv: rp,
+    fxEnv: fxSide(1),
   };
-  return [left, right];
+  return splitMergeLayout(c, [left, right]);
 }
 
 /** Splits the given clips (or all clips when ids is null) at `at`. Locked clips are split too, as in most editors. */
@@ -424,14 +701,16 @@ export function splitClips(state, ids, at) {
   const set = ids ? new Set(ids) : null;
   let changed = false;
   const clips = [];
+  const splits = new Map();
   for (const c of state.clips) {
     const parts = (!set || set.has(c.id)) && splitClip(c, at);
     if (parts) {
       clips.push(...parts);
+      splits.set(c.id, { original: c, pieces: parts });
       changed = true;
     } else clips.push(c);
   }
-  return changed ? { ...state, clips } : state;
+  return changed ? { ...state, clips: retargetSplitLayouts(clips, splits) } : state;
 }
 
 /** Shifts envelope points by -d (the clip start moved right by d) and drops points before 0. */
@@ -440,7 +719,9 @@ function shiftEnvelope(points, d, length, fallback) {
   const v0 = envelopeValue(points, d, fallback);
   const v1 = envelopeValue(points, d + length, fallback);
   const inner = points.filter((p) => p.t > d && p.t < d + length).map((p) => ({ ...p, t: p.t - d }));
-  return [{ t: 0, v: v0 }, ...inner, { t: length, v: v1 }];
+  const before = points.filter((p) => p.t <= d);
+  const held = before.length && before[before.length - 1].hold ? { hold: true } : {};
+  return [{ t: 0, v: v0, ...held }, ...inner, { t: length, v: v1 }];
 }
 
 /**
@@ -449,14 +730,21 @@ function shiftEnvelope(points, d, length, fallback) {
  */
 export function trimClip(state, id, edge, frame, sourceLength = Infinity) {
   const c = findClip(state, id);
-  if (!c || c.locked) return state;
+  const next = c && trimmedClip(c, edge, frame, sourceLength);
+  if (!next || next === c) return state;
+  return { ...state, clips: state.clips.map((x) => (x.id === id ? next : x)) };
+}
+
+/** A clip with one edge trimmed to timeline frame `frame` (see trimClip); the same clip when nothing changes. */
+export function trimmedClip(c, edge, frame, sourceLength = Infinity) {
+  if (c.locked) return c;
   frame = Math.round(frame);
   let next;
   if (edge === 'in') {
     const minStart = c.loop ? 0 : c.start - c.offset;
     const s = Math.max(Math.max(0, minStart), Math.min(clipEnd(c) - 1, frame));
     const d = s - c.start;
-    if (!d) return state;
+    if (!d) return c;
     let offset = c.offset + d;
     if (c.loop && offset < 0 && Number.isFinite(sourceLength)) offset = ((offset % sourceLength) + sourceLength) % sourceLength;
     const length = c.length - d;
@@ -466,23 +754,54 @@ export function trimClip(state, id, edge, frame, sourceLength = Infinity) {
       offset: Math.max(0, offset),
       length,
       fadeIn: { ...c.fadeIn, length: Math.min(c.fadeIn.length, length) },
+      fadeOut: { ...c.fadeOut, length: Math.min(c.fadeOut.length, length) },
       volumeEnv: d > 0 ? shiftEnvelope(c.volumeEnv, d, length, 0) : c.volumeEnv.map((p) => ({ ...p, t: p.t - d })),
       panEnv: d > 0 ? shiftEnvelope(c.panEnv, d, length, 0) : c.panEnv.map((p) => ({ ...p, t: p.t - d })),
+      fxEnv: mapFxEnv(c, (pts) => (d > 0 ? shiftEnvelope(pts, d, length, pts[0]?.v ?? 0) : pts.map((p) => ({ ...p, t: p.t - d })))),
     };
   } else {
     const maxEnd = c.loop ? Infinity : c.start + Math.max(1, sourceLength - c.offset);
     const e = Math.max(c.start + 1, Math.min(maxEnd, frame));
-    if (e === clipEnd(c)) return state;
+    if (e === clipEnd(c)) return c;
     const length = e - c.start;
     next = {
       ...c,
       length,
+      fadeIn: { ...c.fadeIn, length: Math.min(c.fadeIn.length, length) },
       fadeOut: { ...c.fadeOut, length: Math.min(c.fadeOut.length, length) },
       volumeEnv: length < c.length ? shiftEnvelope(c.volumeEnv, 0, length, 0) : c.volumeEnv,
       panEnv: length < c.length ? shiftEnvelope(c.panEnv, 0, length, 0) : c.panEnv,
+      fxEnv: length < c.length ? mapFxEnv(c, (pts) => shiftEnvelope(pts, 0, length, pts[0]?.v ?? 0)) : c.fxEnv,
     };
   }
-  return { ...state, clips: state.clips.map((x) => (x.id === id ? next : x)) };
+  return next;
+}
+
+/** Trims one edge of several clips to timeline frame `frame` (`sourceLength(sourceId)` as in trimClip). */
+export function trimClipsAt(state, ids, edge, frame, sourceLength = () => Infinity) {
+  const set = new Set(ids);
+  let changed = false;
+  const clips = state.clips.map((c) => {
+    if (!set.has(c.id)) return c;
+    const next = trimmedClip(c, edge, frame, sourceLength(c.sourceId));
+    if (next !== c) changed = true;
+    return next;
+  });
+  return changed ? { ...state, clips } : state;
+}
+
+/**
+ * Turns looping on or off. A clip that stops looping starts where its loop was
+ * at its start (a looped clip's offset may lie past the source end, e.g. the
+ * right part of a split loop) and ends where its source does.
+ */
+export function setClipsLoop(state, ids, loop, sourceLength = () => Infinity) {
+  return updateClips(state, ids, (c) => {
+    const n = sourceLength(c.sourceId);
+    if (loop || !c.loop || !(n > 0) || !Number.isFinite(n)) return { loop };
+    const next = trimmedClip({ ...c, loop: false, locked: false, offset: c.offset % n }, 'out', clipEnd(c), n);
+    return { ...next, locked: c.locked };
+  });
 }
 
 /** Slips the audio inside a clip by `delta` frames (positive moves the audio right). */
@@ -498,15 +817,16 @@ export function slipClip(state, id, delta, sourceLength = Infinity) {
 
 /** Trims clips to [a, b) (clips outside the range are left alone). */
 export function trimClipsToRange(state, ids, a, b, sourceLength = () => Infinity) {
-  let s = state;
-  for (const id of ids) {
-    const c = findClip(s, id);
-    if (!c || c.locked || clipEnd(c) <= a || c.start >= b) continue;
-    if (c.start < a) s = trimClip(s, id, 'in', a, sourceLength(c.sourceId));
-    const c2 = findClip(s, id);
-    if (clipEnd(c2) > b) s = trimClip(s, id, 'out', b, sourceLength(c2.sourceId));
-  }
-  return s;
+  const set = new Set(ids);
+  let changed = false;
+  const clips = state.clips.map((c) => {
+    if (!set.has(c.id) || c.locked || clipEnd(c) <= a || c.start >= b) return c;
+    let next = c.start < a ? trimmedClip(c, 'in', a, sourceLength(c.sourceId)) : c;
+    if (clipEnd(next) > b) next = trimmedClip(next, 'out', b, sourceLength(next.sourceId));
+    if (next !== c) changed = true;
+    return next;
+  });
+  return changed ? { ...state, clips } : state;
 }
 
 /**
@@ -540,9 +860,39 @@ export function removeTimeFromClips(state, a, b, { ids = null, trackIds = null }
 }
 
 /**
+ * A track automation lane with timeline range [a, b) removed: later points move
+ * left by b - a, and the lane keeps its values on both sides of the cut.
+ */
+export function removeTimeFromLane(points, a, b) {
+  if (!points?.length || b <= a || points[points.length - 1].t < a) return points;
+  const cut = b - a;
+  const out = points.filter((p) => p.t < a);
+  // The value just before the cut, then the value from b on (where later audio now plays).
+  if (a > 0 && (!out.length || out[out.length - 1].t < a - 1)) out.push({ t: a - 1, v: envelopeValue(points, a - 1) });
+  const after = points.filter((p) => p.t >= b).map((p) => ({ ...p, t: p.t - cut }));
+  if (!after.length || after[0].t > a) out.push({ t: a, v: envelopeValue(points, b) });
+  return [...out, ...after];
+}
+
+/** Track automation lanes with [a, b) removed on the tracks for which `hit(track)` is true. */
+function rippleAutomation(state, a, b, hit) {
+  const shift = (t) => {
+    if (!hit(t)) return t;
+    let automation = t.automation;
+    for (const [param, points] of Object.entries(t.automation)) {
+      const next = removeTimeFromLane(points, a, b);
+      if (next !== points) automation = { ...automation, [param]: next };
+    }
+    return automation === t.automation ? t : { ...t, automation };
+  };
+  return { ...state, tracks: state.tracks.map(shift), master: shift(state.master) };
+}
+
+/**
  * Ripple delete of time [a, b): removes the range from clips on the tracks
  * (all tracks when trackIds is null, or only clips in `ids`) and pulls later
- * material on those tracks left. Markers shift when every track ripples.
+ * material on those tracks left. Markers shift when every track ripples. Track
+ * automation follows on the tracks that ripple (not when only clips do).
  */
 export function rippleDeleteTime(state, a, b, { trackIds = null, ids = null } = {}) {
   a = Math.round(a);
@@ -550,8 +900,11 @@ export function rippleDeleteTime(state, a, b, { trackIds = null, ids = null } = 
   if (b <= a) return state;
   const cut = b - a;
   let s = removeTimeFromClips(state, a, b, { ids, trackIds });
-  const trackSet = trackIds ? new Set(trackIds) : ids ? new Set(state.clips.filter((c) => ids.includes(c.id)).map((c) => c.trackId)) : null;
-  const idSet = ids ? new Set(s.clips.filter((c) => state.clips.some((o) => o.id === c.id && ids.includes(o.id)) || !state.clips.some((o) => o.id === c.id)).map((c) => c.id)) : null;
+  const chosen = ids ? new Set(ids) : null;
+  const trackSet = trackIds ? new Set(trackIds) : ids ? new Set(state.clips.filter((c) => chosen.has(c.id)).map((c) => c.trackId)) : null;
+  // The chosen clips and the parts split from them (new ids).
+  const before = ids ? new Set(state.clips.map((c) => c.id)) : null;
+  const idSet = ids ? new Set(s.clips.filter((c) => chosen.has(c.id) || !before.has(c.id)).map((c) => c.id)) : null;
   s = {
     ...s,
     clips: s.clips.map((c) => {
@@ -561,20 +914,39 @@ export function rippleDeleteTime(state, a, b, { trackIds = null, ids = null } = 
     }),
   };
   if (!trackIds && !ids) s = { ...s, markers: shiftMarkersForDelete(s.markers, a, b) };
+  if (!ids) s = rippleAutomation(s, a, b, (t) => !trackSet || trackSet.has(t.id));
   return s;
 }
 
 /** Removes clips and closes the gaps they leave on their tracks. */
 export function rippleDeleteClips(state, ids) {
   const set = new Set(ids);
-  const gone = state.clips.filter((c) => set.has(c.id)).sort((x, y) => y.start - x.start);
+  const gone = state.clips.filter((c) => set.has(c.id)).sort((x, y) => x.start - y.start);
   if (!gone.length) return state;
-  let clips = state.clips.filter((c) => !set.has(c.id));
+  // The time each track loses: the removed clips merged, so overlapping ones close their gap once.
+  const cuts = new Map();
   for (const g of gone) {
-    // Only material that starts at or after the removed clip's end moves.
-    clips = clips.map((c) => (c.trackId === g.trackId && c.start >= clipEnd(g) && !c.locked ? { ...c, start: c.start - g.length } : c));
+    const list = cuts.get(g.trackId) || [];
+    const last = list[list.length - 1];
+    if (last && g.start <= last[1]) last[1] = Math.max(last[1], clipEnd(g));
+    else list.push([g.start, clipEnd(g)]);
+    cuts.set(g.trackId, list);
   }
-  return { ...state, clips };
+  const clips = state.clips
+    .filter((c) => !set.has(c.id))
+    .map((c) => {
+      if (c.locked || !cuts.has(c.trackId)) return c;
+      // Only material that starts at or after a removed range's end moves.
+      let shift = 0;
+      for (const [a, b] of cuts.get(c.trackId)) if (c.start >= b) shift += b - a;
+      return shift ? { ...c, start: c.start - shift } : c;
+    });
+  // Each track's automation closes the same gaps (latest first, so earlier ranges keep their place).
+  let next = { ...state, clips };
+  for (const [trackId, ranges] of cuts) {
+    for (const [a, b] of ranges.slice().reverse()) next = rippleAutomation(next, a, b, (t) => t.id === trackId);
+  }
+  return next;
 }
 
 /** The empty gap on a track around frame `at`: [start, end) or null. */
@@ -594,7 +966,8 @@ export function rippleDeleteGap(state, trackId, at) {
   const gap = gapAt(state, trackId, at);
   if (!gap) return state;
   const [a, b] = gap;
-  return { ...state, clips: state.clips.map((c) => (c.trackId === trackId && c.start >= b ? { ...c, start: c.start - (b - a) } : c)) };
+  const s = { ...state, clips: state.clips.map((c) => (c.trackId === trackId && c.start >= b ? { ...c, start: c.start - (b - a) } : c)) };
+  return rippleAutomation(s, a, b, (t) => t.id === trackId);
 }
 
 // ------------------------------------------------------------- fades, env
@@ -602,7 +975,7 @@ export function rippleDeleteGap(state, trackId, at) {
 export function setFade(state, ids, dir, patch) {
   const key = dir === 'in' ? 'fadeIn' : 'fadeOut';
   return updateClips(state, ids, (c) => {
-    const f = { ...c[key], ...patch };
+    const f = { ...restartFade(c[key]), ...patch };
     f.length = Math.max(0, Math.min(c.length, Math.round(f.length)));
     return { [key]: f };
   });
@@ -616,14 +989,30 @@ export function defaultFadeLength(clip, rate) {
 /** Sorted, de-duplicated copy of envelope points clamped to [0, length]. */
 export function normalizeEnvelope(points, length) {
   const out = points
-    .map((p) => ({ t: Math.max(0, Math.min(length, Math.round(p.t))), v: p.v }))
+    .map((p) => ({ t: Math.max(0, Math.min(length, Math.round(p.t))), v: p.v, ...(p.hold ? { hold: true } : {}) }))
     .sort((a, b) => a.t - b.t);
   return out.filter((p, i) => i === 0 || p.t !== out[i - 1].t || i === out.length - 1);
 }
 
 export function setClipEnvelope(state, id, param, points) {
+  if (fxParamRef(param)) {
+    // An emptied effect envelope goes away (the effect keeps its own setting).
+    return updateClips(state, [id], (c) => {
+      const fxEnv = { ...(c.fxEnv || {}) };
+      if (points.length) fxEnv[param] = normalizeEnvelope(points, c.length);
+      else delete fxEnv[param];
+      return { fxEnv };
+    });
+  }
   const key = param === 'pan' ? 'panEnv' : 'volumeEnv';
   return updateClips(state, [id], (c) => ({ [key]: normalizeEnvelope(points, c.length) }));
+}
+
+/** A clip envelope's points by parameter: volume, pan or an effect setting. */
+export function clipEnvPoints(c, param) {
+  if (param === 'pan') return c.panEnv;
+  if (param === 'volume') return c.volumeEnv;
+  return c.fxEnv?.[param] || [];
 }
 
 /**
@@ -639,6 +1028,88 @@ export function insertEnvelopePoint(points, t, v, length, fallback) {
   return { points: list, index: list.findIndex((p) => p.t === Math.round(t) && p.v === v) };
 }
 
+/**
+ * Fewer keyframes for the same shape: drops points that lie within `tol` (in value units) of the
+ * straight line between the points kept around them (Douglas-Peucker on the value). The first
+ * and last points and hold points always stay.
+ */
+export function thinEnvelope(points, tol) {
+  if (!points || points.length < 3 || !(tol > 0)) return points;
+  const keep = new Uint8Array(points.length);
+  keep[0] = 1;
+  keep[points.length - 1] = 1;
+  points.forEach((p, i) => p.hold && (keep[i] = 1));
+  const stack = [[0, points.length - 1]];
+  while (stack.length) {
+    const [a, b] = stack.pop();
+    const pa = points[a];
+    const pb = points[b];
+    let worst = -1;
+    let far = tol;
+    for (let i = a + 1; i < b; i++) {
+      const p = points[i];
+      const line = pb.t === pa.t ? pa.v : pa.v + ((pb.v - pa.v) * (p.t - pa.t)) / (pb.t - pa.t);
+      const d = Math.abs(p.v - line);
+      if (d > far) {
+        far = d;
+        worst = i;
+      }
+    }
+    if (worst >= 0) {
+      keep[worst] = 1;
+      stack.push([a, worst], [worst, b]);
+    }
+  }
+  return points.filter((_, i) => keep[i]);
+}
+
+/**
+ * Track automation under moved clips (from `before` to `after`) moves with them: the keyframes over
+ * each clip's old span (with its edge values) are shifted by the clip's move, replacing what was at
+ * the destination. A clip moved to another track takes them to that track's matching lanes (the
+ * same parameter: volume, pan, mute, a routed send of the same number, the same effect slot);
+ * lanes the destination does not have stay where they were.
+ */
+export function carryAutomation(before, after, ids) {
+  let state = after;
+  for (const id of ids) {
+    const a = findClip(before, id);
+    const b = findClip(after, id);
+    if (!a || !b || (b.start === a.start && b.trackId === a.trackId)) continue;
+    const from = findTrack(state, a.trackId);
+    const to = findTrack(state, b.trackId);
+    if (!from || !to) continue;
+    const span = { a: a.start, b: clipEnd(a), dt: b.start - a.start };
+    const fromLanes = { ...from.automation };
+    const toLanes = from.id === to.id ? fromLanes : { ...to.automation };
+    for (const [param, pts] of Object.entries(from.automation)) {
+      if (!pts?.length || !hasLane(to, param)) continue;
+      const own = staticValue(from, param);
+      const edge = (at) => ({ t: at, v: envelopeValue(pts, at, own), ...(pts.filter((p) => p.t <= at).pop()?.hold ? { hold: true } : {}) });
+      const moved = [edge(span.a), ...pts.filter((p) => p.t > span.a && p.t < span.b), edge(span.b)].map((p) => ({ ...p, t: p.t + span.dt }));
+      const to0 = span.a + span.dt;
+      const to1 = span.b + span.dt;
+      // The vacated span keeps the values around it; the destination takes the moved shape.
+      fromLanes[param] = pts.filter((p) => p.t < span.a || p.t > span.b);
+      const dest = toLanes[param] || [];
+      toLanes[param] = [...dest.filter((p) => p.t < to0 || p.t > to1), ...moved].sort((x, y) => x.t - y.t);
+      if (from.id === to.id) fromLanes[param] = toLanes[param];
+    }
+    state = updateTrack(state, from.id, { automation: fromLanes });
+    if (from.id !== to.id) state = updateTrack(state, to.id, { automation: toLanes });
+  }
+  return state;
+}
+
+/** Whether a track has a lane for `param` (a routed send of that number, or that effect slot). */
+function hasLane(t, param) {
+  const ref = fxParamRef(param);
+  if (ref) return ref.slotId === 'eq' ? Boolean(t.eq) : Boolean(t.fx?.some((x) => x?.id === ref.slotId));
+  const i = sendIndexOf(param);
+  if (i >= 0) return Boolean(t.sends?.[i]?.target);
+  return ['volume', 'pan', 'mute'].includes(param) && (t.type !== 'master' || param !== 'pan');
+}
+
 /** Writes recorded automation: replaces points in [t0, t1] with `recorded`. */
 export function writeEnvelopeRange(points, t0, t1, recorded) {
   const keep = points.filter((p) => p.t < t0 || p.t > t1);
@@ -651,15 +1122,17 @@ export function setAutomation(state, trackId, param, points) {
 
 // ------------------------------------------------------------- crossfades
 
+const overlapScene = (state) => state.clips.some((c) => c.mergeLayout) ? mergeScene(state.clips) : null;
+
 /**
  * Overlaps between clips on the same track. Each entry is
  * { trackId, out: clipId fading out, in: clipId fading in, start, end }.
  * Only partial overlaps crossfade; a clip wholly inside another does not.
  */
-export function crossfades(state) {
+export function crossfades(state, scene = overlapScene(state)) {
   const out = [];
   const byTrack = new Map();
-  for (const c of state.clips) {
+  for (const c of scene?.list || state.clips) {
     if (c.mute) continue;
     if (!byTrack.has(c.trackId)) byTrack.set(c.trackId, []);
     byTrack.get(c.trackId).push(c);
@@ -672,6 +1145,7 @@ export function crossfades(state) {
         const b = clips[j];
         if (b.start >= clipEnd(a)) break;
         if (clipEnd(b) <= clipEnd(a) || b.start === a.start) continue; // containment
+        if (scene && !scene.interacts(a, b)) continue;
         out.push({ trackId, out: a.id, in: b.id, start: b.start, end: clipEnd(a) });
       }
     }
@@ -694,9 +1168,9 @@ export function overlapCrossfades(state, outClip, inClip) {
 }
 
 /** Overlaps that are heard as crossfades (see crossfades and overlapCrossfades). */
-export function activeCrossfades(state) {
-  const byId = new Map(state.clips.map((c) => [c.id, c]));
-  return crossfades(state).filter((x) => overlapCrossfades(state, byId.get(x.out), byId.get(x.in)));
+export function activeCrossfades(state, scene = overlapScene(state)) {
+  const byId = new Map((scene?.list || state.clips).map((c) => [c.id, c]));
+  return crossfades(state, scene).filter((x) => overlapCrossfades(state, byId.get(x.out), byId.get(x.in)));
 }
 
 /** How a clip end sounds: 'crossfade' (with an overlapping clip), 'fade' or 'none'. */
@@ -714,18 +1188,30 @@ export function fadeMode(state, clip, dir, active = activeCrossfades(state)) {
 export function setFadeMode(state, ids, dir, mode) {
   const key = dir === 'in' ? 'fadeIn' : 'fadeOut';
   const other = dir === 'in' ? 'fadeOut' : 'fadeIn';
-  const overlaps = crossfades(state);
-  let next = state;
+  const scene = overlapScene(state);
+  const byId = new Map((scene?.list || state.clips).map((c) => [c.id, c]));
+  // Overlaps at that end of each clip.
+  const overlaps = new Map();
+  for (const x of crossfades(state, scene)) {
+    const id = dir === 'in' ? x.in : x.out;
+    if (!overlaps.has(id)) overlaps.set(id, []);
+    overlaps.get(id).push(x);
+  }
+  const patches = new Map();
+  const patch = (id, k, f) => patches.set(id, { ...patches.get(id), [k]: f });
   for (const id of ids) {
-    const c = findClip(next, id);
+    const c = byId.get(id);
     if (!c) continue;
-    const mine = overlaps.filter((x) => (dir === 'in' ? x.in : x.out) === id);
-    const f = { ...c[key] };
+    const mine = overlaps.get(id) || [];
+    const f = restartFade(c[key]);
     if (mode === 'crossfade') {
       if (!mine.length) continue;
       f.xf = true;
-      next = updateClips(next, [id], { [key]: f });
-      next = updateClips(next, mine.map((x) => (dir === 'in' ? x.out : x.in)), (n) => ({ [other]: { ...n[other], xf: true } }));
+      patch(id, key, f);
+      for (const x of mine) {
+        const n = dir === 'in' ? x.out : x.in;
+        patch(n, other, { ...restartFade(patches.get(n)?.[other] || byId.get(n)[other]), xf: true });
+      }
       continue;
     }
     if (mode === 'none') f.length = 0;
@@ -733,9 +1219,20 @@ export function setFadeMode(state, ids, dir, mode) {
     // Only an overlapping end needs to say "no crossfade"; elsewhere the session setting applies later.
     if (mine.length) f.xf = false;
     else delete f.xf;
-    next = updateClips(next, [id], { [key]: f });
+    patch(id, key, f);
   }
-  return next;
+  // A baked partner has geometry but no separate audio clip. Its fade mode
+  // still controls the live neighbor, so keep edits in that owner's layout.
+  for (const [id, patch] of [...patches]) {
+    const ghost = scene?.ghosts.get(id);
+    if (!ghost) continue;
+    const owner = byId.get(ghost.owner);
+    const layout = patches.get(owner.id)?.mergeLayout || owner.mergeLayout;
+    const layers = layout.layers.map((layer, index) => index === ghost.index ? { ...layer, ...patch } : layer);
+    patches.set(owner.id, { ...patches.get(owner.id), mergeLayout: { ...layout, layers } });
+    patches.delete(id);
+  }
+  return patches.size ? updateClips(state, [...patches.keys()], (c) => patches.get(c.id)) : state;
 }
 
 /** Front-to-back order of clips on a track: higher z first, then later in the list. */
@@ -755,6 +1252,19 @@ export function sendToBack(state, ids) {
   return updateClips(state, ids, { z });
 }
 
+/** The clips of a take group, oldest take first. */
+export function takeClips(state, group) {
+  return group ? state.clips.filter((c) => c.takeGroup === group) : [];
+}
+
+/** Plays take `id` of its group: it is unmuted and brought to the front, the other takes muted. */
+export function selectTake(state, id) {
+  const c = findClip(state, id);
+  if (!c?.takeGroup) return state;
+  const others = takeClips(state, c.takeGroup).filter((x) => x.id !== id).map((x) => x.id);
+  return bringToFront(updateClips(updateClips(state, others, { mute: true }), [id], { mute: false }), [id]);
+}
+
 export function groupClips(state, ids) {
   if (ids.length < 2) return state;
   const g = uid('g');
@@ -762,7 +1272,8 @@ export function groupClips(state, ids) {
 }
 
 export function ungroupClips(state, ids) {
-  const groups = new Set(state.clips.filter((c) => ids.includes(c.id) && c.groupId).map((c) => c.groupId));
+  const set = new Set(ids);
+  const groups = new Set(state.clips.filter((c) => set.has(c.id) && c.groupId).map((c) => c.groupId));
   return updateClips(
     state,
     state.clips.filter((c) => groups.has(c.groupId)).map((c) => c.id),

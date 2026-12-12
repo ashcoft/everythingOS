@@ -1,5 +1,5 @@
 // Multitrack session backups (Preferences > Auto Save). Every few minutes each
-// open session whose state changed since its last backup is written to the
+// open session whose state or media changed since its last backup is written to the
 // origin private file system: the session file text (the same .asesx JSON a
 // save writes) plus its media as 32-bit float WAV. Media are stored once per
 // source revision and shared by every backup that uses them, so a backup of a
@@ -22,12 +22,17 @@ import { openDialog } from '../ui/dialog.js';
 import { serializeSession } from '../model/session-io.js';
 import { sessionFromText } from '../multitrack/storage.js';
 import { LOCK_PREFIX } from './autosave.js';
+import { wavHeader } from '../audio/wav.js';
+import { normalizePath, relativePath } from '../lib/paths.js';
+import { dirname } from './puter.js';
 
 export const BACKUP_DIR = 'audio-studio-session-backups';
 const VERSION = 1;
 const BLOCK = 1 << 16;
 /** Backups older than this are deleted on start whatever the count. */
 const MAX_AGE = 30 * 24 * 3600 * 1000;
+/** How long unreferenced media of another tab are kept: its backup may still be being written. */
+const IN_FLIGHT = 10 * 60 * 1000;
 
 const validKey = (k) => typeof k === 'string' && /^[a-z0-9-]+$/i.test(k);
 
@@ -62,26 +67,6 @@ export function backupsToOffer(manifests, liveTabs) {
   return [...newest.values()].filter((m) => m.dirty && !m.offered && !liveTabs.has(m.tab)).sort((a, b) => b.savedAt - a.savedAt);
 }
 
-function wavHeader(sampleRate, channels, frames) {
-  const dataSize = frames * channels * 4;
-  const dv = new DataView(new ArrayBuffer(44));
-  const w = (o, s) => [...s].forEach((c, i) => dv.setUint8(o + i, c.charCodeAt(0)));
-  w(0, 'RIFF');
-  dv.setUint32(4, Math.min(0xffffffff, 36 + dataSize), true);
-  w(8, 'WAVE');
-  w(12, 'fmt ');
-  dv.setUint32(16, 16, true);
-  dv.setUint16(20, 3, true);
-  dv.setUint16(22, channels, true);
-  dv.setUint32(24, sampleRate, true);
-  dv.setUint32(28, sampleRate * channels * 4, true);
-  dv.setUint16(32, channels * 4, true);
-  dv.setUint16(34, 32, true);
-  w(36, 'data');
-  dv.setUint32(40, Math.min(0xffffffff, dataSize), true);
-  return dv.buffer;
-}
-
 export class SessionBackupStore {
   /** @param {() => Promise<FileSystemDirectoryHandle>} getRoot OPFS root */
   constructor(getRoot) {
@@ -109,12 +94,19 @@ export class SessionBackupStore {
 
   /** Writes one source revision (Channel objects) as float WAV. */
   async writeMedia(key, sampleRate, channels) {
-    const file = await (await this.#media()).getFileHandle(`${key}.wav`, { create: true });
-    const out = await file.createWritable();
+    const media = await this.#media();
+    const file = await media.getFileHandle(`${key}.wav`, { create: true });
+    let out;
+    try {
+      out = await file.createWritable();
+    } catch (err) {
+      await media.removeEntry(`${key}.wav`).catch(() => {});
+      throw err;
+    }
     try {
       const nch = channels.length;
       const frames = channels[0]?.length ?? 0;
-      await out.write(wavHeader(sampleRate, nch, frames));
+      await out.write(wavHeader({ sampleRate, channels: nch, bitDepth: 32, float: true, frames }));
       const tmp = Array.from({ length: nch }, () => new Float32Array(BLOCK));
       for (let at = 0; at < frames; at += BLOCK) {
         const n = Math.min(BLOCK, frames - at);
@@ -129,6 +121,9 @@ export class SessionBackupStore {
       await out.close();
     } catch (err) {
       await out.abort?.().catch(() => {});
+      // Creating the handle made an empty file: remove it, or hasMedia() would
+      // report this revision as written and every later backup would lack its audio.
+      await media.removeEntry(`${key}.wav`).catch(() => {});
       throw err;
     }
   }
@@ -166,13 +161,24 @@ export class SessionBackupStore {
     await (await this.#dir()).removeEntry(`${key}.json`).catch(() => {});
   }
 
-  /** Deletes media no remaining manifest refers to (except `keep`, being written now). */
-  async sweepMedia(manifests, keep = new Set()) {
+  /**
+   * Deletes media no remaining manifest refers to (except `keep`, being written now).
+   * Media of other tabs (keys not starting with `own`) go only once they are a few
+   * minutes old: another tab writes a backup's media before its manifest.
+   */
+  async sweepMedia(manifests, keep = new Set(), { own = null, now = Date.now() } = {}) {
     const used = new Set([...keep, ...manifests.flatMap((m) => m.media.map((x) => x.key))]);
     const media = await this.#media();
     const names = [];
-    for await (const [name] of media.entries()) names.push(name);
-    for (const name of names) if (name.endsWith('.wav') && !used.has(name.slice(0, -4))) await media.removeEntry(name).catch(() => {});
+    for await (const [name, handle] of media.entries()) names.push([name, handle]);
+    for (const [name, handle] of names) {
+      if (!name.endsWith('.wav') || used.has(name.slice(0, -4))) continue;
+      if (!own || !name.startsWith(`${own}-`)) {
+        const file = await handle.getFile().catch(() => null);
+        if (file && now - file.lastModified < IN_FLIGHT) continue;
+      }
+      await media.removeEntry(name).catch(() => {});
+    }
   }
 }
 
@@ -182,7 +188,8 @@ export class SessionBackupStore {
  */
 export function installSessionBackup(app, { store, tab, now = () => Date.now() } = {}) {
   if (!store) return null;
-  const written = new Map(); // session doc id -> state last backed up
+  const written = new Map(); // session doc id -> { state, poolVersion } last backed up
+  const latest = new Map(); // session doc id -> newest manifest this tab wrote
   const mediaKeys = new WeakMap(); // channels array -> media key
   let seq = 0;
   let running = null;
@@ -200,15 +207,25 @@ export function installSessionBackup(app, { store, tab, now = () => Date.now() }
 
   /** Backs up one session now (whether or not it changed). */
   const backup = async (doc) => {
-    const { text, media } = serializeSession(doc);
+    // Save As can move the session while its media are being written. Keep
+    // this snapshot's location and its unavailable media references together.
+    const source = doc.source?.type === 'puter' ? { type: 'puter', path: doc.source.path } : { type: doc.source?.type || 'new' };
+    const { text, media } = serializeSession(doc, {
+      mediaPath: (_id, src, file) => source.type === 'puter' && src.offline && src.path ? relativePath(dirname(source.path), src.path) : file,
+    });
     const parsed = JSON.parse(text);
     const entries = [];
+    const offlinePaths = Object.create(null);
     const fresh = new Set();
+    for (const m of media) {
+      const src = doc.pool.get(m.id);
+      if (src.offline) offlinePaths[m.id] = src.path || null;
+    }
     for (const m of media) {
       if (!m.channels?.length) continue;
       const key = mediaKeyFor(doc, m.id, m.channels);
       fresh.add(key);
-      if (!(await store.hasMedia(key))) await store.writeMedia(key, doc.sampleRate, m.channels);
+      if (!(await store.hasMedia(key))) await store.writeMedia(key, m.sampleRate, m.channels);
       entries.push({ file: m.file, key, frames: m.channels[0].length, channels: m.channels.length });
     }
     const at = now();
@@ -218,19 +235,21 @@ export function installSessionBackup(app, { store, tab, now = () => Date.now() }
       group: `${tab}-${doc.id}`.replace(/[^a-z0-9-]/gi, ''),
       tab,
       name: parsed.name || doc.name,
-      source: doc.source?.type === 'puter' ? { type: 'puter', path: doc.source.path } : { type: doc.source?.type || 'new' },
+      source,
       savedAt: at,
       dirty: Boolean(doc.dirty),
       offered: false,
       text,
       media: entries,
+      ...(Object.keys(offlinePaths).length ? { offlinePaths } : {}),
     };
     await store.writeManifest(manifest);
     const all = await store.list();
     const drop = backupsToPrune(all, max(), at);
     for (const m of drop) await store.remove(m.key);
     const dropped = new Set(drop.map((m) => m.key));
-    await store.sweepMedia(all.filter((m) => !dropped.has(m.key)), fresh);
+    const kept = all.filter((m) => !dropped.has(m.key));
+    await store.sweepMedia(kept, fresh, { own: tab });
     return manifest;
   };
 
@@ -238,14 +257,19 @@ export function installSessionBackup(app, { store, tab, now = () => Date.now() }
     if (running) return running;
     running = (async () => {
       for (const doc of app.documents) {
-        if (doc.kind !== 'session' || written.get(doc.id) === doc.state) continue;
+        if (doc.kind !== 'session') continue;
+        const previous = written.get(doc.id);
+        if (previous?.state === doc.state && previous.poolVersion === doc.poolVersion) continue;
         // A session that was never edited has nothing worth keeping.
         if (!written.has(doc.id) && !doc.dirty) continue;
         if (doc.stretcher?.busy || doc.remixer?.busy) continue;
-        const state = doc.state;
+        // Linked waveform edits replace source audio without changing the timeline.
+        // Capture both before awaiting writes so pending edits get another backup.
+        const revision = { state: doc.state, poolVersion: doc.poolVersion };
         try {
-          await backup(doc);
-          written.set(doc.id, state);
+          latest.set(doc.id, await backup(doc));
+          written.set(doc.id, revision);
+          await settle(doc);
         } catch (err) {
           if (!warned) {
             warned = true;
@@ -259,6 +283,34 @@ export function installSessionBackup(app, { store, tab, now = () => Date.now() }
     });
     return running;
   };
+
+  /**
+   * Keeps the newest backup's flags true to the session: saved since (no
+   * unsaved changes) or closed (not offered at start; it stays listed in
+   * File > Restore Session Backup).
+   */
+  const settle = async (doc) => {
+    const m = latest.get(doc.id);
+    if (!m) return;
+    const open = app.documents.includes(doc);
+    const patch = !open ? { offered: true } : !doc.dirty ? { dirty: false } : null;
+    if (!open) {
+      latest.delete(doc.id);
+      written.delete(doc.id);
+    }
+    if (!patch || Object.keys(patch).every((k) => m[k] === patch[k])) return;
+    const next = { ...m, ...patch };
+    if (open) latest.set(doc.id, next);
+    await store.writeManifest(next).catch(() => {});
+  };
+  app.on?.('doc-change', (doc, e) => {
+    if (e?.kind === 'saved' && latest.has(doc?.id)) settle(doc);
+  });
+  app.on?.('documents', () => {
+    for (const id of [...latest.keys()]) {
+      if (!app.documents.some((d) => d.id === id)) settle({ id, dirty: true });
+    }
+  });
 
   const schedule = () => {
     clearInterval(timer);
@@ -302,7 +354,7 @@ export function installSessionBackup(app, { store, tab, now = () => Date.now() }
         if (drop.length) {
           const dropped = new Set(drop.map((m) => m.key));
           all = all.filter((m) => !dropped.has(m.key));
-          await store.sweepMedia(all);
+          await store.sweepMedia(all, new Set(), { own: tab });
         }
       } catch {
         return [];
@@ -322,7 +374,21 @@ export function installSessionBackup(app, { store, tab, now = () => Date.now() }
         return key ? store.readMedia(key) : null;
       });
       // Saving a restored session asks where unless it came from Puter; its media are written again.
-      if (m.source?.type === 'puter') session.source = { type: 'puter', path: m.source.path };
+      if (m.source?.type === 'puter') {
+        session.source = { type: 'puter', path: m.source.path };
+      }
+      // Available backup audio is local and must be uploaded on Save. Keep
+      // known offline paths, including an explicit null for unavailable backup
+      // payloads whose filenames do not identify cloud files.
+      for (const src of session.pool.values()) {
+        if (!src.offline || !src.file) continue;
+        if (Object.hasOwn(m.offlinePaths || {}, src.id)) {
+          src.path = typeof m.offlinePaths[src.id] === 'string' ? m.offlinePaths[src.id] : null;
+        } else if (m.source?.type === 'puter' && !files.has(src.file)) {
+          // Older backups kept only relative media references.
+          src.path = normalizePath(`${dirname(m.source.path)}/${src.file}`);
+        }
+      }
       session.savedState = null;
       app.addDocument(session);
       return session;
@@ -355,21 +421,20 @@ export async function sessionRestoreDialog(app, controller, manifests) {
       { label: 'Restore', value: 'restore', primary: true },
     ],
   });
-  if (r !== 'restore') {
-    await controller.markOffered(manifests);
-    return [];
-  }
+  if (r !== 'restore') return [];
   const out = [];
+  const restored = [];
   for (const [i, m] of manifests.entries()) {
     if (!checks[i].checked) continue;
     try {
       out.push(await controller.restore(m));
+      restored.push(m);
     } catch (err) {
       console.warn('[session backup] restore failed', err);
       app.notify(`"${m.name}" could not be restored.`, { error: true });
     }
   }
-  await controller.markOffered(manifests);
+  await controller.markOffered(restored);
   if (out.length) app.notify(`Restored ${out.length} session${out.length > 1 ? 's' : ''}. Save to keep ${out.length > 1 ? 'them' : 'it'}.`);
   return out;
 }

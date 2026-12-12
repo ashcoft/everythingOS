@@ -14,8 +14,11 @@ import { adjustmentSpec, specAdjustment } from './compile';
 import { kindEditors, kindIcon } from './editors';
 import { belowSource, cancelPick, pickPoint, sampleAt } from './source';
 import { h } from './ui';
+import { presetBar } from './user-presets';
 
-type Mounted = { session: string; layerId: string; json: string; root: HTMLElement; footer: () => void };
+// `dirty`: the editor shows values that were previewed or refused but never
+// stored, so it must be rebuilt from the layer rather than re-attached.
+type Mounted = { session: string; layerId: string; json: string; root: HTMLElement; footer: () => void; dirty?: boolean };
 let mounted: Mounted | undefined;
 
 export function replaceLayer(layers: Layer[], id: string, fn: (l: Layer) => Layer): Layer[] {
@@ -24,7 +27,7 @@ export function replaceLayer(layers: Layer[], id: string, fn: (l: Layer) => Laye
 
 export function mountLayerEditor(e: Editor, el: HTMLElement, l: Layer) {
   const json = JSON.stringify(l.adjustment);
-  if (mounted && mounted.session === e.session.id && mounted.layerId === l.id && mounted.json === json) {
+  if (mounted && mounted.session === e.session.id && mounted.layerId === l.id && mounted.json === json && !mounted.dirty) {
     el.append(mounted.root);
     mounted.footer();
     return;
@@ -53,21 +56,29 @@ export function mountLayerEditor(e: Editor, el: HTMLElement, l: Layer) {
     params: adj.params,
     ui: {},
     dialog: false,
-    change(commit) {
+    layerId: id,
+    change(commit, label) {
       const spec = adjustmentSpec({ kind, params: host.params } as Adjustment);
       if (!commit) {
+        state.dirty = true;
         const doc: PhotoDocument = { ...e.doc, layers: replaceLayer(e.doc.layers, id, (x) => ({ ...x, adjustment: spec })) };
         e.preview(doc);
         return;
       }
       if (!current()) return;
       if (layerLock(e.doc.layers, id, 'all')) {
+        // Refused: the editor goes back to the stored settings.
+        const stored = specAdjustment(current()!.adjustment);
+        if (stored) host.params = stored.params as typeof host.params;
+        state.dirty = false;
+        host.rerender();
         e.message('Unlock this layer to edit it.');
         e.update();
         return;
       }
       state.json = JSON.stringify(spec);
-      e.command(`Modify ${ADJUSTMENT_LABELS[kind]} Layer`, (d) => {
+      state.dirty = false;
+      e.command(label ?? `Modify ${ADJUSTMENT_LABELS[kind]} Layer`, (d) => {
         const t = findLayer(d.layers, id);
         if (t) t.adjustment = spec;
       });
@@ -84,6 +95,7 @@ export function mountLayerEditor(e: Editor, el: HTMLElement, l: Layer) {
       kindEditors[kind](body, host as never);
     },
   };
+  root.insertBefore(presetBar(host), body);
   host.rerender();
 
   const drawFooter = () => {
@@ -102,6 +114,14 @@ export function mountLayerEditor(e: Editor, el: HTMLElement, l: Layer) {
       void e.runCommand('layer.delete');
       return;
     }
+    // As Layer → Create/Release Clipping Mask: releasing a layer in the middle
+    // of a clipping group releases the ones above it, and the Background or
+    // the bottom of the stack is no base.
+    if (action === 'clip') {
+      e.selectLayers([id]);
+      void e.runCommand('layer.clipping-mask');
+      return;
+    }
     if (layerLock(e.doc.layers, id, 'all')) return e.message('Unlock this layer to edit it.');
     if (action === 'reset') {
       host.params = defaultParams(kind as AdjustmentKind);
@@ -110,11 +130,9 @@ export function mountLayerEditor(e: Editor, el: HTMLElement, l: Layer) {
       host.rerender();
       return;
     }
-    e.command(action === 'clip' ? (current()!.clipped ? 'Release Clipping Mask' : 'Create Clipping Mask') : 'Toggle visibility', (d) => {
+    e.command('Toggle visibility', (d) => {
       const t = findLayer(d.layers, id);
-      if (!t) return;
-      if (action === 'clip') t.clipped = !t.clipped;
-      else t.visible = !t.visible;
+      if (t) t.visible = !t.visible;
     });
   });
   drawFooter();

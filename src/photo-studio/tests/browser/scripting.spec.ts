@@ -19,7 +19,8 @@ await doc.addLayer({ kind: 'text', name: 'Caption', text: 'Hello', size: 20, x: 
 async function runSource(page: Page, source: string, name = 'Test') {
   return page.evaluate(
     async ({ source, name }) => {
-      const { runScript, scriptLog } = await import('/src/features/scripting/run.ts');
+      const { runScript, scriptLog, clearScriptLog } = await import('/src/features/scripting/run.ts');
+      clearScriptLog();
       const from = scriptLog.length;
       await window.photoStudio.run(async () => void (await runScript(window.photoStudio, { name, source, trusted: true })));
       return scriptLog.slice(from).map((l) => `${l.level}: ${l.text}`);
@@ -107,12 +108,66 @@ test('stops a script that hangs, reports errors with line numbers, and validates
   const hang = await runSource(page, '// @timeout 2\nwhile (true) {}', 'Hang');
   expect(Date.now() - t0).toBeLessThan(15_000);
   expect(hang.join('\n')).toContain('did not respond for 2 seconds');
+  // A loop that keeps logging, or calling the API, without awaiting is still stopped.
+  const flood = await runSource(page, '// @timeout 2\nwhile (true) console.log("again")', 'Flood');
+  expect(flood.at(-1)).toContain('did not respond for 2 seconds');
+  expect(flood.length).toBeLessThan(200);
+  const calls = await runSource(page, '// @timeout 2\nwhile (true) studio.app.info()', 'Calls');
+  expect(calls.join('\n')).toMatch(/failed at line 2: More than 10000 API calls are waiting/);
+  const swallowed = await runSource(page, '// @timeout 2\nwhile (true) try { studio.app.info() } catch {}', 'Swallowed');
+  expect(swallowed.join('\n')).toContain('did not respond for 2 seconds');
+  expect(Date.now() - t0).toBeLessThan(60_000);
   const failed = await runSource(page, 'const doc = await studio.documents.active();\n\nawait doc.addLayer({ kind: "sparkles" });', 'Bad');
   expect(failed.join('\n')).toMatch(/failed at line 3: kind must be/);
   const syntax = await runSource(page, 'let x = ;', 'Syntax');
   expect(syntax.join('\n')).toMatch(/Syntax.*failed/);
   // The workspace is free again.
   expect(await page.evaluate(() => window.photoStudio.busy)).toBe(false);
+});
+
+test('a script that takes the runtime’s channel can neither outlive its timeout nor flood the page', async ({ page }) => {
+  // The script sends raw messages past the runtime: forged answers to the
+  // watchdog, output above the rate limit, and lines no runtime sends.
+  const forger = (each: string) => `// @timeout 2
+let port;
+const send = MessagePort.prototype.postMessage;
+MessagePort.prototype.postMessage = function (m, t) { port = this; return send.call(this, m, t); };
+console.log('start');
+await studio.sleep(10);
+const t0 = Date.now();
+let i = 0;
+while (Date.now() - t0 < 6000) { send.call(port, { type: 'pong' }); send.call(port, { type: 'pong', n: 1 }); ${each} }
+send.call(port, { type: 'log', level: 'log', text: 'still running' });`;
+  const timed = async (source: string, name: string) => {
+    const t = Date.now();
+    const out = await runSource(page, source, name);
+    expect(Date.now() - t).toBeLessThan(5500);
+    expect(out).not.toContain('log: still running');
+    return out;
+  };
+  // Forged answers do not keep a busy script alive.
+  expect((await timed(forger(''), 'Pongs')).at(-1)).toContain('did not respond for 2 seconds');
+  // Output above the rate limit is counted, not shown; levels are the known ones.
+  const steady = await timed(forger("if (Date.now() - t0 > i * 0.25) { i++; send.call(port, { type: 'log', level: '<b>', text: 'line' }); }"), 'Steady');
+  expect(steady.at(-1)).toContain('did not respond for 2 seconds');
+  const kept = await page.evaluate(async () => (await import('/src/features/scripting/run.ts')).scriptLog);
+  expect(kept.every((l) => ['log', 'info', 'warn', 'error'].includes(l.level))).toBe(true);
+  expect(kept.some((l) => /more lines were not shown/.test(l.text))).toBe(true);
+  // Lines longer than the runtime sends, or a flood, stop the script at once.
+  for (const each of ["send.call(port, { type: 'log', level: 'log', text: 'x'.repeat(100000) });", "send.call(port, { type: 'log', level: 'log', text: 'y' });"]) {
+    const out = await timed(forger(each), 'Flood');
+    expect(out.at(-1)).toContain('failed: It sent more output than Photo Studio accepts.');
+    expect(Math.max(...out.map((l) => l.length))).toBeLessThan(4100);
+  }
+  expect(await page.evaluate(() => window.photoStudio.busy)).toBe(false);
+});
+
+test('an uncaught error with a huge message is reported briefly', async ({ page }) => {
+  const out = await runSource(page, "setTimeout(() => { throw new Error('y'.repeat(200000)); }, 0);\nawait studio.sleep(2000);", 'Thrower');
+  expect(out.at(-1)).toMatch(/^error: “Thrower” failed.*: (Uncaught )?Error: y+/);
+  expect(out.at(-1)!.length).toBeLessThan(4200);
+  const status = await page.evaluate(() => document.querySelector('#toast')?.textContent?.length ?? 0);
+  expect(status).toBeLessThan(4200);
 });
 
 test('runs a sample script with its form', async ({ page }) => {
@@ -162,4 +217,76 @@ test('runs a script when a new document is created (Script Events Manager)', asy
   await openImage(page, 40, 30, '#ff00ff', 'other.png');
   await page.waitForTimeout(500);
   expect(await page.evaluate(() => window.photoStudio.doc.layers.map((l) => l.name))).toEqual(['Background']);
+});
+
+test('runs a script from its row in the Scripts panel even when it is not listed in File → Scripts', async ({ page }) => {
+  await page.evaluate(async () => {
+    const store = await import('/src/features/scripting/store.ts');
+    const r = store.newScriptRecord(`// @name Unlisted Script\nconst doc = await studio.documents.active();\nawait doc.addLayer({ name: 'From unlisted', fill: '#00ff00', rect: { x: 0, y: 0, width: 8, height: 8 } });`, 'Unlisted', { trusted: true, enabled: false });
+    await store.saveScript(r);
+    window.photoStudio.dock.show('scripts');
+  });
+  const row = page.locator('.script-row', { hasText: 'Unlisted Script' });
+  await expect(row.getByRole('checkbox')).not.toBeChecked();
+  await row.getByRole('button', { name: 'Run Unlisted Script' }).click();
+  await expect.poll(() => page.evaluate(() => window.photoStudio.doc.layers.map((l) => l.name))).toContain('From unlisted');
+});
+
+test('the Scripts panel shows output written while its drawer was closed, and keeps showing new output', async ({ page }) => {
+  await page.evaluate(() => window.photoStudio.dock.show('scripts'));
+  const lines = page.locator('.scripts-log-lines');
+  await expect(lines).toBeVisible();
+  // Closed: the panel is out of the page while the script writes.
+  await page.evaluate(() => window.photoStudio.dock.show('scripts', true));
+  await expect(lines).toHaveCount(0);
+  await runSource(page, `console.log('while closed')`, 'Closed');
+  await page.evaluate(() => window.photoStudio.dock.show('scripts'));
+  await expect(lines).toContainText('while closed');
+  await page.evaluate(async () => {
+    const { runScript } = await import('/src/features/scripting/run.ts');
+    await window.photoStudio.run(async () => void (await runScript(window.photoStudio, { name: 'Open', source: `console.log('while open')`, trusted: true })));
+  });
+  await expect(lines).toContainText('while open');
+});
+
+test('the script editor indents with Tab but lets the keyboard leave after Escape', async ({ page }) => {
+  await page.evaluate(async () => {
+    const { openScriptEditor } = await import('/src/features/scripting/code-editor.ts');
+    openScriptEditor(window.photoStudio);
+  });
+  const code = page.getByRole('textbox', { name: 'Script source' });
+  await expect(code).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(code).toBeFocused();
+  expect(await code.inputValue()).toMatch(/^ {2}\/\/ @name/);
+  // Escape, then Tab, moves on; the editor stays open.
+  await page.keyboard.press('Escape');
+  await expect(page.locator('dialog.script-editor')).toBeVisible();
+  await page.keyboard.press('Tab');
+  await expect(code).not.toBeFocused();
+  expect(await page.evaluate(() => !!document.activeElement?.closest('dialog.script-editor'))).toBe(true);
+  // Back in the text, Tab indents again, and Escape twice closes (asking about the change).
+  await code.focus();
+  await page.keyboard.press('End');
+  await page.keyboard.press('Tab');
+  await expect(code).toBeFocused();
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog', { name: 'Discard Changes?' })).toBeVisible();
+});
+
+test('a script is chosen from the keyboard in the Scripts panel, so Delete and Edit work without a mouse', async ({ page }) => {
+  await page.evaluate(async () => {
+    const store = await import('/src/features/scripting/store.ts');
+    await store.saveScript(store.newScriptRecord(`// @name Keyboard Pick\nconsole.log(1);`, 'Keyboard Pick', { trusted: true, enabled: false }));
+  });
+  await page.evaluate(() => window.photoStudio.dock.show('scripts'));
+  const pick = page.getByRole('button', { name: 'Keyboard Pick', exact: true });
+  await pick.focus();
+  await page.keyboard.press('Enter');
+  await expect(pick).toHaveAttribute('aria-pressed', 'true');
+  await expect(pick).toBeFocused();
+  await expect(page.locator('.layer-footer [data-command="scripts.delete"]')).toBeEnabled();
+  // Nothing ran and no editor opened.
+  await expect(page.locator('dialog.script-editor')).toHaveCount(0);
 });

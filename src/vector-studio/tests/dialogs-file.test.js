@@ -143,6 +143,21 @@ describe('Document Setup type options', () => {
     await done;
     expect(app.editor.doc.root.typeOptions).toMatchObject({ language: 'fr', double: '«»', quotes: true });
   });
+
+  it('states size limits in the chosen units', async () => {
+    const app = await bootAppWithFeatures();
+    app.newDocument();
+    const done = app.commands.run('file.documentSetup');
+    const d = await waitDialog();
+    const units = d.querySelector('#ds-units');
+    units.value = 'mm';
+    units.dispatchEvent(new Event('change'));
+    d.querySelector('#ds-w').value = '0';
+    button('OK').click();
+    expect(d.querySelector('.form-error').textContent).toBe('Width must be between 0.4 mm and 5779.5 mm.');
+    button('Cancel').click();
+    await done;
+  });
 });
 
 describe('SVG export styling and ids', () => {
@@ -162,6 +177,15 @@ describe('SVG export styling and ids', () => {
     expect(css).toContain('.st0{fill:#f00;stroke:#000;stroke-width:2}');
     expect(css.match(/class="st0"/g)).toHaveLength(2);
     expect(css).toContain('<style>');
+  });
+
+  it('gives type sizes a unit in styles, where a bare number is invalid CSS', async () => {
+    const { applySvgOptions } = await import('../src/features/io/svg-styling.js');
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text font-family="serif" font-size="20" letter-spacing="1.5" stroke-width="2">A<tspan font-size="12.5px" letter-spacing="0">b</tspan></text></svg>';
+    const css = applySvgOptions(svg, { styling: 'css' });
+    expect(css).toContain('{stroke-width:2;font-family:serif;font-size:20px;letter-spacing:1.5px}');
+    expect(css).toContain('{font-size:12.5px;letter-spacing:0}');
+    expect(applySvgOptions(svg, { styling: 'inline' })).toContain('style="stroke-width:2;font-family:serif;font-size:20px;letter-spacing:1.5px"');
   });
 
   it('keeps only referenced ids, or gives every object one', async () => {

@@ -2,7 +2,7 @@
 // selected. Field specs are built per object type; edits made while typing
 // merge into one undo step per field.
 
-import { h, nextId, clear } from '../dom.js';
+import { h, nextId, clear, isComposing } from '../dom.js';
 import { icon } from '../icons.js';
 import { formDialog } from '../dialog.js';
 import { formatLength, parseLength } from '../../core/units.js';
@@ -10,7 +10,7 @@ import { LAYERS, boardLayers, isCopper } from '../../model/layers.js';
 import { POWER_STYLES, PIN_TYPE_LABELS } from '../../model/schema.js';
 import { SHEET_SIZES } from '../../model/project.js';
 import { bboxOfFlat, polyArea } from '../../core/geom.js';
-import { placeSymbol } from '../../model/place.js';
+import { placeSymbol, fieldPosition } from '../../model/place.js';
 import { placedOf } from '../../render/pcb-scene.js';
 
 const MIXED = Symbol('mixed');
@@ -116,21 +116,45 @@ export class PropertiesPanel {
           if (f.type === 'number' || f.type === 'angle') { const n = Number(raw); return raw.trim() === '' || !Number.isFinite(n) ? null : n; }
           return raw;
         };
+        // The value shown when editing started (or last applied), for Escape.
+        let initial = input.value;
         const apply = (live) => {
           const v = parse(input.value);
           const bad = v === null || (f.validate && f.validate(v));
           input.setAttribute('aria-invalid', bad ? 'true' : 'false');
           if (bad) return;
           if (f.type !== 'text' && live) return; // numbers apply on Enter or blur
+          if (f.type !== 'text' && input.value === initial) return;
           commit(v);
+          if (!live) initial = input.value;
         };
-        input.addEventListener('input', () => { if (f.type === 'text' && !f.commitOnBlur) apply(true); else apply(true); });
+        // Puts back the value from before editing; text fields apply as you
+        // type, so they also apply it again (one undo step per field).
+        const revert = () => {
+          if (input.value === initial) return;
+          input.value = initial;
+          input.setAttribute('aria-invalid', 'false');
+          if (f.type === 'text' && !mixed) commit(initial);
+        };
+        input.addEventListener('focus', () => { initial = input.value; });
+        input.addEventListener('input', () => apply(true));
         input.addEventListener('change', () => apply(false));
         input.addEventListener('keydown', (e) => {
+          // Enter and Escape that confirm or cancel a composition belong to the input method.
+          if (isComposing(e)) return;
           if (e.key === 'Enter') { e.preventDefault(); apply(false); input.select(); }
-          if (e.key === 'Escape') { e.preventDefault(); input.blur(); this.app.activeEditor?.canvas.focus(); }
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            revert();
+            input.blur();
+            this.app.activeEditor?.canvas.focus();
+          }
         });
-        input.addEventListener('blur', () => { if (this._pending) setTimeout(() => this.refresh(), 0); });
+        input.addEventListener('blur', () => {
+          // An invalid entry is not applied, so show the real value again.
+          if (input.getAttribute('aria-invalid') === 'true') revert();
+          if (this._pending) setTimeout(() => this.refresh(), 0);
+        });
         if (f.type === 'length') {
           return [h('label', { for: id }, f.label), h('div.inline', input, h('span.muted.small', { id: `${id}-u`, style: { flex: 'none' } }, units))];
         }
@@ -162,6 +186,12 @@ function field(objs, app, { label, type = 'text', get, set, options, validate, r
   };
 }
 
+/** The document's name; like Rename, it refuses an empty name and one another document has. */
+function docNameField(app, ed) {
+  const taken = (v) => app.project.docs.some((d) => d !== ed.doc && d.name.toLowerCase() === v.trim().toLowerCase());
+  return { label: 'Name', type: 'text', value: ed.doc.name, validate: (v) => !v.trim() || taken(v), onChange: (v) => app.project.renameDoc(ed.doc.id, v.trim()) };
+}
+
 // ---- Schematic ----
 
 function sheetSpec(app, ed) {
@@ -173,7 +203,7 @@ function sheetSpec(app, ed) {
       {
         title: 'Sheet',
         fields: [
-          { label: 'Name', type: 'text', value: ed.doc.name, onChange: (v) => v && app.project.renameDoc(ed.doc.id, v) },
+          docNameField(app, ed),
           { label: 'Size', type: 'select', value: sheet.size, options: Object.keys(SHEET_SIZES).map((k) => [k, k]), onChange: (v) => upd({ size: v }, 'Sheet size') },
           { label: 'Orientation', type: 'select', value: sheet.orientation, options: [['landscape', 'Landscape'], ['portrait', 'Portrait']], onChange: (v) => upd({ orientation: v }, 'Orientation') },
           { label: 'Show border', type: 'bool', value: sheet.showBorder !== false, onChange: (v) => upd({ showBorder: v }, 'Border') },
@@ -292,9 +322,10 @@ function schSpec(app, ed, objs) {
 
 function fieldOrDefault(o, name, lib) {
   if (o.fields?.[name]) return o.fields[name];
-  const def = lib[o.comp];
-  const local = name === 'designator' ? def?.symbol?.designatorPos : def?.symbol?.valuePos;
-  return { dx: local?.x ?? 0, dy: local?.y ?? 0 };
+  // Where and how the field is drawn now (the default anchor turns with the
+  // part), so storing it moves nothing.
+  const f = fieldPosition(o, name, lib[o.comp]);
+  return { dx: f.x - o.x, dy: f.y - o.y, ...(f.align ? { align: f.align } : {}) };
 }
 
 function paramsSection(app, ed, part, def) {
@@ -348,7 +379,7 @@ function boardSpec(app, ed) {
       {
         title: 'Board',
         fields: [
-          { label: 'Name', type: 'text', value: ed.doc.name, onChange: (v) => v && app.project.renameDoc(ed.doc.id, v) },
+          docNameField(app, ed),
           { label: 'Size', type: 'readonly', value: `${formatLength(bb.maxX - bb.minX, u)} x ${formatLength(bb.maxY - bb.minY, u)}` },
           { label: 'Shape', type: 'button', text: 'Set size', onClick: () => app.commands.run('pcb.boardSize') },
           { label: 'Copper layers', type: 'select', value: String(b.copper), options: [['2', '2 layers'], ['4', '4 layers'], ['6', '6 layers']], onChange: (v) => app.commands.run('pcb.setCopper', Number(v)) },

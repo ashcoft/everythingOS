@@ -14,7 +14,8 @@ import {
   FlacOutputFormat, CanvasSource, AudioSampleSource, AudioSample, Quality, Input, BlobSource, ALL_FORMATS,
   VideoSampleSink, canEncodeVideo, canEncodeAudio,
 } from 'mediabunny';
-import { US } from '../lib/time.js';
+import { US, FRAME_SLACK } from '../lib/time.js';
+import { abortable } from '../lib/abort.js';
 import { projectDuration } from '../model/timeline.js';
 import { Compositor } from './compositor.js';
 import { ensureLuts } from './luts.js';
@@ -65,6 +66,10 @@ export const AUDIO_FORMATS = {
   ogg: { label: 'OGG (Opus)', ext: 'ogg', mime: 'audio/ogg', codec: 'opus' },
   flac: { label: 'FLAC', ext: 'flac', mime: 'audio/flac', codec: 'flac' },
 };
+
+/** Longest sound a WAV export holds: its header counts bytes in 32 bits (4 GB, about 6.2 h of 48 kHz stereo). */
+export const WAV_MAX_US = Math.floor(((Math.floor((0xffffffff - 36) / 4) - 1) / 48000) * 1e6);
+export const WAV_TOO_LONG = 'A WAV file can hold at most about 6 hours of sound. Choose M4A or OGG, or export a shorter part.';
 
 /** Default container for a codec (when the codec is chosen first). */
 export const CODEC_HOME = { avc: 'mp4', hevc: 'mp4', av1: 'mp4', vp9: 'webm' };
@@ -232,6 +237,10 @@ export function describeError(err, settings = {}) {
 /* Runtime helpers ------------------------------------------------------------- */
 
 const abortError = () => new DOMException('Export canceled', 'AbortError');
+const checkAbort = (signal) => { if (signal?.aborted) throw abortError(); };
+// The mixer's optional skip behavior is useful for previews, but an export
+// must report unreadable sound instead of quietly replacing it with silence.
+const rejectSkippedAudio = (_clip, error) => { throw error; };
 
 /** Let the page breathe between frames (macrotask, not clamped like setTimeout). */
 const channel = typeof MessageChannel !== 'undefined' ? new MessageChannel() : null;
@@ -268,7 +277,7 @@ async function preloadFonts(project) {
  * keep the latest sample at or before the wanted time and the one after it
  * (smooth slow motion draws between the two), close the rest.
  */
-class ClipFrames {
+export class ClipFrames {
   constructor(clip, track) {
     this.clip = clip;
     this.track = track;
@@ -304,10 +313,9 @@ class ClipFrames {
       this.cur = await this._pull();
       this.next = await this._pull();
     }
-    // Timeline times are whole microseconds and a clip's speed multiplies their
-    // rounding (3x lands 1-2 us short of a frame); 0.1 ms is far below any frame interval.
-    const eps = 1e-4;
-    while (this.next && this.next.timestamp <= sec + eps) {
+    // Timeline times are whole microseconds (a clip's speed multiplies their rounding)
+    // and some containers round frame times to milliseconds: see FRAME_SLACK.
+    while (this.next && this.next.timestamp <= sec + FRAME_SLACK) {
       this.cur?.close();
       this.cur = this.next;
       this.next = await this._pull();
@@ -366,14 +374,20 @@ class ClipFrames {
   }
 }
 
+/** Decoded pictures an export keeps ready when they are not on screen. */
+const IMAGES_KEPT = 6;
+
 /** Decoded media shared by the frame loop: one Input per video file, clip streams, images. */
-class MediaFrames {
-  constructor(project, library) {
+export class MediaFrames {
+  constructor(project, library, { signal } = {}) {
     this.project = project;
     this.library = library;
+    this.signal = signal;
     this.inputs = new Map(); // assetId -> Promise<{ input, track }>
     this.clips = new Map(); // clipId -> ClipFrames
     this.images = new Map(); // assetId -> ImageBitmap
+    this.imageSeen = new Map(); // assetId -> the frame it was last drawn in
+    this.frame = 0;
     this.used = new Set();
     this.resolved = new Map(); // clipId -> texture info for the current frame
   }
@@ -382,12 +396,17 @@ class MediaFrames {
     let p = this.inputs.get(asset.id);
     if (!p) {
       p = (async () => {
-        const blob = await this.library.mediaBlob(asset);
+        const blob = await abortable(() => this.library.mediaBlob(asset), this.signal);
         const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
-        const track = await input.getPrimaryVideoTrack();
-        if (!track) throw new Error(`${asset.name} has no video track`);
-        if (!(await track.canDecode())) throw new Error(`${asset.name} cannot be decoded in this browser`);
-        return { input, track };
+        try {
+          const track = await input.getPrimaryVideoTrack();
+          if (!track) throw new Error(`${asset.name} has no video track`);
+          if (!(await track.canDecode())) throw new Error(`${asset.name} cannot be decoded in this browser`);
+          return { input, track };
+        } catch (err) {
+          input.dispose();
+          throw err;
+        }
       })();
       this.inputs.set(asset.id, p);
     }
@@ -397,7 +416,7 @@ class MediaFrames {
   async _image(asset) {
     let bmp = this.images.get(asset.id);
     if (!bmp) {
-      const blob = await this.library.mediaBlob(asset);
+      const blob = await abortable(() => this.library.mediaBlob(asset), this.signal);
       // WebGL ignores UNPACK_FLIP_Y for ImageBitmap sources, so flip while decoding (EXIF orientation still applies).
       bmp = await createImageBitmap(blob, { imageOrientation: 'flipY' });
       this.images.set(asset.id, bmp);
@@ -407,6 +426,7 @@ class MediaFrames {
 
   /** Decode whatever the layers need for this frame. */
   async prepare(layers) {
+    this.frame++;
     this.used.clear();
     this.resolved.clear();
     const want = async (layer) => {
@@ -419,6 +439,7 @@ class MediaFrames {
       const { clip, asset } = layer;
       if (clip.type === 'image') {
         const bmp = await this._image(asset);
+        this.imageSeen.set(asset.id, this.frame);
         this.resolved.set(clip.id, { key: `img:${asset.id}`, source: bmp, width: bmp.width, height: bmp.height, version: 1 });
         return;
       }
@@ -442,6 +463,18 @@ class MediaFrames {
       await stream.close();
       this.clips.delete(id);
     }
+    // Decoded pictures are big (a 12 megapixel photo is about 48 MB): a slideshow of hundreds
+    // kept every one until the export ended. Beyond a few, the ones not drawn longest go; one
+    // that comes back (a logo on every other clip) is decoded again.
+    if (this.images.size > IMAGES_KEPT) {
+      const idle = [...this.images.keys()].filter((id) => this.imageSeen.get(id) !== this.frame).sort((a, b) => (this.imageSeen.get(a) || 0) - (this.imageSeen.get(b) || 0));
+      for (const id of idle) {
+        if (this.images.size <= IMAGES_KEPT) break;
+        this.images.get(id).close?.();
+        this.images.delete(id);
+        this.imageSeen.delete(id);
+      }
+    }
   }
 
   async dispose() {
@@ -459,13 +492,13 @@ class MediaFrames {
 
 /** Frame renderer around a private compositor (export and stills). */
 class FrameRenderer {
-  constructor(project, library, width, height) {
+  constructor(project, library, width, height, { signal } = {}) {
     this.project = project;
     this.width = width;
     this.height = height;
     const { width: pw, height: ph } = project.settings;
     this.canvas = makeCanvas(width, height);
-    this.media = new MediaFrames(project, library);
+    this.media = new MediaFrames(project, library, { signal });
     this.text = new TextCache();
     this.scale = width / pw;
     this.compositor = new Compositor(this.canvas, { resolve: (l) => this._resolve(l), preserveDrawingBuffer: true });
@@ -503,19 +536,37 @@ async function thumbnail(canvas, maxW = 360) {
 const PEOPLE_TOOLS_FAILED = "The people tools this video uses (background removal, retouch or body effects) couldn't load. Check your connection and try again.";
 
 /** Render one frame of the project at time t to an ImageBitmap (previews and thumbnails). */
-export async function renderStill(project, library, t = 0, { maxWidth = 640 } = {}) {
+export async function renderStill(project, library, t = 0, { maxWidth = 640, pixelSize, signal } = {}) {
+  checkAbort(signal);
   const snap = structuredClone(project);
   const { width: pw, height: ph } = snap.settings;
   const k = Math.min(1, maxWidth / pw);
-  const r = new FrameRenderer(snap, library, even(pw * k), even(ph * k));
+  // A source capture may have fractional logical dimensions. Keep layout
+  // exact while rasterizing into its separately bounded bitmap dimensions.
+  const explicit = pixelSize && Number.isFinite(pixelSize.width) && Number.isFinite(pixelSize.height) && pixelSize.width > 0 && pixelSize.height > 0;
+  const r = new FrameRenderer(snap, library, even(explicit ? pixelSize.width : pw * k), even(explicit ? pixelSize.height : ph * k), { signal });
+  let bitmap = null;
   try {
-    await preloadFonts(snap);
-    await ensureLuts(snap, library).catch(() => {});
-    if (!(await ensureCutout(snap, { retry: true }))) throw new Error(PEOPLE_TOOLS_FAILED);
-    await r.render(Math.max(0, t));
-    return await createImageBitmap(r.canvas);
-  } finally {
-    await r.dispose();
+    try {
+      await abortable(() => preloadFonts(snap), signal);
+      await abortable(() => ensureLuts(snap, library).catch(() => {}), signal);
+      if (!(await abortable(() => ensureCutout(snap, { retry: true }), signal))) throw new Error(PEOPLE_TOOLS_FAILED);
+      await r.render(Math.max(0, t));
+      await abortable(async () => {
+        const made = await createImageBitmap(r.canvas);
+        // Snapshot creation cannot be interrupted, but its late result can be
+        // closed after the canceled renderer has already been released.
+        if (signal?.aborted) made.close();
+        else bitmap = made;
+      }, signal);
+    } finally {
+      await r.dispose();
+    }
+    checkAbort(signal);
+    return bitmap;
+  } catch (err) {
+    bitmap?.close();
+    throw err;
   }
 }
 
@@ -556,14 +607,20 @@ async function measureDelay(codec, sampleRate, numberOfChannels) {
     },
     error: (e) => (failed = e),
   });
-  enc.configure({ codec, sampleRate, numberOfChannels, bitrate: AUDIO_BITRATE.aac });
-  const data = new Float32Array(frames * numberOfChannels);
-  for (let c = 0; c < numberOfChannels; c++) for (let i = 0; i < width; i++) data[c * frames + at + i] = 0.9 * Math.sin((i / width) * Math.PI);
-  const input = new AudioData({ format: 'f32-planar', sampleRate, numberOfFrames: frames, numberOfChannels, timestamp: 0, data });
-  enc.encode(input);
-  input.close();
-  await enc.flush();
-  enc.close();
+  try {
+    enc.configure({ codec, sampleRate, numberOfChannels, bitrate: AUDIO_BITRATE.aac });
+    const data = new Float32Array(frames * numberOfChannels);
+    for (let c = 0; c < numberOfChannels; c++) for (let i = 0; i < width; i++) data[c * frames + at + i] = 0.9 * Math.sin((i / width) * Math.PI);
+    const input = new AudioData({ format: 'f32-planar', sampleRate, numberOfFrames: frames, numberOfChannels, timestamp: 0, data });
+    try {
+      enc.encode(input);
+    } finally {
+      input.close();
+    }
+    await enc.flush();
+  } finally {
+    if (enc.state !== 'closed') enc.close();
+  }
   if (failed || !config) throw failed || new Error('No decoder config');
   let index = 0;
   let peak = -1;
@@ -583,10 +640,13 @@ async function measureDelay(codec, sampleRate, numberOfChannels) {
     },
     error: (e) => (failed = e),
   });
-  dec.configure(config);
-  for (const c of chunks) dec.decode(c);
-  await dec.flush();
-  dec.close();
+  try {
+    dec.configure(config);
+    for (const c of chunks) dec.decode(c);
+    await dec.flush();
+  } finally {
+    if (dec.state !== 'closed') dec.close();
+  }
   if (failed) throw failed;
   const delay = peak - (at + width / 2);
   // The click comes back where it went in, give or take a sample, plus the priming.
@@ -598,27 +658,59 @@ async function measureDelay(codec, sampleRate, numberOfChannels) {
 
 const LARGE_OUTPUT = 400 * 1024 * 1024;
 const liveFiles = new Set(); // temp export files still referenced by a result
+const FILE_LOCK = 'video-studio-export:';
+
+/**
+ * Hold a Web Lock named after a temp export file while this tab may still
+ * read it; resolves to a function that lets it go. Other tabs (and later
+ * sessions) only delete files whose lock is free.
+ */
+async function holdFile(name) {
+  if (!navigator.locks?.request) return () => {};
+  let release = null;
+  await new Promise((held) => {
+    navigator.locks.request(FILE_LOCK + name, () => new Promise((r) => {
+      release = r;
+      held();
+    })).catch(() => held());
+  });
+  return () => release?.();
+}
+
+/** Whether a temp export file is a leftover no open tab still uses. */
+async function abandoned(name) {
+  if (liveFiles.has(name)) return false;
+  if (navigator.locks?.request) return navigator.locks.request(FILE_LOCK + name, { ifAvailable: true }, (lock) => Boolean(lock)).catch(() => false);
+  // Without Web Locks, only files from a day ago and more (the name carries the time).
+  const made = Number(/^export-(\d+)-/.exec(name)?.[1]);
+  return !Number.isFinite(made) || Date.now() - made > 24 * 3600 * 1000;
+}
 
 /**
  * Where encoded bytes go: memory for normal sizes, a temporary file in the
  * origin private file system for large ones so memory stays flat.
  */
-async function openTarget(estimated, force) {
+async function openTarget(estimated, force, { raw = false } = {}) {
   const wantFile = force === 'file' || (force !== 'memory' && estimated > LARGE_OUTPUT);
   if (wantFile && navigator.storage?.getDirectory) {
+    let name = null;
+    let unlock = () => {};
     try {
       const root = await navigator.storage.getDirectory();
       const dir = await root.getDirectoryHandle('video-studio-exports', { create: true });
-      // Leftovers from earlier sessions.
-      for await (const old of dir.keys()) if (!liveFiles.has(old)) await dir.removeEntry(old).catch(() => {});
-      const name = `export-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.bin`;
+      // Leftovers from earlier sessions; files another tab is still using stay.
+      for await (const old of dir.keys()) if (await abandoned(old)) await dir.removeEntry(old).catch(() => {});
+      name = `export-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.bin`;
       liveFiles.add(name);
+      unlock = await holdFile(name);
       const handle = await dir.getFileHandle(name, { create: true });
       if (handle.createWritable) {
         const writable = await handle.createWritable();
         return {
           kind: 'file',
-          target: new StreamTarget(writable, { chunked: true }),
+          target: raw ? null : new StreamTarget(writable, { chunked: true }),
+          write: raw ? (data) => writable.write(data) : null,
+          finish: raw ? () => writable.close() : null,
           async result(type) {
             const file = await handle.getFile();
             return new Blob([file], { type });
@@ -627,12 +719,31 @@ async function openTarget(estimated, force) {
             await writable.abort?.().catch(() => {});
             await dir.removeEntry(name).catch(() => {});
             liveFiles.delete(name);
+            unlock();
           },
         };
       }
     } catch {
       /* fall back to memory */
     }
+    if (name) {
+      liveFiles.delete(name);
+      unlock();
+    }
+  }
+  if (raw) {
+    const parts = [];
+    return {
+      kind: 'memory',
+      async write(data) { parts.push(data); },
+      async finish() {},
+      async result(type) {
+        const blob = new Blob(parts, { type });
+        parts.length = 0;
+        return blob;
+      },
+      async discard() { parts.length = 0; },
+    };
   }
   const target = new BufferTarget();
   return {
@@ -662,7 +773,7 @@ export async function exportProject(project, library, settings, { kind = 'video'
   const s = { ...DEFAULT_SETTINGS, ...settings };
   const duration = projectDuration(snap);
   if (duration <= 0) throw new Error('The timeline is empty. Add some media before exporting.');
-  if (signal?.aborted) throw abortError();
+  checkAbort(signal);
   const base = safeFileName(s.name || snap.name);
   return kind === 'audio' ? exportAudio(snap, library, s, duration, base, { onProgress, signal, forceTarget }) : exportVideo(snap, library, s, duration, base, { onProgress, signal, forceTarget });
 }
@@ -698,6 +809,7 @@ async function exportVideo(project, library, s, duration, base, { onProgress, si
   const totalSamples = Math.round((duration * sampleRate) / US);
   // Sound is stamped early by the encoder's priming, which the edit list then trims (see encoderDelay).
   const audioLead = audioCodec ? await encoderDelay(audioCodec, { sampleRate, numberOfChannels: 2 }) : 0;
+  checkAbort(signal);
   const estimated = estimateSize({ ...s, audio: false }, duration, { projW: project.settings.width, projH: project.settings.height });
   const sink = await openTarget(estimated, forceTarget);
   const fileTarget = sink.kind === 'file';
@@ -707,7 +819,8 @@ async function exportVideo(project, library, s, duration, base, { onProgress, si
   let audioGen = null;
   const started = performance.now();
   try {
-    renderer = new FrameRenderer(project, library, width, height);
+    checkAbort(signal);
+    renderer = new FrameRenderer(project, library, width, height, { signal });
     const videoSource = new CanvasSource(renderer.canvas, {
       codec: s.codec,
       quality: new Quality({ bitrate, bitrateMode: 'variable' }),
@@ -724,16 +837,18 @@ async function exportVideo(project, library, s, duration, base, { onProgress, si
     }
     output.setMetadataTags({ title: s.name || project.name, date: new Date() });
     await output.start();
-    await preloadFonts(project);
-    await ensureLuts(project, library).catch(() => {});
-    if (!(await ensureCutout(project, { retry: true }))) throw new Error(PEOPLE_TOOLS_FAILED);
+    await abortable(() => preloadFonts(project), signal);
+    await abortable(() => ensureLuts(project, library).catch(() => {}), signal);
+    if (!(await abortable(() => ensureCutout(project, { retry: true }), signal))) throw new Error(PEOPLE_TOOLS_FAILED);
 
     let audioAt = 0; // seconds of sound handed to the encoder
     let audioDone = !audioSource;
-    if (audioSource) audioGen = mixChunks(project, library, { end: duration, sampleRate, channels: 2, signal });
+    if (audioSource) audioGen = mixChunks(project, library, { end: duration, sampleRate, channels: 2, signal, onSkip: rejectSkippedAudio });
     const pumpAudio = async (untilSec) => {
       while (!audioDone && audioAt < untilSec) {
+        checkAbort(signal);
         const r = await audioGen.next();
+        checkAbort(signal);
         if (r.done) {
           audioDone = true;
           break;
@@ -742,8 +857,11 @@ async function exportVideo(project, library, s, duration, base, { onProgress, si
         const data = new Float32Array(frames * channels.length);
         channels.forEach((ch, c) => data.set(ch, c * frames));
         const sample = new AudioSample({ data, format: 'f32-planar', numberOfChannels: channels.length, sampleRate, timestamp: audioAt - audioLead });
-        await audioSource.add(sample);
-        sample.close();
+        try {
+          await audioSource.add(sample);
+        } finally {
+          sample.close();
+        }
         audioAt += frames / sampleRate;
       }
     };
@@ -752,11 +870,13 @@ async function exportVideo(project, library, s, duration, base, { onProgress, si
     let lastYield = performance.now();
     let lastReport = 0;
     for (let i = 0; i < total; i++) {
-      if (signal?.aborted) throw abortError();
+      checkAbort(signal);
       const t = frameTime(i, fps);
       // Keep sound about a second ahead so the muxer can interleave without buffering everything.
       await pumpAudio(t / US + 1);
+      checkAbort(signal);
       await renderer.render(t);
+      checkAbort(signal);
       await videoSource.add(i / fps, 1 / fps);
       const now = performance.now();
       if (onProgress && (now - lastReport > 100 || i === total - 1)) {
@@ -776,12 +896,16 @@ async function exportVideo(project, library, s, duration, base, { onProgress, si
       }
     }
     await pumpAudio(Infinity);
+    checkAbort(signal);
     videoSource.close();
     audioSource?.close();
     onProgress?.({ phase: 'finalizing', done: total, total, fraction: 1, elapsed: (performance.now() - started) / 1000, remaining: 0 });
+    checkAbort(signal);
     await output.finalize();
+    checkAbort(signal);
     const mimeType = container.mime;
     const blob = await sink.result(mimeType);
+    checkAbort(signal);
     const elapsed = (performance.now() - started) / 1000;
     return { kind: 'video', blob, release: () => sink.discard(), fileName: `${base}.${container.ext}`, mimeType, width, height, frames: total, duration, elapsed, fps: total / elapsed, codec: s.codec, audioCodec, bitrate, hardware: hw };
   } catch (err) {
@@ -806,42 +930,65 @@ async function exportAudio(project, library, s, duration, base, { onProgress, si
   };
   let sink = null;
   const result = (blob) => {
+    checkAbort(signal);
     const elapsed = (performance.now() - started) / 1000;
     return { kind: 'audio', blob, release: () => sink?.discard(), fileName: `${base}.${f.ext}`, mimeType: f.mime, frames: 0, duration, elapsed };
   };
   if (!f.codec) {
+    // A longer file's sizes would overflow the header and players would cut it short.
+    if (duration > WAV_MAX_US) throw new Error(WAV_TOO_LONG);
     const totalFrames = Math.round((duration * sampleRate) / US);
-    const parts = [wavHeader(totalFrames, channels, sampleRate)];
-    for await (const chunk of mixChunks(project, library, { end: duration, sampleRate, channels, signal, onProgress: report })) {
-      parts.push(pcm16(chunk.channels));
-      await yieldToEventLoop();
+    sink = await openTarget(44 + totalFrames * channels * 2, forceTarget, { raw: true });
+    try {
+      checkAbort(signal);
+      await sink.write(wavHeader(totalFrames, channels, sampleRate));
+      for await (const chunk of mixChunks(project, library, { end: duration, sampleRate, channels, signal, onProgress: report, onSkip: rejectSkippedAudio })) {
+        checkAbort(signal);
+        await sink.write(pcm16(chunk.channels));
+        await yieldToEventLoop();
+      }
+      checkAbort(signal);
+      await sink.finish();
+      checkAbort(signal);
+      return result(await sink.result(f.mime));
+    } catch (err) {
+      await sink.discard();
+      throw err;
     }
-    return result(new Blob(parts, { type: f.mime }));
   }
   if (!(await canEncodeAudio(f.codec, { numberOfChannels: channels, sampleRate }).catch(() => false))) {
     throw new Error(`This browser cannot encode ${f.label} audio (not supported). Choose WAV instead.`);
   }
-  sink = await openTarget(0, forceTarget);
+  checkAbort(signal);
+  const estimated = estimateSize({ ...s, video: false, audio: true }, duration);
+  sink = await openTarget(estimated, forceTarget);
   const format = s.audioFormat === 'm4a' ? new Mp4OutputFormat({ fastStart: sink.kind === 'file' ? false : 'in-memory' }) : s.audioFormat === 'ogg' ? new OggOutputFormat() : new FlacOutputFormat();
   const output = new Output({ format, target: sink.target });
   try {
+    checkAbort(signal);
     const source = new AudioSampleSource({ codec: f.codec, quality: new Quality({ bitrate: AUDIO_BITRATE[f.codec] || 192_000 }) });
     output.addAudioTrack(source);
     output.setMetadataTags({ title: s.name || project.name, date: new Date() });
     await output.start();
     let at = 0;
     const lead = await encoderDelay(f.codec, { sampleRate, numberOfChannels: channels });
-    for await (const chunk of mixChunks(project, library, { end: duration, sampleRate, channels, signal, onProgress: report })) {
+    for await (const chunk of mixChunks(project, library, { end: duration, sampleRate, channels, signal, onProgress: report, onSkip: rejectSkippedAudio })) {
+      checkAbort(signal);
       const data = new Float32Array(chunk.frames * channels);
       chunk.channels.forEach((ch, c) => data.set(ch, c * chunk.frames));
       const sample = new AudioSample({ data, format: 'f32-planar', numberOfChannels: channels, sampleRate, timestamp: at - lead });
-      await source.add(sample);
-      sample.close();
+      try {
+        await source.add(sample);
+      } finally {
+        sample.close();
+      }
       at += chunk.frames / sampleRate;
       await yieldToEventLoop();
     }
     source.close();
+    checkAbort(signal);
     await output.finalize();
+    checkAbort(signal);
     return result(await sink.result(f.mime));
   } catch (err) {
     if (output.state !== 'finalized' && output.state !== 'canceled') await output.cancel().catch(() => {});
@@ -856,19 +1003,30 @@ async function exportAudio(project, library, s, duration, base, { onProgress, si
  * reused, so read it before asking for the next frame.
  */
 export async function* renderFrames(project, library, { width, height, fps, start = 0, end, signal } = {}) {
+  checkAbort(signal);
   const snap = structuredClone(project);
   const stop = end ?? projectDuration(snap);
   const total = Math.max(1, frameCount(stop - start, fps));
   // Imported .cube LUTs, as the video export and stills load them.
-  await ensureLuts(snap, library).catch(() => {});
-  const r = new FrameRenderer(snap, library, even(width), even(height));
+  await abortable(() => ensureLuts(snap, library).catch(() => {}), signal);
+  checkAbort(signal);
+  const r = new FrameRenderer(snap, library, even(width), even(height), { signal });
   try {
-    await preloadFonts(snap);
-    if (!(await ensureCutout(snap, { retry: true }))) throw new Error(PEOPLE_TOOLS_FAILED);
+    await abortable(() => preloadFonts(snap), signal);
+    if (!(await abortable(() => ensureCutout(snap, { retry: true }), signal))) throw new Error(PEOPLE_TOOLS_FAILED);
+    let lastYield = performance.now();
     for (let i = 0; i < total; i++) {
-      if (signal?.aborted) throw abortError();
+      checkAbort(signal);
       await r.render(Math.min(stop - 1, start + Math.round((i * US) / fps)));
+      checkAbort(signal);
       yield { canvas: r.canvas, index: i, total };
+      // Include the consumer's GIF encoding work in the frame budget. Cached
+      // media can otherwise keep this entire loop in the microtask queue.
+      if (performance.now() - lastYield > 12) {
+        await yieldToEventLoop();
+        lastYield = performance.now();
+      }
+      checkAbort(signal);
     }
   } finally {
     await r.dispose();

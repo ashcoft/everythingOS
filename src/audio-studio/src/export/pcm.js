@@ -12,8 +12,14 @@ import { ByteSink, ascii, concatBytes } from './sink.js';
 import { Quantizer } from '../audio/quantize.js';
 import { buildCue } from '../audio/wav.js';
 import { writeExtended } from '../audio/aiff.js';
-import { riffInfoChunk, bextChunk, cartChunk, aiffMetaChunks, concatChunks, hasXmpOnly } from '../audio/meta.js';
+import { riffInfoChunk, bextChunk, cartChunk, aiffMetaChunks, concatChunks, hasXmpOnly, withIxmlChunk } from '../audio/meta.js';
 import { wavXmpChunk } from '../audio/xmp.js';
+
+function u32le(v) {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, v, true);
+  return b;
+}
 
 const SUBFORMAT_TAIL = [0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71];
 
@@ -57,16 +63,23 @@ function packPcm(planar, n, { bitDepth, float, little, quantizer, unsigned8 }) {
 }
 
 export class WavWriter {
-  constructor({ sampleRate, channels, bitDepth = 16, dither = 'triangular', frames, markers = [], meta = {} }) {
+  constructor({ sampleRate, channels, bitDepth = 16, float = bitDepth === 32, dither = 'triangular', frames, markers = [], meta = {}, chunks = [] }) {
     this.nch = channels;
     this.bitDepth = bitDepth;
-    this.float = bitDepth === 32;
+    this.float = bitDepth === 32 && float;
     this.quantizer = this.float ? null : new Quantizer(bitDepth, channels, dither);
     const bytes = bitDepth / 8;
     this.dataSize = frames * channels * bytes;
     this.sink = new ByteSink();
-    // LIST/INFO, bext, cart and XMP (_PMX) chunks, all before the audio data.
-    const info = concatChunks([bextChunk(meta), riffInfoChunk(meta), cartChunk(meta), hasXmpOnly(meta) ? wavXmpChunk(meta) : null]);
+    // LIST/INFO, bext, cart and XMP (_PMX) chunks, then chunks kept from the opened file
+    // (iXML...), all before the audio data.
+    // The iXML chunk carries the editable scene, take... fields (merged into the file's own iXML).
+    const kept = withIxmlChunk(chunks, meta).map(({ id, bytes: b }) => {
+      return concatBytes([ascii(id), u32le(b.length), b, new Uint8Array(b.length & 1)]);
+    });
+    const xmp = hasXmpOnly(meta) ? wavXmpChunk(meta) : null;
+    const tags = [bextChunk(meta), riffInfoChunk(meta), cartChunk(meta), xmp];
+    const info = concatChunks([...tags, ...kept]);
     const cue = markers.length ? new Uint8Array(buildCue(markers.map((m) => ({ ...m, start: Math.min(m.start, frames), duration: Math.max(0, Math.min(m.duration || 0, frames - m.start)) })))) : null;
     this.tail = cue;
     const extensible = channels > 2;
@@ -102,7 +115,8 @@ export class WavWriter {
     if (extensible) {
       dv.setUint16(o + 24, 22, true);
       dv.setUint16(o + 26, bitDepth, true);
-      dv.setUint32(o + 28, channels >= 32 ? 0 : (2 ** channels - 1) >>> 0, true);
+      // Speaker positions for surround layouts up to 7.1; more channels are unassigned.
+      dv.setUint32(o + 28, channels > 8 ? 0 : 2 ** channels - 1, true);
       dv.setUint16(o + 32, tag, true);
       head.set(SUBFORMAT_TAIL, o + 34);
     }
@@ -135,8 +149,22 @@ function chunk(id, body) {
   return concatBytes([head, body, new Uint8Array(body.length & 1)]);
 }
 
+const utf8 = new TextEncoder();
+
+/**
+ * Pascal string: a count byte, then the text, padded to an even length. Text that fits
+ * Latin-1 is written one byte per character; other text as UTF-8 (which parseAiff reads),
+ * cut to 255 bytes on a character boundary, rather than turning every such character into "?".
+ */
 function pstring(text) {
-  const t = Uint8Array.from(String(text).slice(0, 255), (c) => (c.charCodeAt(0) < 256 ? c.charCodeAt(0) : 63));
+  const s = String(text);
+  const latin1 = /^[\x00-\xff]*$/.test(s);
+  let t = latin1 ? Uint8Array.from(s.slice(0, 255), (c) => c.charCodeAt(0)) : utf8.encode(s);
+  if (t.length > 255) {
+    let n = 255;
+    while (n > 0 && (t[n] & 0xc0) === 0x80) n--;
+    t = t.subarray(0, n);
+  }
   const out = new Uint8Array(1 + t.length + ((t.length + 1) & 1));
   out[0] = t.length;
   out.set(t, 1);
@@ -144,10 +172,10 @@ function pstring(text) {
 }
 
 export class AiffWriter {
-  constructor({ sampleRate, channels, bitDepth = 16, dither = 'triangular', frames, markers = [], meta = {} }) {
+  constructor({ sampleRate, channels, bitDepth = 16, float = bitDepth === 32, dither = 'triangular', frames, markers = [], meta = {} }) {
     this.nch = channels;
     this.bitDepth = bitDepth;
-    this.float = bitDepth === 32;
+    this.float = bitDepth === 32 && float;
     this.quantizer = this.float ? null : new Quantizer(bitDepth, channels, dither);
     const bytes = bitDepth / 8;
     this.dataSize = frames * channels * bytes;

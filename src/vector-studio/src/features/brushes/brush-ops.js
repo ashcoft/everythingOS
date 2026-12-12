@@ -3,7 +3,7 @@
  * change is one undo step.
  */
 import { UserError } from '../../lib/errors.js';
-import { docBrushes, setDocBrushes, brushById, brushUsers, copyBrush, uniqueBrushName } from './brush-model.js';
+import { docBrushes, setDocBrushes, brushById, brushUsers, copyBrush, uniqueBrushName, nodeBrushIds } from './brush-model.js';
 import { expandLive } from '../../model/live.js';
 import { targetedItem, setItemAttrs } from '../paint/appearance-ops.js';
 import { stackItems } from '../../model/appearance.js';
@@ -141,6 +141,12 @@ export function deleteBrushes(doc, ids, inUse = 'remove') {
   doc.transact(ids.length > 1 ? 'Delete Brushes' : 'Delete Brush', () => {
     for (const id of ids) {
       for (const user of brushUsers(doc, id)) {
+        // Extra strokes (Appearance panel) go back to plain strokes.
+        const n = doc.get(user);
+        if (n.appearance?.some((it) => it?.type === 'stroke' && !it.base && it.brush?.id === id)) {
+          doc.update(user, { appearance: n.appearance.map((it) => (it?.type === 'stroke' && !it.base && it.brush?.id === id ? { ...it, brush: undefined, brushPressure: undefined } : it)) });
+        }
+        if (doc.get(user).brush?.id !== id) continue;
         if (inUse === 'expand') expandLive(doc, user);
         else doc.update(user, { brush: undefined, brushPressure: undefined });
       }
@@ -153,10 +159,38 @@ export function deleteBrushes(doc, ids, inUse = 'remove') {
 export function unusedBrushIds(doc) {
   const used = new Set();
   doc.walk((n) => {
-    if (n.brush?.id) used.add(n.brush.id);
+    for (const id of nodeBrushIds(n)) used.add(id);
     return true;
   });
   return docBrushes(doc).filter((b) => !used.has(b.id)).map((b) => b.id);
+}
+
+/** Visible, unlocked paths and compound paths painted with a brush (of brush `type` when given). */
+function brushStrokes(doc, type = null, first = false) {
+  const out = [];
+  doc.walk((n) => {
+    if (first && out.length) return false;
+    if (n.hidden || n.locked) return false;
+    if ((n.type === 'path' || n.type === 'compound') && n.brush?.id && (!type || brushById(doc, n.brush.id)?.type === type)) out.push(n.id);
+    return n.type !== 'compound';
+  });
+  return out;
+}
+
+const strokeKinds = new WeakMap();
+
+/**
+ * Whether Select > Object > Brush Strokes and Bristle Brush Strokes would
+ * find anything, worked out once per document state (menus ask on every open).
+ */
+export function brushStrokeKinds(doc) {
+  const c = strokeKinds.get(doc);
+  if (c && c.version === doc.nodes.version) return c;
+  const any = brushStrokes(doc, null, true).length > 0;
+  const bristle = any && brushStrokes(doc, 'bristle', true).length > 0;
+  const kinds = { version: doc.nodes.version, any, bristle };
+  strokeKinds.set(doc, kinds);
+  return kinds;
 }
 
 /**
@@ -164,13 +198,7 @@ export function unusedBrushIds(doc) {
  * a brush; with `type` ('bristle'), only strokes of brushes of that type.
  */
 export function selectBrushStrokes(editor, type = null) {
-  const out = [];
-  const doc = editor.doc;
-  editor.doc.walk((n) => {
-    if (n.hidden || n.locked) return false;
-    if ((n.type === 'path' || n.type === 'compound') && n.brush?.id && (!type || brushById(doc, n.brush.id)?.type === type)) out.push(n.id);
-    return n.type !== 'compound';
-  });
+  const out = brushStrokes(editor.doc, type);
   if (!out.length) throw new UserError(type === 'bristle' ? 'No objects use a bristle brush.' : 'No objects use a brush.');
   editor.select(out);
   return out.length;
@@ -193,7 +221,7 @@ export function moveBrush(doc, id, toIndex) {
 export const brushClipboardHook = {
   copy(doc, ids, data) {
     const used = new Set();
-    for (const item of data.items || []) for (const n of item.nodes || []) if (n.brush?.id) used.add(n.brush.id);
+    for (const item of data.items || []) for (const n of item.nodes || []) for (const id of nodeBrushIds(n)) used.add(id);
     data.brushes = [...used].map((id) => brushById(doc, id)).filter(Boolean);
   },
   paste(doc, data) {

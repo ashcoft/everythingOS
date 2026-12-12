@@ -10,7 +10,7 @@ import { selectionBounds } from '../../model/geometry.js';
 import { svgToDocumentAsync, svgToNodes, svgToNodesAsync } from './svg-import.js';
 import { withProgress } from './progress.js';
 import { editorSVG, exportSVG } from './svg-export.js';
-import { writePDF } from './pdf.js';
+import { writePDF, textBeyondStandardFonts } from './pdf.js';
 import { rasterExport, renderRegion } from './raster.js';
 import { collectTextOutlines, normalizeTextOutlines } from './outlines.js';
 import { imageNodeData, reportWarnings, placeFile, placeSVG, placeText } from './place.js';
@@ -27,8 +27,8 @@ export { placeFile, placeSVG, placeText, imageNodeData, reportWarnings, svgToNod
  */
 export async function importSvgDocument(app, text, { name } = {}) {
   const docName = name ? String(name).replace(/\.svgz?$/i, '') : 'Untitled';
-  const doc = await withProgress(app, 'Importing SVG', (onProgress) => svgToDocumentAsync(text, { name: docName, onProgress }));
-  if (doc.importWarnings?.length) setTimeout(() => reportWarnings(app, doc.importWarnings), 300);
+  const doc = await withProgress(app, 'Importing SVG', (onProgress, signal) => svgToDocumentAsync(text, { name: docName, onProgress, signal }), { cancelable: true });
+  if (doc?.importWarnings?.length) setTimeout(() => reportWarnings(app, doc.importWarnings), 300);
   return doc;
 }
 
@@ -60,7 +60,7 @@ export async function svg(app, editor, opts = {}) {
   let o = opts;
   if (opts.textMode === 'outlines' && !opts.outlines) {
     o = syncOutlines(app, editor, opts);
-    if (!o.outlines?.size) o = { ...opts, outlines: await collectTextOutlines(app, editor.doc, editor.doc.root.children) };
+    if (!o.outlines?.size) o = { ...opts, outlines: await collectTextOutlines(app, editor.doc, editor.doc.root.children, { images: true }) };
   }
   return editorSVG(editor, o);
 }
@@ -83,8 +83,22 @@ export async function pdf(app, editor, opts = {}) {
     rects = idx.map((i) => doc.artboards[i]).filter(Boolean);
   }
   const wantOutlines = opts.textOutlines !== false && Boolean(app.textOutlines);
-  const outlines = wantOutlines ? await collectTextOutlines(app, doc, ids || doc.root.children) : null;
+  // The standard fonts have only Western characters: type with others is outlined anyway.
+  const roots = ids || doc.root.children;
+  const pick = wantOutlines ? roots : app.textOutlines ? textBeyondStandardFonts(doc, roots) : [];
+  const outlines = pick.length ? await collectTextOutlines(app, doc, pick, { images: true }) : null;
   const { bytes } = await writePDF(doc, rects, { bleed: opts.bleed || 0, ids, outlines, outlinesWanted: wantOutlines, title: opts.title || doc.name, background: opts.background });
+  return bytes;
+}
+
+/**
+ * A document's .ai file: every artboard as a PDF page (type as outlines, so
+ * it looks the same everywhere; layers as PDF layers) around the document
+ * data, which opening the file here reads back (files/container.js).
+ */
+export async function documentFile(app, doc, data) {
+  const outlines = app.textOutlines ? await collectTextOutlines(app, doc, doc.root.children, { images: true, quiet: true }) : null;
+  const { bytes } = await writePDF(doc, doc.artboards, { outlines, outlinesWanted: Boolean(app.textOutlines), title: doc.name, layers: true, document: data });
   return bytes;
 }
 
@@ -120,7 +134,8 @@ export function clipboardSVG(data, mark) {
 /** Open an SVG file as a new document (used when the files module is not installed). */
 export async function openSVGFile(app, file) {
   const text = await file.text();
-  const doc = await withProgress(app, 'Importing SVG', (onProgress) => svgToDocumentAsync(text, { name: String(file.name || 'Untitled').replace(/\.svgz?$/i, ''), onProgress }));
+  const doc = await withProgress(app, 'Importing SVG', (onProgress, signal) => svgToDocumentAsync(text, { name: String(file.name || 'Untitled').replace(/\.svgz?$/i, ''), onProgress, signal }), { cancelable: true });
+  if (!doc) return null;
   app.addDocument(doc, { file: null });
   reportWarnings(app, doc.importWarnings);
   return doc;

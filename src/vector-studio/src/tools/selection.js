@@ -4,10 +4,10 @@
  * double-click a group or a single object to isolate it.
  */
 import { Tool, tol, fmt, constrainAngle } from './tool.js';
-import { hitTest, marqueeHits } from '../render/hit.js';
+import { hitTest, marqueeHits, pointInPolygon } from '../render/hit.js';
 import { boxHandles } from '../render/overlay.js';
 import { TransformSession } from './transform-session.js';
-import { buildSnapIndex, snapBox } from './snap.js';
+import { buildSnapIndex, snapBox, snapPoint } from './snap.js';
 import { rotate, scale, translate } from '../lib/matrix.js';
 import { frameToDoc, docToFrame, frameMatrix } from '../model/geometry.js';
 import { widgetAt } from './widgets.js';
@@ -196,6 +196,7 @@ export class SelectionTool extends Tool {
     const editor = this.editor;
     const opp = OPPOSITE[handle];
     const h = boxHandles(editor, b);
+    const session = new TransformSession(editor, 'Scale');
     this.drag = {
       kind: 'scale',
       handle,
@@ -203,7 +204,9 @@ export class SelectionTool extends Tool {
       origin: { x: h[opp].fx, y: h[opp].fy },
       center: { x: b.x + b.w / 2, y: b.y + b.h / 2 },
       start: { x: h[handle].fx, y: h[handle].fy },
-      session: new TransformSession(editor, 'Scale'),
+      session,
+      // An upright box's handle snaps like a drawn point (grid, pixels, alignment guides, ruler guides).
+      snap: b.angle ? null : buildSnapIndex(editor, new Set(session.ids)),
     };
   }
 
@@ -265,8 +268,16 @@ export class SelectionTool extends Tool {
       let sy = 1;
       const fx = handle.includes('e') || handle.includes('w');
       const fy = handle.includes('n') || handle.includes('s');
+      let { x, y } = e;
+      if (d.snap) {
+        const s = snapPoint(editor, x, y, d.snap);
+        ({ x, y } = s);
+        // A side handle moves along one axis: only guides across that axis apply.
+        const lines = s.lines.filter((l) => (fx && fy) || (fx ? l.x1 === l.x2 : l.y1 === l.y2));
+        editor.alignmentGuides = { lines, labels: s.labels };
+      }
       // Pointer in the box's frame, so a turned box scales along its own axes.
-      const p = docToFrame(b, e.x, e.y);
+      const p = docToFrame(b, x, y);
       const w0 = d.start.x - origin.x;
       const h0 = d.start.y - origin.y;
       if (fx && Math.abs(w0) > 1e-9) sx = (p.x - origin.x) / w0;
@@ -310,9 +321,9 @@ export class SelectionTool extends Tool {
       return;
     }
     if (d.kind === 'marquee') {
-      const r = rectFrom(d);
-      if (r.w * editor.view.zoom > 2 || r.h * editor.view.zoom > 2) {
-        const hits = marqueeHits(editor.doc, r).filter((n) => editor.inIsolation(n.id));
+      const { r, screen, opts } = marqueeRegion(editor, d);
+      if (screen.w > 2 || screen.h > 2) {
+        const hits = marqueeHits(editor.doc, r, opts).filter((n) => editor.inIsolation(n.id));
         const targets = [...new Set(hits.map((n) => editor.selectionTarget(n.id).id))];
         // Shift-marquee toggles: unselected objects join the selection, selected ones leave it.
         editor.select(targets, d.add ? { toggle: true } : {});
@@ -415,3 +426,27 @@ export function rectFrom(d) {
   return { x: Math.min(d.x0, d.x), y: Math.min(d.y0, d.y), w: Math.abs(d.x - d.x0), h: Math.abs(d.y - d.y0) };
 }
 
+/**
+ * The document region a marquee from (x0, y0) to (x, y) covers. The marquee is
+ * drawn upright on screen, so in a rotated view it covers a turned square in
+ * the document: `quad` (four points, null in an upright view), `r` its bounds
+ * (the rect itself when upright), `inside(x, y)` a point test, and `opts` to
+ * pass to marqueeHits. `screen` is its size in CSS pixels.
+ */
+export function marqueeRegion(editor, d) {
+  const view = editor.view;
+  const a = view.toScreen(d.x0, d.y0);
+  const b = view.toScreen(d.x, d.y);
+  const screen = { w: Math.abs(b.x - a.x), h: Math.abs(b.y - a.y) };
+  if (!(view.rotation % 360)) {
+    const r = rectFrom(d);
+    return { r, quad: null, screen, opts: {}, inside: (x, y) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h };
+  }
+  const quad = [view.toDoc(a.x, a.y), view.toDoc(b.x, a.y), view.toDoc(b.x, b.y), view.toDoc(a.x, b.y)];
+  const xs = quad.map((p) => p.x);
+  const ys = quad.map((p) => p.y);
+  const x = Math.min(...xs);
+  const y = Math.min(...ys);
+  const r = { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y };
+  return { r, quad, screen, opts: { quad }, inside: (px, py) => pointInPolygon(px, py, quad) };
+}

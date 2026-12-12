@@ -3,7 +3,7 @@ import { JSDOM } from 'jsdom';
 import { unzipSync, zipSync, strToU8, strFromU8 } from 'fflate';
 import { readFileSync } from 'node:fs';
 import { DocxPackage, createDocx, WRITING_STYLES } from '../src/engine/docx.js';
-import { TextDocument, paragraph, paragraphText } from '../src/engine/model.js';
+import { TextDocument, paragraph, paragraphText, locate } from '../src/engine/model.js';
 import { tableCells, verticalMerges, rowGrid, documentBlocks } from '../src/engine/tables.js';
 import * as T from '../src/engine/table-editing.js';
 import { insertQuickTable } from '../src/engine/quick-tables.js';
@@ -65,6 +65,27 @@ describe('cell blocks', () => {
     doc.select(start, end);
     const b = T.selectionBlock(doc);
     expect([b.top, b.bottom, b.left, b.right]).toEqual([0, 2, 0, 2]);
+  });
+
+  it('takes a selection ending at the start of another cell\'s text as reaching that cell, and one ending after its own cell\'s text as not', () => {
+    const { doc } = tableDocument();
+    const rect = () => { const b = T.selectionBlock(doc); return [b.top, b.bottom, b.left, b.right]; };
+    // Shift+Down from the start of b1 ends at the start of c1: the cells b1 and c1, not b1 to c0 in reading order.
+    doc.select(doc.text.indexOf('b1'), doc.text.indexOf('c1'));
+    expect(rect()).toEqual([1, 2, 1, 2]);
+    expect(T.selectionEndCells(doc)).toEqual([cellAt(doc, 1, 1).id, cellAt(doc, 2, 1).id]);
+    // Shift+Up from the start of c1, and Shift+Down from the start of the first cell.
+    doc.select(doc.text.indexOf('c1'), doc.text.indexOf('b1'));
+    expect(rect()).toEqual([1, 2, 1, 2]);
+    doc.select(doc.text.indexOf('a0'), doc.text.indexOf('b0'));
+    expect(rect()).toEqual([0, 1, 0, 1]);
+    // A cell's text selected with its mark stays in that cell.
+    doc.select(doc.text.indexOf('a1'), doc.text.indexOf('a2'));
+    expect(rect()).toEqual([0, 0, 1, 2]);
+    expect(T.selectionEndCells(doc)).toEqual([cellAt(doc, 0, 1).id, cellAt(doc, 0, 1).id]);
+    // A selection out of the last row to the start of the paragraph after the table ends in that row.
+    doc.select(doc.text.indexOf('c0'), doc.text.length);
+    expect(rect()).toEqual([2, 2, 0, 3]);
   });
 });
 
@@ -163,11 +184,37 @@ describe('with Track Changes on', () => {
     refuses('Delete Columns', doc => { at(doc, 1, 1); T.deleteColumns(doc); });
     refuses('Delete Table', doc => { at(doc, 1, 1); T.deleteTable(doc); });
     refuses('Delete Cells', doc => { at(doc, 1, 1); T.deleteCells(doc, { shift: 'left' }); });
+    // Delete Cells → Delete entire row / column names what it would delete.
+    refuses('Delete Cells, entire row', doc => { at(doc, 1, 1); expect(() => T.deleteCells(doc, { shift: 'row' })).toThrow('Deleting table rows cannot be tracked yet.'); T.deleteCells(doc, { shift: 'row' }); });
+    refuses('Delete Cells, entire column', doc => { at(doc, 1, 1); expect(() => T.deleteCells(doc, { shift: 'column' })).toThrow('Deleting table columns cannot be tracked yet.'); T.deleteCells(doc, { shift: 'column' }); });
     refuses('Merge Cells', doc => { block(doc, 0, 0, 1, 2); T.mergeBlock(doc); });
     refuses('Sort', doc => { at(doc, 0, 0); T.sortTable(doc, { keys: [{ column: 0, type: 'text', descending: true }] }); });
     refuses('Convert to Text', doc => { at(doc, 0, 0); T.convertTableToText(doc, { separator: 'tab' }); });
     refuses('Eraser', doc => { const t = doc.tables[0]; T.eraseLine(doc, { tableId: t.id, cellIds: [t.rows[0].cells[0].id, t.rows[0].cells[1].id] }); });
     refuses('Delete row (Table actions)', doc => { at(doc, 1, 1); doc.deleteTablePart('row'); });
+  });
+  it('refuses the commands that would move table text untracked', () => {
+    refuses('Insert Cells, shift down', doc => { at(doc, 0, 0); T.insertCells(doc, { shift: 'down' }); });
+    refuses('Insert Cells, shift right', doc => { at(doc, 0, 0); T.insertCells(doc, { shift: 'right' }); });
+    // Dragging the table's move handle above the paragraph before it.
+    const { doc } = tableDocument(2, 2, ['Before']), text = doc.text;
+    doc.trackChanges = true;
+    expect(() => T.moveTable(doc, doc.tables[0].id, doc.paragraphs[0].id)).toThrow('Moving a table cannot be tracked yet. Turn off Track Changes to do this.');
+    expect(doc.text).toBe(text);
+    // Inserting whole rows and columns moves nothing and still works.
+    at(doc, 0, 0); expect(T.insertCells(doc, { shift: 'row' })).toBe(true);
+  });
+  // Split Table moves the lower rows into a new table after an untracked paragraph (in the first row: a
+  // paragraph before the table), which a reviewer would never see; it refuses like Move Table.
+  it('refuses Split Table from any row, and Ctrl+Enter in a table once with its own message', () => {
+    for (const row of [0, 1]) {
+      refuses(`Split Table at row ${row}`, doc => { at(doc, row, 0); T.splitTable(doc); });
+      const doc = tracked(); at(doc, row, 0);
+      expect(() => T.splitTable(doc)).toThrow('Splitting a table cannot be tracked yet. Turn off Track Changes to do this.');
+      expect(doc.paragraphs.filter(p => !p.cellId)).toHaveLength(1); expect(doc.tables).toHaveLength(1);
+      expect(() => T.insertTablePageBreak(doc)).toThrow('Breaking a table across pages cannot be tracked yet. Turn off Track Changes to do this.');
+      expect(doc.tables).toHaveLength(1);
+    }
   });
   it('still records the Delete key on cells, and allows commands that remove nothing', () => {
     const doc = tracked();
@@ -243,6 +290,20 @@ describe('cells', () => {
     expect(shape(doc)).toEqual(['a0/a1/b0/b1  a2', '  b2', 'c0 c1 c2']);
     valid(doc);
   });
+
+  it('splits a cell the file gave no width into rows and still saves', async () => {
+    // Cells without w:tcW (§17.4.72: their width is automatic) split into rows used to have an empty width written.
+    const parts = unzipSync(readFileSync('public/fixtures/table-headers.docx'));
+    parts['word/document.xml'] = strToU8(strFromU8(parts['word/document.xml']).replace(/<w:tcW [^>]*\/>/g, ''));
+    const pkg = await DocxPackage.open(zipSync(parts)), doc = open(pkg);
+    expect(cellAt(doc, 1, 1).width).toBeUndefined();
+    const rows = doc.tables.at(-1).rows.length;
+    at(doc, 1, 1); expect(T.splitCells(doc, { rows: 2, columns: 1 })).toBe(true);
+    expect(doc.tables.at(-1).rows).toHaveLength(rows + 1);
+    const { reopened, xml } = await roundTrip(pkg, doc);
+    expect(shape(reopened, reopened.tables.at(-1))).toEqual(shape(doc));
+    expect(xml).not.toMatch(/<w:tcW(?![^>]*w:type)/);
+  });
 });
 
 describe('inserting a table', () => {
@@ -277,6 +338,34 @@ describe('inserting a table', () => {
     after.select(after.text.length); after.insertTable(1, 1, 9000);
     expect(blocks(after)).toEqual(['table', '', 'table', '']);
   });
+
+  it('makes it as wide as the text column in a section with columns, as Convert Text to Table does', async () => {
+    const twoColumns = { count: 2, space: 720, equalWidth: true, separator: false, entries: [] };
+    const { pkg, doc } = document(['Name\tQty', 'Pens\t2', 'After']);
+    doc.pageSettings = { ...doc.pageSettings, columns: twoColumns };
+    const page = doc.pageSettings, column = (page.width - page.left - page.right - 720) / 2;
+    const total = table => table.grid.reduce((a, b) => a + b, 0);
+    doc.select(doc.text.length); doc.insertTable(2, 3);
+    expect(total(doc.tables[0])).toBeLessThanOrEqual(column);
+    expect(total(doc.tables[0])).toBeGreaterThan(column - 20);
+    expect(doc.tables[0].width.value).toBe(total(doc.tables[0]));
+    doc.select(0, doc.text.indexOf('After') - 1); T.convertTextToTable(doc, { separator: 'tab' });
+    const converted = doc.tables.find(t => t.rows.length === 2 && t.grid.length === 2);
+    expect(total(converted)).toBeLessThanOrEqual(column);
+    expect(total(converted)).toBeGreaterThan(column - 20);
+    // Of unequal columns, the narrowest.
+    const narrow = document(['']).doc;
+    narrow.pageSettings = { ...narrow.pageSettings, columns: { count: 2, space: 360, equalWidth: false, separator: false, entries: [{ width: 2880, space: 360 }, { width: 6120, space: 0 }] } };
+    narrow.select(0); narrow.insertTable(1, 2);
+    expect(total(narrow.tables[0])).toBeLessThanOrEqual(2880);
+    expect(total(narrow.tables[0])).toBeGreaterThan(2860);
+    // One column: the whole writing width, as before.
+    const plain = document(['']).doc;
+    plain.select(0); plain.insertTable(1, 2);
+    expect(total(plain.tables[0])).toBeGreaterThan(plain.pageSettings.width - plain.pageSettings.left - plain.pageSettings.right - 20);
+    const { reopened } = await roundTrip(pkg, doc);
+    expect(total(reopened.tables[0])).toBe(total(doc.tables[0]));
+  });
 });
 
 describe('table commands', () => {
@@ -289,6 +378,36 @@ describe('table commands', () => {
     expect(documentBlocks(doc.paragraphs, doc.tables).map(b => b.type)).toEqual(['paragraph', 'table', 'paragraph', 'table', 'paragraph']);
     const { reopened } = await roundTrip(pkg, doc);
     expect(reopened.tables).toHaveLength(2);
+  });
+
+  it('Ctrl+Enter splits the table above the row with a page break between, keeping merges and the caret', async () => {
+    const { pkg, doc } = tableDocument(3, 2, ['Intro']);
+    // A merge down the first column crosses the cut; it ends above it, as Split Table leaves it.
+    block(doc, 0, 0, 2, 1); T.mergeBlock(doc);
+    const caret = doc.paragraphOffset(doc.paragraphs.findIndex(p => p.cellId === cellAt(doc, 1, 1).id)) + 1;
+    doc.select(caret);
+    expect(T.insertTablePageBreak(doc)).toBe(true);
+    expect(doc.tables.map(t => shape(doc, t))).toEqual([['a0/b0/c0 a1'], ['^ b1', 'v c1']]);
+    expect(doc.paragraphs.filter(p => !p.cellId).map(paragraphText)).toEqual(['Intro', '\f', '']);
+    expect(paragraphText(doc.paragraphs[doc.locate(doc.selection.focus).index])).toBe('b1');
+    expect(doc.locate(doc.selection.focus).offset).toBe(1);
+    const { reopened } = await roundTrip(pkg, doc);
+    expect(reopened.tables).toHaveLength(2);
+    expect(reopened.paragraphs.filter(p => !p.cellId).map(paragraphText)).toEqual(['Intro', '\f', '']);
+    // Nested tables and Track Changes refuse, leaving the document as it was.
+    const tracked = tableDocument(2, 2).doc; at(tracked, 1, 0); tracked.trackChanges = true;
+    const before = tracked.snapshot();
+    expect(() => T.insertTablePageBreak(tracked)).toThrow(/cannot be tracked yet/);
+    expect(tracked.snapshot()).toEqual(before);
+    const outer = tableDocument(1, 1).doc, cell = outer.tables[0].rows[0].cells[0];
+    outer.selectCell(cell.id); outer.select(outer.selection.focus, outer.selection.focus + 2); outer.replace('x\ty'); outer.insertParagraph(); outer.replace('z\tw');
+    const start = outer.paragraphOffset(outer.paragraphs.findIndex(p => p.cellId === cell.id));
+    outer.select(start, start + 7); T.convertTextToTable(outer, { separator: 'tab', availableWidth: 8000 });
+    const nested = outer.tables.find(t => t.parentCellId === cell.id);
+    outer.selectCell(nested.rows[1].cells[0].id);
+    const unsplit = outer.snapshot();
+    expect(() => T.insertTablePageBreak(outer)).toThrow(/nested table/);
+    expect(outer.snapshot()).toEqual(unsplit);
   });
 
   it('sorts rows by number, text and date keys with a header row', () => {
@@ -379,6 +498,16 @@ describe('table commands', () => {
     valid(two);
   });
 
+  it('lets the rows of a new or converted table break across pages, as Word does, and saves no row keep', async () => {
+    const { pkg, doc } = tableDocument(2, 2);
+    expect(doc.tables[0].rows.map(row => !!row.cantSplit)).toEqual([false, false]);
+    expect((await roundTrip(pkg, doc)).xml).not.toContain('cantSplit');
+    const converted = open(createDocx([paragraph('a\tb'), paragraph('c\td'), paragraph('After')], undefined, undefined, undefined, [], {}, WRITING_STYLES));
+    converted.select(0, converted.text.indexOf('After') - 1);
+    T.convertTextToTable(converted, { separator: 'tab' });
+    expect(converted.tables[0].rows.map(row => !!row.cantSplit)).toEqual([false, false]);
+  });
+
   it('converts text to a table and back', async () => {
     const pkg = createDocx([paragraph('Name\tQty'), paragraph('Pens\t2'), paragraph('Ink\t1\textra'), paragraph('After')], undefined, undefined, undefined, [], {}, WRITING_STYLES);
     const doc = open(pkg);
@@ -454,6 +583,22 @@ describe('table commands', () => {
     expect(doc.tables[0].width).toEqual({ type: 'pct', value: 5000 });
   });
 
+  it('AutoFit to window gives each column its share of the table in percent, and merges keep the shares', async () => {
+    const { pkg, doc } = tableDocument(2, 3);
+    T.autofitTable(doc, 'window', { widths: [2000, 4000, 4000] });
+    const table = doc.tables[0];
+    expect(table.rows[0].cells.map(cell => cell.width)).toEqual([{ type: 'pct', value: 1000 }, { type: 'pct', value: 2000 }, { type: 'pct', value: 2000 }]);
+    const { xml, reopened } = await roundTrip(pkg, doc);
+    expect(xml).toContain('<w:tcW w:type="pct" w:w="1000"/>');
+    expect(reopened.tables[0].rows[1].cells.map(cell => cell.width.value)).toEqual([1000, 2000, 2000]);
+    block(doc, 0, 1, 0, 3); T.mergeBlock(doc);
+    expect(table.rows[0].cells.map(cell => cell.width)).toEqual([{ type: 'pct', value: 1000 }, { type: 'pct', value: 4000 }]);
+    // Deleting a column shares the window among the columns left.
+    at(doc, 1, 0); T.deleteColumns(doc);
+    expect(table.rows[1].cells.map(cell => cell.width.value)).toEqual([2500, 2500]);
+    valid(doc);
+  });
+
   it('sets text direction, alignment, wrap and preferred cell width and saves them', async () => {
     const { pkg, doc } = tableDocument();
     block(doc, 0, 0, 0, 2);
@@ -486,6 +631,60 @@ describe('table commands', () => {
     expect(border(1, 2, 'bottom')).toMatchObject({ style: 'double' });
     const { reopened } = await roundTrip(pkg, doc);
     expect(cellAt(reopened, 2, 2).borders.top).toMatchObject({ style: 'double', size: 12, color: 'C00000' });
+  });
+
+  it('borders a whole long table walking its rows a few times, not again for every edge', () => {
+    // Outside Borders on a whole 500-row table took most of a second: each outside edge read the whole table again.
+    const { doc } = tableDocument(40, 4), table = doc.tables[0];
+    let walks = 0;
+    doc.checkpoint = () => {};
+    table.rows.forEach = function (...args) { walks++; return Array.prototype.forEach.apply(this, args); };
+    block(doc, 0, 0, 39, 4);
+    expect(T.applyBorderPreset(doc, 'outside', { style: 'single', size: 8, color: 'FF0000' })).toBe(true);
+    delete table.rows.forEach;
+    expect(walks).toBeLessThan(12);
+    expect(cellAt(doc, 39, 3).borders).toMatchObject({ bottom: { color: 'FF0000' }, right: { color: 'FF0000' } });
+    expect(cellAt(doc, 20, 1).borders?.top).toBeUndefined();
+  });
+
+  it('formats an empty last cell of selected rows, and a cell\'s empty last paragraph, with the others', () => {
+    // A text range that ends at the start of a paragraph leaves that paragraph out; a block of cells runs to its end.
+    const { doc } = tableDocument(2, 2), table = doc.tables[0];
+    doc.selectCell(cellAt(doc, 1, 1).id); doc.select(doc.range[0], doc.range[0] + 2); doc.replace('');
+    block(doc, 0, 0, 1, 2);
+    expect(doc.setParagraphFormat({ alignment: 'center' })).toBe(true);
+    const alignments = () => doc.paragraphs.filter(p => p.cellId).map(p => p.format?.alignment);
+    expect(alignments()).toEqual(['center', 'center', 'center', 'center']);
+    // A cell whose text ends in an empty paragraph: Align Right reaches that paragraph too.
+    doc.selectCell(cellAt(doc, 0, 1).id); doc.select(doc.range[0] + 2); doc.insertParagraph();
+    doc.selectCell(cellAt(doc, 0, 1).id);
+    expect(T.setCellAlignment(doc, { horizontal: 'right' })).toBe(true);
+    expect(doc.paragraphs.filter(p => p.cellId === cellAt(doc, 0, 1).id).map(p => [paragraphText(p), p.format?.alignment])).toEqual([['a1', 'right'], ['', 'right']]);
+    expect(table.rows).toHaveLength(2);
+  });
+
+  it('aligns the cells of whole selected rows in one change, not one pass over the document per cell', () => {
+    // Select Table and Align Center on a 500-row table took seconds: each cell was selected and formatted in turn.
+    const { doc } = tableDocument(40, 4);
+    block(doc, 0, 0, 39, 4);
+    let selections = 0;
+    const select = doc.select;
+    doc.select = function (...args) { selections++; return select.apply(this, args); };
+    expect(T.setCellAlignment(doc, { horizontal: 'center', vertical: 'center' })).toBe(true);
+    delete doc.select;
+    expect(selections).toBeLessThan(5);
+    expect(doc.paragraphs.filter(p => p.cellId).every(p => p.format?.alignment === 'center')).toBe(true);
+    expect(doc.tables[0].rows.every(row => row.cells.every(cell => cell.vertical === 'center'))).toBe(true);
+    expect(doc.activeCellBlock).toMatchObject({ top: 0, bottom: 39, left: 0, right: 4 });
+  });
+
+  it('makes text typed later in an empty last cell of selected rows bold, as in the other empty cells', () => {
+    const { doc } = tableDocument(2, 2);
+    for (const [r, c] of [[0, 1], [1, 0], [1, 1]]) { doc.selectCell(cellAt(doc, r, c).id); doc.select(doc.range[0], doc.range[0] + 2); doc.replace(''); }
+    block(doc, 0, 0, 1, 2);
+    expect(doc.toggleBold()).toBe(true);
+    const typed = (r, c) => { doc.selectCell(cellAt(doc, r, c).id); doc.replace('t'); return doc.paragraphs.find(p => p.cellId === cellAt(doc, r, c).id).runs[0].bold; };
+    expect([typed(0, 1), typed(1, 0), typed(1, 1)]).toEqual([true, true, true]);
   });
 
   it('draws diagonal borders across the selected cells and saves them', async () => {
@@ -529,6 +728,21 @@ describe('table commands', () => {
     expect((await roundTrip(pkg, doc)).xml).not.toContain('tblpPr');
   });
 
+  it('keeps a floating table where it showed when its text wrapping is set to None', async () => {
+    for (const [x, expected] of [['center', { alignment: 'center', indent: 0 }], [2000, { alignment: 'left', indent: 2000 }]]) {
+      const { pkg, doc } = tableDocument(2, 2, ['Lead']);
+      T.setTableWrapping(doc, 'around'); T.setTablePositioning(doc, { x, horzAnchor: 'margin' });
+      const openedPkg = await DocxPackage.open(await save(pkg, doc)), opened = open(openedPkg);
+      expect(opened.tables[0]).toMatchObject(expected);
+      opened.selectCell(tableCells(opened.tables[0])[0].id);
+      T.setTableWrapping(opened, 'none');
+      expect(opened.tables[0]).toMatchObject(expected);
+      const { reopened, xml } = await roundTrip(openedPkg, opened);
+      expect(xml).not.toContain('tblpPr');
+      expect(reopened.tables[0], String(x)).toMatchObject(expected);
+    }
+  });
+
   it('separates converted cells with plain text when a cell ends in an equation or a note reference', async () => {
     const convert = insert => {
       const { pkg, doc } = tableDocument(2, 2);
@@ -563,6 +777,34 @@ describe('table commands', () => {
 });
 
 describe('cells holding a nested table', () => {
+  it('gives the row Tab adds the outer table\'s formatting, not that of a table nested at the start of its cell', () => {
+    const { doc } = tableDocument(1, 1), outer = doc.tables[0], cell = outer.rows[0].cells[0];
+    doc.selectCell(cell.id); doc.insertTable(1, 2, 4000);
+    const nested = doc.tables[1];
+    doc.selectCell(nested.rows[0].cells[0].id); doc.setParagraphFormat({ alignment: 'center' });
+    doc.select(doc.paragraphOffset(doc.paragraphs.findLastIndex(p => p.cellId === cell.id)));
+    expect(doc.moveCell(1)).toBe(true);
+    const added = doc.paragraphs.find(p => p.cellId === outer.rows[1].cells[0].id);
+    expect([added.tableStyleId, added.format?.alignment ?? 'left']).toEqual([outer.styleId, 'left']);
+    valid(doc);
+  });
+
+  it('applies row options to the table of the selected cells when the selection ends in a nested table', () => {
+    const { doc } = tableDocument(3, 2), outer = doc.tables[0];
+    const holder = cellAt(doc, 0, 1), last = doc.paragraphs.findLastIndex(p => p.cellId === holder.id);
+    doc.select(doc.paragraphOffset(last) + paragraphText(doc.paragraphs[last]).length); doc.replace('\n'); doc.insertTable(2, 2, 3000);
+    const nested = doc.tables.find(t => t.parentCellId);
+    // A drag from the outer table's first cell into the nested table: the block is the outer table's first row.
+    const from = doc.paragraphs.findIndex(p => p.cellId === cellAt(doc, 0, 0, outer).id), to = doc.paragraphs.findIndex(p => p.cellId === nested.rows[0].cells[0].id);
+    doc.select(doc.paragraphOffset(from), doc.paragraphOffset(to) + 1);
+    expect(T.selectionBlock(doc).table).toBe(outer); expect(doc.tableContext.table).toBe(nested);
+    expect(T.setRowOptions(doc, { header: true })).toBe(true);
+    expect(outer.rows.map(r => !!r.header)).toEqual([true, false, false]);
+    expect(nested.rows.map(r => !!r.header)).toEqual([false, false]);
+    expect(doc.setTableProperties({ alignment: 'center' }, T.selectionBlock(doc).table)).toBe(true);
+    expect([outer.alignment, nested.alignment]).toEqual(['center', 'left']);
+  });
+
   const withNested = () => {
     const { pkg, doc } = tableDocument(2, 2);
     const outer = doc.tables[0];
@@ -634,6 +876,32 @@ it.each([
   // Undo brings the comment back with its cell.
   doc.undo();
   expect(doc.commentList.map(c => [c.text, doc.text.slice(c.start, c.end)])).toEqual([['about before', 'Before'], ['about b1', 'b1'], ['reply', 'b1']]);
+});
+
+// A comment from text before the table into a deleted row lost its end marker: saved with its start alone and no
+// reference, it did not show in Word. Its end now closes up where the removed cells were, and likewise its start.
+it.each([
+  ['Delete Rows', doc => T.deleteRows(doc)], ['Delete Columns', doc => T.deleteColumns(doc)], ['Delete Table', doc => T.deleteTable(doc)],
+  ['deleteTablePart row', doc => doc.deleteTablePart('row')], ['deleteTablePart column', doc => doc.deleteTablePart('column')], ['deleteTablePart table', doc => doc.deleteTablePart('table')],
+])('a comment running into the cells %s removes keeps both ends', async (name, command) => {
+  const { pkg, doc } = tableDocument(2, 2, ['Before']);
+  doc.select(doc.text.length); doc.replace('After');
+  const b1 = doc.text.indexOf('b1'), a0 = doc.text.indexOf('a0'), after = doc.text.indexOf('After');
+  doc.addComment({ author: 'C', text: 'into the table', range: [doc.text.indexOf('fore'), b1 + 2] });
+  doc.addComment({ author: 'C', text: 'out of the table', range: [a0, after + 3] });
+  doc.select(b1 + 1);
+  expect(command(doc)).toBe(true);
+  const markers = doc.paragraphs.flatMap(p => (p.bookmarks || []).filter(m => m.comment).map(m => `${m.commentId}:${m.edge}`));
+  expect(markers.filter(m => m.startsWith('0:')).sort()).toEqual(['0:end', '0:start']);
+  const list = doc.commentList.map(c => [c.text, doc.text.slice(c.start, c.end)]);
+  expect(list.find(([text]) => text === 'into the table')[1]).toMatch(/^fore/);
+  if (doc.comments.some(c => c.text === 'out of the table')) expect(list.find(([text]) => text === 'out of the table')[1]).toMatch(/Aft$/);
+  const xml = strFromU8(unzipSync(new Uint8Array(await pkg.export(doc.paragraphs, doc.pageSettings, doc.numbering, doc.styles, doc.tables, doc.assets, undefined, doc.comments).arrayBuffer()))['word/document.xml']);
+  for (const c of doc.comments) {
+    expect(xml).toContain(`<w:commentRangeStart w:id="${c.id}"/>`);
+    expect(xml).toContain(`<w:commentRangeEnd w:id="${c.id}"/>`);
+    expect(xml).toContain(`<w:commentReference w:id="${c.id}"/>`);
+  }
 });
 
 describe('deleting a selection around tables', () => {
@@ -709,9 +977,9 @@ describe('inserting columns into an AutoFit table', () => {
       expect(table.grid).toHaveLength(4);
       // The new column is as wide as the one it follows; the others keep their widths.
       expect(table.grid).toEqual([3120, 3120, 3120, 3120]);
-      // The table stays AutoFit to the window: the cells keep automatic widths.
+      // The table stays AutoFit to the window: the cells share it in percent, a quarter each now.
       expect([table.layout, table.width]).toEqual(['autofit', { type: 'pct', value: 5000 }]);
-      expect(tableCells(table).every(cell => cell.width?.type === 'auto')).toBe(true);
+      expect(tableCells(table).every(cell => cell.width?.type === 'pct' && cell.width.value === 1250)).toBe(true);
       const { xml } = await roundTrip(pkg, doc);
       expect(xml).not.toContain('<w:gridCol w:w="0"/>');
     }
@@ -745,5 +1013,212 @@ describe('clearing a block of cells with Track Changes on', () => {
     expect(T.clearCells(doc)).toBe(false);
     session.undo();
     expect(JSON.stringify(doc.paragraphs)).toBe(before);
+  });
+});
+
+describe('the paragraph before a table', () => {
+  it('Delete in an empty paragraph just before a table removes it, and keeps one that keeps two tables apart', async () => {
+    const { pkg, doc } = tableDocument(2, 2, ['Top', '']);
+    const empty = doc.paragraphs.findIndex(p => p.cellId) - 1;
+    doc.select(doc.paragraphOffset(empty));
+    expect(doc.delete(1)).toBe(true);
+    expect(doc.paragraphs.map(p => p.cellId ? 'cell' : paragraphText(p))).toEqual(['Top', 'cell', 'cell', 'cell', 'cell', '']);
+    // The caret is at the start of the first cell; one undo brings the paragraph back.
+    expect(doc.range).toEqual([4, 4]);
+    expect(doc.paragraphs[locate(doc.paragraphs, doc.range[0]).index].cellId).toBe(tableCells(doc.tables[0])[0].id);
+    doc.undo();
+    expect(doc.paragraphs.map(p => p.cellId ? 'cell' : paragraphText(p))).toEqual(['Top', '', 'cell', 'cell', 'cell', 'cell', '']);
+    doc.select(doc.paragraphOffset(empty)); doc.delete(1);
+    const { reopened } = await roundTrip(pkg, doc);
+    expect(reopened.text).toBe(doc.text);
+    // The empty paragraph between two tables stays: without it they would be one table.
+    doc.select(doc.text.length); doc.insertTable(2, 2, 9000);
+    const between = doc.paragraphs.findIndex((p, i) => !p.cellId && doc.paragraphs[i - 1]?.cellId && doc.paragraphs[i + 1]?.cellId);
+    expect(between).toBeGreaterThan(0);
+    doc.select(doc.paragraphOffset(between));
+    expect(doc.delete(1)).toBe(false);
+    expect(doc.tables).toHaveLength(2);
+    valid(doc);
+  });
+
+  it('Delete keeps an empty paragraph before a table that holds a bookmark, or with Track Changes on', () => {
+    const { doc } = tableDocument(2, 2, ['Top', '']);
+    const empty = doc.paragraphs.findIndex(p => p.cellId) - 1;
+    doc.trackChanges = true;
+    doc.select(doc.paragraphOffset(empty));
+    expect(doc.delete(1)).toBe(false);
+    doc.trackChanges = false;
+    doc.paragraphs[empty].bookmarks = [{ id: 'b1', name: 'Here', edge: 'start', offset: 0 }, { id: 'b1', name: 'Here', edge: 'end', offset: 0 }];
+    doc.select(doc.paragraphOffset(empty));
+    expect(doc.delete(1)).toBe(false);
+    expect(doc.paragraphs[empty].cellId).toBeUndefined();
+  });
+});
+
+describe('joining tables', () => {
+  const between = doc => doc.paragraphs.findIndex((p, i) => !p.cellId && doc.paragraphs[i - 1]?.cellId && doc.paragraphs[i + 1]?.cellId);
+  it('Delete in the paragraph between two tables of the same columns joins them, one undo step', async () => {
+    const { pkg, doc } = tableDocument(3, 2);
+    at(doc, 1, 0); T.splitTable(doc);
+    expect(doc.tables).toHaveLength(2);
+    doc.select(doc.paragraphOffset(between(doc)));
+    expect(T.joinTables(doc)).toBe(true);
+    expect(doc.tables).toHaveLength(1);
+    expect(shape(doc)).toEqual(['a0 a1', 'b0 b1', 'c0 c1']);
+    // The caret is at the start of the rows that joined.
+    expect(doc.paragraphs[locate(doc.paragraphs, doc.range[0]).index].cellId).toBe(cellAt(doc, 1, 0).id);
+    valid(doc);
+    const { reopened } = await roundTrip(pkg, doc);
+    expect(shape(reopened)).toEqual(['a0 a1', 'b0 b1', 'c0 c1']);
+    doc.undo();
+    expect(doc.tables).toHaveLength(2);
+    // Two tables inserted alike (each with its own copy of the same style) join too.
+    const two = tableDocument(1, 2).doc;
+    two.select(two.text.length); two.insertTable(1, 2, 9000);
+    two.select(two.paragraphOffset(between(two)));
+    expect(T.joinTables(two)).toBe(true);
+    expect(two.tables[0].rows).toHaveLength(2);
+  });
+
+  it('joins tables of other columns on the union of their column lines, each row keeping its cells', async () => {
+    const { pkg, doc } = tableDocument(1, 2);
+    doc.select(doc.text.length); doc.insertTable(2, 3, 9000);
+    const [twoWide, threeWide] = doc.tables.map(t => t.grid.reduce((a, b) => a + b, 0));
+    doc.select(doc.paragraphOffset(between(doc)));
+    expect(T.joinTables(doc)).toBe(true);
+    expect(doc.tables).toHaveLength(1);
+    const table = doc.tables[0];
+    // Lines at a half and at thirds and two thirds: four grid columns.
+    expect(table.grid).toHaveLength(4);
+    expect(shape(doc)).toEqual(['a0:2 a1:2', ' :2 ', ' :2 ']);
+    expect(table.grid.reduce((a, b) => a + b, 0)).toBe(Math.max(twoWide, threeWide));
+    valid(doc);
+    const { reopened, xml } = await roundTrip(pkg, doc);
+    expect(shape(reopened)).toEqual(shape(doc));
+    expect(xml.match(/<w:gridCol /g)).toHaveLength(4);
+    doc.undo();
+    expect(doc.tables).toHaveLength(2);
+    expect(doc.tables[0].grid).toHaveLength(2);
+    // A narrower second table ends early: its rows leave the last grid columns empty.
+    const narrow = tableDocument(1, 2).doc;
+    narrow.select(narrow.text.length); narrow.insertTable(1, 1, 3000);
+    narrow.tables[1].grid = [3000];
+    narrow.select(narrow.paragraphOffset(between(narrow)));
+    expect(T.joinTables(narrow)).toBe(true);
+    expect(shape(narrow)).toEqual(['a0:2 a1', ' +2']);
+    valid(narrow);
+  });
+
+  it('keeps header rows of the second out of the header, and with Track Changes on refuses', () => {
+    const same = tableDocument(2, 2).doc;
+    at(same, 1, 0); T.splitTable(same);
+    same.tables[1].rows[0].header = true;
+    same.select(same.paragraphOffset(between(same)));
+    same.trackChanges = true;
+    expect(() => T.joinTables(same)).toThrow(/Track Changes/);
+    expect(same.tables).toHaveLength(2);
+    same.trackChanges = false;
+    expect(T.joinTables(same)).toBe(true);
+    // A row that headed the second table is a body row in the middle of the joined one.
+    expect(same.tables[0].rows.map(row => !!row.header)).toEqual([false, false]);
+  });
+});
+
+describe('Tab in a table', () => {
+  it('selects the contents of the cell it goes to, as Word does; an empty cell or one holding a table takes the caret', () => {
+    const { doc } = tableDocument(2, 3);
+    at(doc, 0, 0);
+    doc.moveCell(1);
+    expect(doc.text.slice(...doc.range)).toBe('a1');
+    doc.moveCell(-1);
+    expect(doc.text.slice(...doc.range)).toBe('a0');
+    // A cell of two paragraphs is selected whole.
+    at(doc, 0, 2); doc.select(doc.range[1] + 2); doc.replace('\nmore');
+    at(doc, 0, 1); doc.moveCell(1);
+    expect(doc.text.slice(...doc.range)).toBe('a2\nmore');
+    // Typing replaces what Tab selected.
+    doc.replace('x');
+    expect(shape(doc)[0]).toBe('a0 a1 x');
+    at(doc, 1, 0); doc.select(doc.range[0], doc.range[0] + 2); doc.replace('');
+    at(doc, 0, 2); doc.moveCell(1);
+    expect(doc.range[0]).toBe(doc.range[1]);
+    // A cell holding a table: the caret at its start.
+    const outer = doc.tables[0];
+    at(doc, 1, 1); doc.insertTable(1, 1, 1000);
+    doc.selectCell(cellAt(doc, 1, 0, outer).id); doc.moveCell(1);
+    expect(doc.range[0]).toBe(doc.range[1]);
+    expect(doc.paragraphs[locate(doc.paragraphs, doc.range[0]).index].cellId).toBe(cellAt(doc, 1, 1, outer).id);
+  });
+});
+
+describe('Enter at the start of a table that begins the document', () => {
+  it('puts an empty paragraph above the table, as Word does; elsewhere in the table Enter splits the cell', () => {
+    const { pkg } = tableDocument(2, 2);
+    const doc = open(pkg);
+    doc.select(0); doc.insertTable(2, 2, 9000);
+    const cells = tableCells(doc.tables[0]);
+    doc.selectCell(cells[0].id); doc.replace('x');
+    expect(doc.paragraphs[0].cellId).toBe(cells[0].id);
+    doc.select(0);
+    expect(doc.insertParagraph()).toBe(true);
+    expect(doc.paragraphs[0].cellId).toBeUndefined();
+    expect(paragraphText(doc.paragraphs[0])).toBe('');
+    expect(doc.paragraphs.filter(p => p.cellId === cells[0].id).map(paragraphText)).toEqual(['x']);
+    expect(doc.range).toEqual([0, 0]);
+    valid(doc);
+    doc.undo();
+    expect(doc.paragraphs[0].cellId).toBe(cells[0].id);
+    // After the cell's first character, or with Track Changes on, Enter splits the cell's paragraph.
+    doc.select(1); doc.insertParagraph();
+    expect(doc.paragraphs.filter(p => p.cellId === cells[0].id).map(paragraphText)).toEqual(['x', '']);
+    doc.undo();
+    doc.trackChanges = true;
+    doc.select(0); doc.insertParagraph();
+    expect(doc.paragraphs[0].cellId).toBe(cells[0].id);
+    expect(doc.paragraphs.filter(p => p.cellId === cells[0].id)).toHaveLength(2);
+  });
+});
+
+describe('the paragraph after a table', () => {
+  it('Backspace in an empty paragraph after a table removes it, keeping the one the table needs', async () => {
+    const { pkg, doc } = tableDocument(2, 2, ['Top']);
+    // Top, the table, an empty paragraph, then text.
+    doc.select(doc.text.length); doc.replace('\nBelow');
+    const kinds = () => doc.paragraphs.map(p => p.cellId ? 'cell' : paragraphText(p));
+    expect(kinds()).toEqual(['Top', 'cell', 'cell', 'cell', 'cell', '', 'Below']);
+    const empty = 5;
+    doc.select(doc.paragraphOffset(empty));
+    expect(doc.delete(-1)).toBe(true);
+    expect(kinds()).toEqual(['Top', 'cell', 'cell', 'cell', 'cell', 'Below']);
+    // The caret is at the end of the last cell.
+    const last = doc.paragraphs[4];
+    expect(doc.range).toEqual([doc.paragraphOffset(4) + paragraphText(last).length, doc.paragraphOffset(4) + paragraphText(last).length]);
+    const { reopened } = await roundTrip(pkg, doc);
+    expect(reopened.text).toBe(doc.text);
+    doc.undo();
+    expect(kinds()).toEqual(['Top', 'cell', 'cell', 'cell', 'cell', '', 'Below']);
+    // The last paragraph of the document stays, as does one keeping two tables apart, and with Track Changes on.
+    doc.select(doc.paragraphOffset(6)); doc.replace('', {}); doc.select(doc.paragraphOffset(5), doc.text.length); doc.replace('');
+    expect(kinds()).toEqual(['Top', 'cell', 'cell', 'cell', 'cell', '']);
+    doc.select(doc.text.length);
+    expect(doc.delete(-1)).toBe(false);
+    doc.insertTable(1, 2, 9000);
+    const between = doc.paragraphs.findIndex((p, i) => !p.cellId && doc.paragraphs[i - 1]?.cellId && doc.paragraphs[i + 1]?.cellId);
+    doc.select(doc.paragraphOffset(between));
+    expect(doc.delete(-1)).toBe(false);
+    expect(doc.tables).toHaveLength(2);
+    valid(doc);
+  });
+
+  it('Backspace keeps an empty paragraph after a table with Track Changes on or a section break', () => {
+    const { doc } = tableDocument(2, 2, ['Top']);
+    doc.select(doc.text.length); doc.replace('\nBelow');
+    doc.trackChanges = true;
+    doc.select(doc.paragraphOffset(5));
+    expect(doc.delete(-1)).toBe(false);
+    doc.trackChanges = false;
+    doc.paragraphs[5].sectionEnd = structuredClone(doc.pageSettings);
+    expect(doc.delete(-1)).toBe(false);
+    expect(doc.paragraphs).toHaveLength(7);
   });
 });

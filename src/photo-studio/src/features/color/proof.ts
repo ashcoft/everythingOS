@@ -19,7 +19,7 @@ import {
   type Profile,
   type Lut3D,
 } from '../../color/color-management';
-import { colorSettings, docGrayProfile, docProfile, ensureProfile, pickIccFile, profileChoices, profileFromRef, profileName, profileReady } from './profiles';
+import { colorSettings, docCmykRef, docGrayProfile, docProfile, ensureProfile, pickIccFile, profileBase64, profileChoices, profileFromRef, profileName, profileReady } from './profiles';
 import { composeLut, duotoneLut } from './convert';
 import { compositeRGBA } from '../pixels';
 import { mapLut, plateGray, simulateVision, VISION_LABELS, type Plate, type VisionKind } from '../../color/vision';
@@ -51,6 +51,13 @@ export function proofState(s: DocumentSession): ProofState {
   if (!st) {
     st = { setup: workingCmykSetup(), on: false, gamut: false };
     states.set(s, st);
+  }
+  // Working CMYK and the working plates follow Edit > Color Settings, so a
+  // document opened before a change does not keep proofing the old profile.
+  const k = st.setup.kind;
+  if (k === 'cmyk' || k === 'plate') {
+    const w = colorSettings();
+    if (st.setup.ref !== w.cmyk || st.setup.intent !== w.intent || st.setup.bpc !== w.bpc) st.setup = { ...st.setup, ref: w.cmyk, intent: w.intent, bpc: w.bpc };
   }
   return st;
 }
@@ -99,14 +106,25 @@ function duotoneInks(doc: PhotoDocument): DuotoneInk[] {
 }
 function displayKey(doc: PhotoDocument, st: ProofState) {
   const duo = doc.mode === 'duotone' && doc.modeData?.inks?.length ? JSON.stringify([doc.modeData.inks, doc.modeData.profile]) : '';
-  const proof = st.on ? JSON.stringify(st.setup) : '';
+  const proof = st.on ? JSON.stringify(proofSetupFor(doc, st.setup)) : '';
   if (!duo && !proof) return '';
   return `${docProfile(doc).key}|${doc.bitsPerChannel ?? 8}|${duo}|${proof}`;
+}
+/** The setup as applied to `doc`. A CMYK document proofed on its own press
+ * is separated relative colorimetric, as its pixels were made (converted
+ * back from its inks), so a perceptual or saturation intent does not
+ * compress the already printable colors a second time. */
+function proofSetupFor(doc: PhotoDocument, setup: ProofSetup): ProofSetup {
+  if (doc.mode !== 'cmyk' || (setup.kind !== 'cmyk' && setup.kind !== 'plate') || setup.intent === 'relative') return setup;
+  const own = docCmykRef(doc);
+  const same = setup.ref === own || (!setup.ref.startsWith('builtin:') && !own.startsWith('builtin:') && profileBase64(setup.ref) === profileBase64(own));
+  return same ? { ...setup, intent: 'relative' } : setup;
 }
 export function displayLut(doc: PhotoDocument, st: ProofState): Lut3D | null {
   const key = displayKey(doc, st);
   if (!key) return null;
   if (lutCache?.key === key) return lutCache.lut;
+  const setup = proofSetupFor(doc, st.setup);
   const dp = docProfile(doc);
   const srgb = builtinProfile('srgb');
   const base = doc.mode === 'duotone' && doc.modeData?.inks?.length ? duotoneLut(dp, docGrayProfile(doc), duotoneInks(doc)) : null;
@@ -122,14 +140,14 @@ export function displayLut(doc: PhotoDocument, st: ProofState): Lut3D | null {
     const toSrgb = cachedTransform(dp, srgb, 'relative');
     const kind = st.setup.vision ?? 'deutan';
     lut = mapLut(base ? composeLut(base, toSrgb) : bakeLut3D(toSrgb, 33), (rgb, out) => void simulateVision(kind, rgb, out));
-  } else if (st.on && st.setup.kind === 'plate') {
-    lut = plateLut(dp, profileFromRef(st.setup.ref), st.setup, base);
+  } else if (st.on && setup.kind === 'plate') {
+    lut = plateLut(dp, profileFromRef(setup.ref), setup, base);
   } else if (st.on) {
-    const { transform } = createProofTransform(dp, profileFromRef(st.setup.ref), srgb, {
-      intent: st.setup.intent,
-      bpc: st.setup.bpc,
-      simulatePaper: st.setup.paper,
-      simulateBlackInk: st.setup.ink,
+    const { transform } = createProofTransform(dp, profileFromRef(setup.ref), srgb, {
+      intent: setup.intent,
+      bpc: setup.bpc,
+      simulatePaper: setup.paper,
+      simulateBlackInk: setup.ink,
     });
     lut = base ? composeLut(base, transform) : bakeLut3D(transform, 33);
   } else lut = composeLut(base!, cachedTransform(dp, srgb, 'relative'));
@@ -201,7 +219,17 @@ export function syncDisplay(e: Editor) {
 }
 
 // ----- Gamut warning overlay -----
-let gamutOverlay: { doc: PhotoDocument; key: string; url: string; width: number; height: number } | undefined;
+// One overlay at a time, for the document it was measured on; another
+// document (after a tab switch) shows none until its own is ready.
+type GamutOverlay = {
+  session: DocumentSession;
+  doc: PhotoDocument;
+  key: string;
+  url: string;
+  width: number;
+  height: number;
+};
+let gamutOverlay: GamutOverlay | undefined;
 let gamutTimer = 0;
 let gamutJob = 0;
 export function gamutOverlaySvg(e: Editor): string {
@@ -209,24 +237,26 @@ export function gamutOverlaySvg(e: Editor): string {
   if (!st.gamut || !e.hasDocument) return '';
   const key = gamutKey(e, st);
   if (!gamutOverlay || gamutOverlay.doc !== e.doc || gamutOverlay.key !== key) scheduleGamut(e, key);
-  if (!gamutOverlay || gamutOverlay.key !== key || gamutOverlay.width !== e.doc.width || gamutOverlay.height !== e.doc.height) return '';
+  if (!gamutOverlay || gamutOverlay.session !== e.session || gamutOverlay.key !== key) return '';
+  if (gamutOverlay.width !== e.doc.width || gamutOverlay.height !== e.doc.height) return '';
   return `<image class="gamut-warning-overlay" href="${gamutOverlay.url}" x="0" y="0" width="${gamutOverlay.width}" height="${gamutOverlay.height}" preserveAspectRatio="none" style="image-rendering:pixelated;pointer-events:none"/>`;
 }
 function gamutKey(e: Editor, st: ProofState) {
   const s = colorSettings();
-  return `${st.setup.ref}|${docProfile(e.doc).key}|${s.gamutColor}|${s.gamutOpacity}`;
+  return `${st.setup.ref}|${st.setup.bpc}|${docProfile(e.doc).key}|${s.gamutColor}|${s.gamutOpacity}`;
 }
 function scheduleGamut(e: Editor, key: string) {
   clearTimeout(gamutTimer);
   gamutTimer = window.setTimeout(async () => {
     const job = ++gamutJob;
     const doc = e.doc;
-    const st = proofState(e.session);
+    const session = e.session;
+    const st = proofState(session);
     try {
       await ensureProfile(st.setup.ref);
       const img = await compositeRGBA(e, doc);
       if (job !== gamutJob || !st.gamut) return;
-      const mask = gamutWarning(img, docProfile(doc), profileFromRef(st.setup.ref));
+      const mask = gamutWarning(img, docProfile(doc), profileFromRef(st.setup.ref), 2, st.setup.bpc);
       const { gamutColor, gamutOpacity } = gamutAppearance();
       const [r, g, b] = [1, 3, 5].map((k) => parseInt(gamutColor.slice(k, k + 2), 16));
       const a = Math.round((gamutOpacity / 100) * 255);
@@ -243,7 +273,8 @@ function scheduleGamut(e: Editor, key: string) {
       const blob = await canvas.convertToBlob({ type: 'image/png' });
       if (job !== gamutJob) return;
       if (gamutOverlay) URL.revokeObjectURL(gamutOverlay.url);
-      gamutOverlay = { doc, key, url: URL.createObjectURL(blob), width: img.width, height: img.height };
+      const url = URL.createObjectURL(blob);
+      gamutOverlay = { session, doc, key, url, width: img.width, height: img.height };
       e.overlay();
     } catch (error) {
       e.message(`Gamut warning failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -289,7 +320,8 @@ export function toggleGamut(e: Editor) {
 
 export async function customProofDialog(e: Editor) {
   const st = proofState(e.session);
-  const base = st.setup.kind === 'custom' ? st.setup : (lastCustom ?? workingCmykSetup());
+  // A copy: loading a profile must not change the proof until OK is chosen.
+  let base: ProofSetup = { ...(st.setup.kind === 'custom' ? st.setup : (lastCustom ?? workingCmykSetup())) };
   for (;;) {
     const choices = profileChoices('any');
     const v = await formDialog('Customize Proof Condition', [
@@ -301,8 +333,14 @@ export async function customProofDialog(e: Editor) {
     ], 'OK', 'Proof colors preview how the document reproduces on another device. Paper color implies black ink.');
     if (!v) return;
     if (v.ref === 'load') {
-      const got = await pickIccFile();
-      if (got) base.ref = got.ref;
+      // The dialog comes back with the choices made so far.
+      base = { ...base, intent: v.intent as Intent, bpc: v.bpc === 'yes', paper: v.paper === 'yes', ink: v.ink === 'yes' };
+      try {
+        const got = await pickIccFile();
+        if (got) base.ref = got.ref;
+      } catch (error) {
+        e.message(error instanceof Error ? error.message : String(error));
+      }
       continue;
     }
     const setup: ProofSetup = { kind: 'custom', ref: v.ref, intent: v.intent as Intent, bpc: v.bpc === 'yes', paper: v.paper === 'yes', ink: v.ink === 'yes' || v.paper === 'yes' };

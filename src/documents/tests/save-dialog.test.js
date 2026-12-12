@@ -330,6 +330,30 @@ describe('the first save inside the Puter desktop', () => {
     doc.destroy();
   });
 
+  // Its bytes are a macro-enabled package: named "Budget copy.docx", or given .docx after the name typed in the dialog,
+  // the copy was a file Word refuses.
+  it('Save a Copy of a macro-enabled document open read-only keeps its .docm extension', async () => {
+    const original = docx('macro-enabled package, kept as is');
+    files.set('~/Desktop/Budget.docm', original);
+    const doc = new Doc({ name: 'Budget', path: '~/Desktop/Budget.docm', blob: original });
+    doc.originalExtension = '.docm';
+    let copying = doc.saveCopy();
+    await settle();
+    expect(dialogs[0].suggestedName).toBe('Budget copy.docm');
+    dialogs[0].save();
+    expect(await copying).toBeNull();
+    expect(doc.path).toBe('~/Desktop/Budget copy.docm');
+    expect(files.get('~/Desktop/Budget copy.docm')).toBe(original);
+    // A name typed without an extension gets the copy's own.
+    copying = doc.saveCopy();
+    await settle();
+    dialogs[1].save('Second');
+    expect(await copying).toBeNull();
+    expect(doc.path).toBe('~/Desktop/Second.docm');
+    expect(files.get('~/Desktop/Second.docm')).toBe(original);
+    doc.destroy();
+  });
+
   it('counts only the time in the dialog as the user\'s, not a stalled connection after it answered', async () => {
     let release;
     // The room memory lives in the cloud: a stalled connection holds the step after the dialog.
@@ -530,5 +554,23 @@ describe('the File view\'s Save As', () => {
     const backstage = open({ saveAs: vi.fn() });
     expect(backstage.el.querySelector('[aria-label="New file name"]').value).toBe('Report');
     expect([...backstage.el.querySelectorAll('button')].some((b) => b.textContent === 'Save a Copy…')).toBe(false);
+  });
+
+  it('suggests a free name for the copy, unless the user has started typing one', async () => {
+    vi.useRealTimers();
+    const saveAs = vi.fn(async () => null);
+    const backstage = open({ saveAs, copyName: async () => 'Report copy 2' });
+    const input = backstage.el.querySelector('[aria-label="New file name"]');
+    await vi.waitFor(() => expect(input.value).toBe('Report copy 2'));
+    backstage.el.querySelector('form.bs-inline-form').requestSubmit();
+    await vi.waitFor(() => expect(saveAs).toHaveBeenCalledWith('Report copy 2'));
+    let answer;
+    const late = open({ saveAs, copyName: () => new Promise((resolve) => { answer = resolve; }) });
+    const field = late.el.querySelector('[aria-label="New file name"]');
+    field.value = 'Mine'; field.dispatchEvent(new Event('input'));
+    await vi.waitFor(() => expect(answer).toBeTypeOf('function'));
+    answer('Report copy');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(field.value).toBe('Mine');
   });
 });

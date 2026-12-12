@@ -2,7 +2,8 @@
 // adjustment layer (histograms, eyedroppers) and on-canvas point picking.
 import type { Editor } from '../../editor';
 import type { Layer, PhotoDocument } from '../../model/document';
-import { histograms, type Histograms } from '../../imaging/adjust';
+import type { Histograms } from '../../imaging/adjust';
+import { histogramsInWorker } from './worker-client';
 import type { Mask8, RGBA8 } from '../../imaging/types';
 import { compositeRGBA } from '../pixels';
 
@@ -22,17 +23,28 @@ export function documentBelow(doc: PhotoDocument, id: string): PhotoDocument {
   return { ...doc, layers: walk(doc.layers), selection: null };
 }
 
-export type SourceImage = { image: RGBA8; hist: Histograms; selection?: Mask8 };
+// `x`, `y`: document position of the image's top-left pixel (default 0, 0).
+export type SourceImage = { image: RGBA8; hist: Histograms; selection?: Mask8; x?: number; y?: number };
 const cache = new Map<string, Promise<SourceImage>>();
+// Closing a document frees its composites (each the size of the canvas).
+const watching = new WeakSet<Editor>();
+function forgetClosed(e: Editor) {
+  if (watching.has(e)) return;
+  watching.add(e);
+  e.closeHooks.push((s) => {
+    for (const key of [...cache.keys()]) if (key.startsWith(`${s.id}:`)) cache.delete(key);
+  });
+}
 /** Composite beneath an adjustment layer, memoized on the document content. */
 export function belowSource(e: Editor, id: string): Promise<SourceImage> {
+  forgetClosed(e);
   const below = documentBelow(e.doc, id);
   // Hidden layers do not contribute, so editing this layer (or anything
   // above it) keeps the cached composite.
   const key = `${e.session.id}:${below.width}x${below.height}:${JSON.stringify(below.layers, (k, v) => (k === '' || !v || typeof v !== 'object' || !('visible' in v) || v.visible ? v : v.id))}`;
   let p = cache.get(key);
   if (!p) {
-    p = compositeRGBA(e, below).then((image) => ({ image, hist: histograms(image) }));
+    p = compositeRGBA(e, below).then(async (image) => ({ image, hist: await histogramsInWorker(image) }));
     p.catch(() => cache.delete(key));
     // A handful of entries cover switching between a few adjustment layers.
     if (cache.size >= 4) cache.delete(cache.keys().next().value!);

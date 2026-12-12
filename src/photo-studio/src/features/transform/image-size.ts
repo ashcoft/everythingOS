@@ -13,6 +13,7 @@ import { svg } from '../../app/icons';
 import { compositeRGBA } from '../pixels';
 import { automaticMethod, formatBytes, fromPixels, imageBytes, isPhysical, maskFromRGBA, ppcmToPpi, ppiToPpcm, rgbaFromMask, toPixels, type LengthUnit } from './math';
 import { docPpi, fmt, openDialog, resolutionInfo, unitOptions } from './dialog';
+import { noteDialogCancelled, paramsOf, recordStep } from '../action-settings';
 
 export type ResampleChoice = 'automatic' | ResizeMethod;
 export const RESAMPLE_METHODS: [ResampleChoice, string][] = [
@@ -81,8 +82,9 @@ export function resampleDocument(e: Editor, width: number, height: number, metho
   }
   const sel = selectionGrid(doc, store);
   const selection = sel ? resizeGrid(store, sel, sx, sy, method) : null;
+  const quickMask = doc.quickMask && resizeGrid(store, doc.quickMask, sx, sy, method);
   const channels = doc.channels?.map((c) => ({ ...c, grid: resizeGrid(store, c.grid, sx, sy, method) }));
-  commitResampled(e, 'Image Size', width, height, { pixels, masks, live, selection, channels }, ppi, unit, undefined, scaleStyles);
+  commitResampled(e, 'Image Size', width, height, { pixels, masks, live, selection, quickMask, channels }, ppi, unit, undefined, scaleStyles);
 }
 export type ResampledGrids = {
   pixels: Map<string, TileGrid>;
@@ -90,6 +92,7 @@ export type ResampledGrids = {
   // Live Filter sources and filter masks of pixel layers.
   live?: Map<string, { source?: TileGrid; mask?: TileGrid }>;
   selection: TileGrid | null;
+  quickMask?: TileGrid;
   channels?: NonNullable<PhotoDocument['channels']>;
 };
 /** Store resampled layer, mask, selection and channel grids as one history
@@ -109,6 +112,7 @@ export function commitResampled(e: Editor, label: string, width: number, height:
       if (m) l.maskGrid = m;
     }
     if (g.channels) d.channels = g.channels;
+    if (g.quickMask) d.quickMask = g.quickMask;
     applySelection(d, g.selection);
     // Resampled pixel layers get new tile origins.
     remapCompPositions(before, d, (x, y) => [x * sx, y * sy]);
@@ -122,9 +126,42 @@ export function maskRegion(grid: TileGrid): IRect | null {
 }
 
 type State = { w: number; h: number; ppi: number; wu: LengthUnit; hu: LengthUnit; resUnit: 'PPI' | 'PPCM'; constrain: boolean; resample: boolean; method: ResampleChoice; scaleStyles: boolean };
-export async function imageSizeDialog(e: Editor) {
+type SizeSettings = { width: number; height: number; ppi: number; resUnit: 'PPI' | 'PPCM'; resample: boolean; method: ResampleChoice; scaleStyles: boolean };
+/** Settings recorded by an action: sizes in pixels, or in percent with
+ * `unit: 'percent'`; without `resolution` the document keeps its own. */
+function sizeSettings(v: Record<string, unknown>, doc: PhotoDocument, fallback: ResampleChoice): SizeSettings {
+  const percent = v.unit === 'percent';
+  const size = (n: unknown, base: number) => (typeof n === 'number' && Number.isFinite(n) && n > 0 ? (percent ? (base * n) / 100 : n) : base);
+  const unit = doc.resolution?.horizontalResolutionUnit ?? 'PPI';
+  return {
+    width: size(v.width, doc.width),
+    height: size(v.height, doc.height),
+    ppi: typeof v.resolution === 'number' && Number.isFinite(v.resolution) && v.resolution >= 1 ? Math.min(30000, v.resolution) : docPpi(doc),
+    resUnit: v.resolution === undefined ? unit : v.resolutionUnit === 'PPCM' ? 'PPCM' : 'PPI',
+    resample: v.resample !== false,
+    method: RESAMPLE_METHODS.some(([m]) => m === v.method) ? (v.method as ResampleChoice) : fallback,
+    scaleStyles: v.scaleStyles !== false,
+  };
+}
+function applyImageSize(e: Editor, s: SizeSettings) {
+  const doc = e.doc,
+    ow = doc.width,
+    oh = doc.height;
+  const pw = Math.max(1, Math.round(s.width)),
+    ph = Math.max(1, Math.round(s.height));
+  const resolutionChanged = Math.abs(s.ppi - docPpi(doc)) > 1e-6 || s.resUnit !== (doc.resolution?.horizontalResolutionUnit ?? 'PPI');
+  if (s.resample && (pw !== ow || ph !== oh)) {
+    resampleDocument(e, pw, ph, resolveMethod(s.method, ow, oh, pw, ph), resolutionChanged || doc.resolution ? s.ppi : undefined, s.resUnit, s.scaleStyles);
+    e.fit();
+  } else if (resolutionChanged) e.command('Image Size', (d) => setDocumentResolution(d, resolutionInfo(d, s.ppi, s.resUnit)));
+}
+
+export async function imageSizeDialog(e: Editor, arg?: unknown) {
   e.transform.apply();
   e.modal?.apply();
+  // Settings from an action step or a script apply without the dialog.
+  const given = paramsOf(arg);
+  if (given) return applyImageSize(e, sizeSettings(given, e.doc, e.preferences.interpolation));
   const doc = e.doc;
   const ow = doc.width,
     oh = doc.height,
@@ -143,7 +180,13 @@ export async function imageSizeDialog(e: Editor) {
     method: saved.method ?? e.preferences.interpolation,
     scaleStyles: saved.scaleStyles ?? true,
   };
-  const composite = compositeRGBA(e).catch(() => undefined);
+  const initial = paramsOf(arg, 'initial');
+  if (initial) {
+    const s = sizeSettings(initial, doc, st.method);
+    Object.assign(st, { w: s.width, h: s.height, ppi: s.ppi, resUnit: s.resUnit, resample: s.resample, method: s.method, scaleStyles: s.scaleStyles });
+    st.constrain = Math.abs(s.width / s.height - ow / oh) < 1e-3;
+  }
+  const composite = previewSource(e);
   const html = `<form method="dialog" class="image-size"><h2>Image Size</h2>
     <div class="is-layout">
       <figure class="is-preview"><canvas width="168" height="168" aria-label="Preview at 100%"></canvas><figcaption>Preview (100%)</figcaption></figure>
@@ -176,12 +219,26 @@ export async function imageSizeDialog(e: Editor) {
       method = $<HTMLSelectElement>('#is-method'),
       link = $<HTMLButtonElement>('.is-link');
     const canvas = $<HTMLCanvasElement>('canvas');
+    // Fields holding an entry that is not a size (empty, 0 or negative): OK
+    // waits for a valid one instead of applying the last size silently.
+    const invalid = new Set<HTMLInputElement>();
     const sync = (except?: HTMLElement) => {
       const pw = Math.max(1, Math.round(st.w)),
         ph = Math.max(1, Math.round(st.h));
-      if (except !== w) w.value = fmt(fromPixels(st.w, st.wu, st.ppi, ow), st.wu);
-      if (except !== h) h.value = fmt(fromPixels(st.h, st.hu, st.ppi, oh), st.hu);
-      if (except !== res) res.value = String(Math.round((st.resUnit === 'PPCM' ? ppiToPpcm(st.ppi) : st.ppi) * 1000) / 1000);
+      if (except !== w) {
+        w.value = fmt(fromPixels(st.w, st.wu, st.ppi, ow), st.wu);
+        invalid.delete(w);
+      }
+      if (except !== h) {
+        h.value = fmt(fromPixels(st.h, st.hu, st.ppi, oh), st.hu);
+        invalid.delete(h);
+      }
+      for (const f of [w, h]) f.setAttribute('aria-invalid', String(invalid.has(f)));
+      if (except !== res) {
+        res.value = String(Math.round((st.resUnit === 'PPCM' ? ppiToPpcm(st.ppi) : st.ppi) * 1000) / 1000);
+        invalid.delete(res);
+      }
+      res.setAttribute('aria-invalid', String(invalid.has(res)));
       wu.innerHTML = unitOptions(st.wu);
       hu.innerHTML = unitOptions(st.hu);
       resu.value = st.resUnit;
@@ -201,15 +258,20 @@ export async function imageSizeDialog(e: Editor) {
       $('[data-is="was"]').textContent = now !== was ? `(was ${formatBytes(was)})` : '';
       $('[data-is="dims"]').textContent = `${pw} px × ${ph} px`;
       const tooBig = pw > 8192 || ph > 8192 || pw * ph > 24_000_000;
-      $('[data-is="note"]').textContent = tooBig ? 'Use dimensions up to 8192 pixels and 24 megapixels.' : st.resample ? `Resample with ${RESAMPLE_METHODS.find(([v]) => v === st.method)![1].replace(/ \(.*\)/, '')}${st.method === 'automatic' ? ` (${labelFor(resolveMethod('automatic', ow, oh, pw, ph))})` : ''}.` : 'Pixel dimensions stay the same; only the print size and resolution change.';
-      (form.querySelector('[type=submit]') as HTMLButtonElement).disabled = tooBig;
+      $('[data-is="note"]').textContent = invalid.size ? (invalid.has(res) && invalid.size === 1 ? 'Enter a resolution greater than 0.' : 'Enter a width and height greater than 0.') : tooBig ? 'Use dimensions up to 8192 pixels and 24 megapixels.' : st.resample ? `Resample with ${RESAMPLE_METHODS.find(([v]) => v === st.method)![1].replace(/ \(.*\)/, '')}${st.method === 'automatic' ? ` (${labelFor(resolveMethod('automatic', ow, oh, pw, ph))})` : ''}.` : 'Pixel dimensions stay the same; only the print size and resolution change.';
+      (form.querySelector('[type=submit]') as HTMLButtonElement).disabled = tooBig || invalid.size > 0;
       clearTimeout(previewTimer);
       previewTimer = window.setTimeout(() => void drawPreview(canvas, composite, ow, oh, st), 120);
     };
     const onLength = (axis: 'w' | 'h') => () => {
       const input = axis === 'w' ? w : h;
-      const v = Number(input.value);
-      if (!(v > 0)) return;
+      const v = input.value.trim() === '' ? NaN : Number(input.value);
+      if (!(v > 0)) {
+        invalid.add(input);
+        sync(input);
+        return;
+      }
+      invalid.delete(input);
       const unit = axis === 'w' ? st.wu : st.hu,
         base = axis === 'w' ? ow : oh;
       if (st.resample) {
@@ -230,8 +292,13 @@ export async function imageSizeDialog(e: Editor) {
     w.addEventListener('input', onLength('w'));
     h.addEventListener('input', onLength('h'));
     res.addEventListener('input', () => {
-      const v = Number(res.value);
-      if (!(v > 0)) return;
+      const v = res.value.trim() === '' ? NaN : Number(res.value);
+      if (!(v > 0)) {
+        invalid.add(res);
+        sync(res);
+        return;
+      }
+      invalid.delete(res);
       const ppi = st.resUnit === 'PPCM' ? ppcmToPpi(v) : v;
       // Resampling keeps the print size, so pixel dimensions follow the resolution.
       if (st.resample) {
@@ -278,22 +345,49 @@ export async function imageSizeDialog(e: Editor) {
     sync();
   });
   clearTimeout(previewTimer);
-  if (!ok) return;
+  if (!ok) return noteDialogCancelled();
   e.settings.imageSize = { wu: st.wu, hu: st.hu, resample: st.resample, method: st.method, scaleStyles: st.scaleStyles };
-  const pw = Math.max(1, Math.round(st.w)),
-    ph = Math.max(1, Math.round(st.h));
   const resolutionChanged = Math.abs(st.ppi - ppi0) > 1e-6 || st.resUnit !== (doc.resolution?.horizontalResolutionUnit ?? 'PPI');
-  if (st.resample && (pw !== ow || ph !== oh)) {
-    resampleDocument(e, pw, ph, resolveMethod(st.method, ow, oh, pw, ph), resolutionChanged || doc.resolution ? st.ppi : undefined, st.resUnit, st.scaleStyles);
-    e.fit();
-  } else if (resolutionChanged) e.command('Image Size', (d) => setDocumentResolution(d, resolutionInfo(d, st.ppi, st.resUnit)));
+  applyImageSize(e, { width: st.w, height: st.h, ppi: st.ppi, resUnit: st.resUnit, resample: st.resample, method: st.method, scaleStyles: st.scaleStyles });
+  // Sizes given in percent replay as percent of each document's size.
+  const percent = st.wu === 'percent' && st.hu === 'percent';
+  recordStep(e, 'image.image-size', {
+    params: {
+      ...(percent ? { width: (st.w / ow) * 100, height: (st.h / oh) * 100, unit: 'percent' } : { width: Math.max(1, Math.round(st.w)), height: Math.max(1, Math.round(st.h)) }),
+      ...(resolutionChanged ? { resolution: st.ppi, resolutionUnit: st.resUnit } : {}),
+      resample: st.resample,
+      method: st.method,
+      scaleStyles: st.scaleStyles,
+    },
+  });
 }
 const labelFor = (m: ResizeMethod) => RESAMPLE_METHODS.find(([v]) => v === m)?.[1].replace(/ \(.*\)/, '') ?? m;
 /** 100% view of the image center after resampling with the chosen method. */
-async function drawPreview(canvas: HTMLCanvasElement, composite: Promise<RGBA8 | undefined>, ow: number, oh: number, st: State) {
-  const img = await composite;
+/** Pixels of the composite in a rectangle of the canvas. The preview shows a
+ * small part of the image, so only that part is read back (a whole large or
+ * high-depth image would take hundreds of megabytes); a read covering the
+ * next request is reused. */
+function previewSource(e: Editor) {
+  const doc = e.doc;
+  let last: { rect: IRect; img: Promise<RGBA8 | undefined> } | undefined;
+  return async (r: IRect): Promise<RGBA8 | undefined> => {
+    const inside = (a: IRect) => a.x <= r.x && a.y <= r.y && a.x + a.width >= r.x + r.width && a.y + a.height >= r.y + r.height;
+    if (!last || !inside(last.rect)) last = { rect: r, img: compositeRGBA(e, doc, r).catch(() => undefined) };
+    const { rect } = last,
+      img = await last.img;
+    if (!img || (rect.x === r.x && rect.y === r.y && rect.width === r.width && rect.height === r.height)) return img;
+    const out: RGBA8 = { width: r.width, height: r.height, data: new Uint8ClampedArray(r.width * r.height * 4) };
+    for (let y = 0; y < r.height; y++) {
+      const from = ((r.y - rect.y + y) * rect.width + (r.x - rect.x)) * 4;
+      out.data.set(img.data.subarray(from, from + r.width * 4), y * r.width * 4);
+    }
+    return out;
+  };
+}
+
+async function drawPreview(canvas: HTMLCanvasElement, composite: (r: IRect) => Promise<RGBA8 | undefined>, ow: number, oh: number, st: State) {
   const ctx = canvas.getContext('2d');
-  if (!img || !ctx) return;
+  if (!ctx) return;
   const W = canvas.width,
     H = canvas.height;
   const pw = Math.max(1, Math.round(st.resample ? st.w : ow)),
@@ -307,8 +401,8 @@ async function drawPreview(canvas: HTMLCanvasElement, composite: Promise<RGBA8 |
     rh = Math.min(oh, Math.ceil(H / fy) + margin * 2);
   const rx = Math.max(0, Math.min(ow - rw, Math.round(ow / 2 - rw / 2))),
     ry = Math.max(0, Math.min(oh - rh, Math.round(oh / 2 - rh / 2)));
-  const region: RGBA8 = { width: rw, height: rh, data: new Uint8ClampedArray(rw * rh * 4) };
-  for (let y = 0; y < rh; y++) region.data.set(img.data.subarray(((ry + y) * ow + rx) * 4, ((ry + y) * ow + rx + rw) * 4), y * rw * 4);
+  const region = await composite({ x: rx, y: ry, width: rw, height: rh });
+  if (!region) return;
   const out = resize(region, Math.max(1, Math.round(rw * fx)), Math.max(1, Math.round(rh * fy)), method);
   const ox = Math.round((out.width - W) / 2),
     oy = Math.round((out.height - H) / 2);

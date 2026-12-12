@@ -1,7 +1,7 @@
 // Application shell: layout, documents and tabs, panels, project files,
 // account, and the glue between editors, the kernel and the exporters.
 
-import { h, clear, announce } from '../ui/dom.js';
+import { h, clear, announce, shortcutLabel, isMac } from '../ui/dom.js';
 import { icon } from '../ui/icons.js';
 import { createMenubar, setMenuCommands, openMenu } from '../ui/menu.js';
 import { toast, installTooltips } from '../ui/toast.js';
@@ -15,6 +15,7 @@ import { registerCommands } from './actions.js';
 import { Settings, uiState } from './settings.js';
 import { applyTheme, resolvedTheme, currentTheme } from './theme.js';
 import * as P from './puter.js';
+import { mountUserMenu, userMenuSlot } from './user-menu.js';
 import * as storage from './storage.js';
 import * as dialogs from './dialogs.js';
 import { newComponentDialog, libraryDialog } from './lib-dialogs.js';
@@ -53,6 +54,18 @@ function pickFiles(accept) {
     input.click();
   });
 }
+
+const PROJECT_FILE = /\.(circuits|json)$/i;
+const KICAD_FILE = /\.kicad_(sch|pcb|pro)$/i;
+const OPENS = 'a Circuits project (.circuits) or KiCad files (.kicad_sch, .kicad_pcb, .kicad_pro)';
+const isDriveFolder = (it) => !!(it.is_dir || it.isDir || it.isDirectory || it.fsentry_is_dir);
+const baseName = (path) => path.replace(/\/+$/, '').split('/').pop() || path;
+/** A dialog is waiting for an answer: drops are not taken behind it. */
+const dialogOpen = () => !!document.querySelector('[role="dialog"][aria-modal="true"]');
+
+/** A project file error in words: JSON syntax errors mean a damaged or foreign file. */
+const fileError = (err) =>
+  err instanceof SyntaxError ? 'This file is not a Circuits project, or it is damaged.' : err?.message || String(err);
 
 export const REPO_URL = 'https://github.com/heyputer/everything';
 const ALPHA_KEY = 'circuits:alpha-notice-seen';
@@ -112,27 +125,58 @@ export class App extends Emitter {
     this.renderAccount();
 
     const sdk = await P.loadPuter(this.puterTimeout);
+    await this._useSdk(sdk);
+    // Still loading on a slow connection: taken up when it arrives.
+    if (!sdk) P.onPuterArrived((late) => this._sdkArrived(late));
+
+    let opened = false;
+    // Started from the Puter desktop with files: those open instead of the last project or the start page.
+    const launched = !!sdk?.ui?.wasLaunchedWithItems?.();
+    const last = (() => { try { return JSON.parse(localStorage.getItem(LAST_KEY) || 'null'); } catch { return null; } })();
+    // The menus work while a slow puter.js is awaited above: a project opened
+    // or created meanwhile stays.
+    if (!launched && last && !this.project && this.settings.get('openOnStart') === 'last' && (last.type === 'local' || P.cloudAvailable())) {
+      opened = await this.openLocation(last, { quiet: true });
+    }
+    if (!launched && !opened && !this.project) this.showStart();
+    this.showAlphaNotice();
+  }
+
+  /** Sets up the account, the user's library and launch files for the SDK (or for none). */
+  async _useSdk(sdk) {
     this.env = P.env();
+    // Where the SDK has <puter-user-menu>, it takes the account's place in the title bar.
+    this.userMenu = mountUserMenu(this.userMenuEl, {
+      signOut: () => this.signOut(),
+      signedIn: () => { P.accountChanged(); this._signedIn(); },
+      signedOut: () => { P.accountChanged(); this._signedOut(); },
+    });
+    if (this.userMenu) this.userMenu.parentElement.classList.add('has-user-menu');
     if (sdk && (this.env === 'app' || P.isSignedIn())) await this._loadUser();
     this.renderAccount();
     this.userLibrary.load();
-
-    let opened = false;
-    // Launched from the Puter desktop with a file.
+    // Double click or "Open with" on the Puter desktop, in a desktop window or a browser tab it opened.
+    // (Drops from desktop folder windows arrive as drop events, see _bindDrop.)
     if (sdk?.ui?.onLaunchedWithItems) {
       try {
         sdk.ui.onLaunchedWithItems(async (items) => {
-          const item = items?.find((i) => /\.(circuits|json)$/i.test(i.name));
-          if (item) await this.openLocation({ type: 'cloud', path: item.path });
+          const opened = await this.openDriveItems(items);
+          // Nothing could be opened, and the start page was left out for it.
+          if (!opened && !this.project && !this.start) this.showStart();
         });
-      } catch { /* not launched with items */ }
+      } catch { /* an SDK without launch items */ }
     }
-    const last = (() => { try { return JSON.parse(localStorage.getItem(LAST_KEY) || 'null'); } catch { return null; } })();
-    if (last && this.settings.get('openOnStart') === 'last' && (last.type === 'local' || P.cloudAvailable())) {
-      opened = await this.openLocation(last, { quiet: true });
-    }
-    if (!opened && !this.project) this.showStart();
-    this.showAlphaNotice();
+  }
+
+  /**
+   * The SDK arrived after the app had started without it. The open project
+   * stays as it is; signing in, the cloud and the recent projects kept there
+   * become available.
+   */
+  async _sdkArrived(sdk) {
+    await this._useSdk(sdk);
+    this.panels.projects.refresh();
+    if (this.start) this.showStart();
   }
 
   async _loadUser() {
@@ -143,17 +187,154 @@ export class App extends Emitter {
 
   _wireGlobal() {
     this.settings.on('change', ({ key }) => {
-      if (key === 'theme') applyTheme(this.settings.get('theme'));
+      // The button shows the choice (light, dark or system), which can change
+      // without the resolved theme changing, so redraw it here as well.
+      if (key === 'theme') { applyTheme(this.settings.get('theme')); this.renderThemeButton(); }
       if (key === 'units' || key === 'pcbGrid' || key === 'schGrid') { this.updateStatus(); for (const e of this.editors.values()) { e.requestRender(true); e._updateHud?.(); } this.panels.properties.refresh(); }
       if (key === 'onlineDrc') for (const e of this.editors.values()) e._scheduleDrc?.();
     });
     window.addEventListener('themechange', () => { this.renderThemeButton(); this.panels.components._preview(); });
     window.addEventListener('beforeunload', (e) => {
-      if (this.project?.dirty) { this._flushSave(); e.preventDefault(); e.returnValue = ''; }
+      const libDirty = [...this._libDocs.values()].some((d) => d.dirty);
+      if (this.project?.dirty || libDirty) { this._flushSave(); e.preventDefault(); e.returnValue = ''; }
     });
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') this._flushSave(); });
     this.compactQuery.addEventListener?.('change', () => this.applyDocks());
+    // Escape closes an open panel drawer (tablet and phone layouts). Dialogs,
+    // menus and fields that use Escape themselves stop or mark the event.
+    document.addEventListener('keydown', (e) => {
+      const drawer = this._drawerLeft || this._drawerRight;
+      if (e.key !== 'Escape' || e.defaultPrevented || !this.isCompact || !drawer) return;
+      e.preventDefault();
+      this.closeDrawers({ restoreFocus: true });
+    });
     window.addEventListener('resize', () => this._clampDocks());
+    this._bindDrop();
+  }
+
+  /**
+   * Files dropped on the app open as File > Open a file does. Files dragged in
+   * from a Puter folder window arrive as a drop event the SDK dispatches, with
+   * the drive entries in its detail and no dataTransfer.
+   */
+  _bindDrop() {
+    const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+    window.addEventListener('dragover', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = dialogOpen() ? 'none' : 'copy';
+    });
+    window.addEventListener('drop', (e) => {
+      const items = e.detail?.items;
+      if (!e.dataTransfer && Array.isArray(items)) {
+        e.preventDefault();
+        if (!dialogOpen()) this.openDriveItems(items);
+        return;
+      }
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      // Not behind a dialog that is waiting for an answer.
+      if (!dialogOpen()) this.openDeviceFiles([...e.dataTransfer.files]);
+    });
+  }
+
+  /**
+   * The files Circuits opens, after saying which ones it leaves out: KiCad
+   * files are imported together; otherwise the first project opens (one is
+   * open at a time).
+   */
+  _sortOpenable(named) {
+    const other = named.filter((f) => !PROJECT_FILE.test(f.name) && !KICAD_FILE.test(f.name));
+    const kicad = named.filter((f) => KICAD_FILE.test(f.name));
+    const projects = named.filter((f) => PROJECT_FILE.test(f.name));
+    if (other.length) {
+      const what = other.length === 1 ? `${other[0].name} is not a file Circuits opens.` : `${other.length} of these files are not files Circuits opens.`;
+      toast(`${what} Choose ${OPENS}.`, { kind: kicad.length || projects.length ? 'warning' : 'error' });
+    }
+    if (kicad.length) {
+      if (projects.length) toast(`KiCad files are imported as a new project, so ${projects.map((f) => f.name).join(', ')} ${projects.length === 1 ? 'is' : 'are'} not opened.`, { timeout: 8000 });
+      return { kicad };
+    }
+    if (projects.length > 1) toast(`Circuits opens one project at a time, so only ${projects[0].name} is opened.`, { timeout: 8000 });
+    return { project: projects[0] || null };
+  }
+
+  /**
+   * Opens entries of the Puter drive: launch items (double click or Open with
+   * on the desktop) and files dragged in from a desktop folder window. A
+   * project opens where it lives, so saving writes back to the same file.
+   * Folders and files Circuits does not open are not read. True when
+   * something opened.
+   */
+  async openDriveItems(given) {
+    const all = (Array.isArray(given) ? given : [given]).filter((it) => it && typeof it === 'object');
+    const files = all.filter((it) => typeof it.path === 'string' && it.path && !isDriveFolder(it));
+    if (!files.length) {
+      if (all.some(isDriveFolder)) toast('Folders cannot be opened. Open a project inside the folder instead.');
+      return false;
+    }
+    const { kicad, project } = this._sortOpenable(files.map((it) => ({ it, name: it.name || baseName(it.path) })));
+    const opening = (this._openingDrive ??= new Set());
+    // Launch items can read themselves; dropped entries are plain records.
+    const read = (it) => (typeof it.read === 'function' ? it.read() : P.puter().fs.read(it.path));
+    if (kicad) {
+      const key = kicad.map((f) => f.it.path).sort().join('\n');
+      if (opening.has(key)) return false;
+      opening.add(key);
+      try {
+        const blobs = await Promise.all(kicad.map(async (f) => new File([await read(f.it)], f.name)));
+        return await this.importKicad(blobs);
+      } catch (err) {
+        toast(`Could not open the files: ${P.isMissing(err) ? 'a file no longer exists.' : err?.message || String(err)}`, { kind: 'error' });
+        return false;
+      } finally {
+        opening.delete(key);
+      }
+    }
+    if (!project) return false;
+    const location = { type: 'cloud', path: project.it.path };
+    if (this.project && storage.sameLocation(location, this.location)) {
+      toast(`${this.project.name} is already open.`);
+      return true;
+    }
+    // A launch and a drop of the same file open it once.
+    if (opening.has(location.path)) return false;
+    opening.add(location.path);
+    try {
+      return await this.openLocation(location);
+    } finally {
+      opening.delete(location.path);
+    }
+  }
+
+  /** Files from this device (dropped, or chosen with Open a file). */
+  async openDeviceFiles(fileList) {
+    const { kicad, project } = this._sortOpenable(fileList.map((it) => ({ it, name: it.name })));
+    if (kicad) return this.importKicad(kicad.map((f) => f.it));
+    if (!project) return false;
+    const file = project.it;
+    const f = { text: await file.text(), name: file.name.replace(PROJECT_FILE, '') };
+    let parsed;
+    try {
+      parsed = parseProject(f.text);
+    } catch (err) {
+      toast(fileError(err), { kind: 'error', title: 'Could not open the file' });
+      return false;
+    }
+    if (!(await this._confirmLeave())) return false;
+    try {
+      // Imported projects get a fresh identity and a new storage location, so
+      // opening a downloaded copy never overwrites the project it came from.
+      parsed.id = uid('p');
+      const location = await storage.newLocation(parsed.name, parsed.id).catch(() => null);
+      this.setProject(parsed, location);
+      if (location) await this.save({ quiet: true });
+      toast(`Opened ${f.name}.`, { kind: 'success' });
+      return true;
+    } catch (err) {
+      toast(err.message, { kind: 'error', title: 'Could not open the file' });
+      return false;
+    }
   }
 
   showAlphaNotice() {
@@ -171,8 +352,10 @@ export class App extends Emitter {
     clear(root);
     this.menubar = createMenubar();
     this.docTitle = h('div.doc-title', { 'aria-live': 'polite' });
-    this.themeBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Theme', 'data-tip': 'Theme', onClick: () => this._themeMenu() });
+    this.themeBtn = h('button.icon-btn.theme-btn', { type: 'button', 'aria-label': 'Theme', 'data-tip': 'Theme', onClick: () => this._themeMenu() });
     this.accountEl = h('div.account');
+    // Filled once the SDK is known, where it has <puter-user-menu> (see user-menu.js).
+    this.userMenuEl = userMenuSlot();
     this.saveBadge = h('span.small.muted.phone-hide', { 'aria-live': 'polite', style: { margin: '0 6px', whiteSpace: 'nowrap' } });
     const quick = (cmd, ico, label, extra = '') => h(`button.icon-btn${extra}`, { type: 'button', 'aria-label': label, 'data-tip': label, 'data-kbd': this.commands.get(cmd)?.shortcut || '', onClick: () => this.commands.run(cmd) }, icon(ico, 17));
     const titlebar = h('header.titlebar', { role: 'banner' },
@@ -186,11 +369,12 @@ export class App extends Emitter {
       this.docTitle,
       this.saveBadge,
       h('button.icon-btn.compact-only.phone-hide', { type: 'button', 'aria-label': 'Design panels', 'data-tip': 'Properties and components', onClick: () => this._toggleDrawer('right') }, icon('panel-right', 17)),
-      h('button.search-box', { type: 'button', 'aria-label': 'Search commands', onClick: () => this.commandPalette() }, icon('search', 14), h('span', 'Search commands'), h('kbd', 'Ctrl K')),
+      h('button.search-box', { type: 'button', 'aria-keyshortcuts': isMac ? 'Meta+K' : 'Control+K', onClick: () => this.commandPalette() }, icon('search', 14), h('span', 'Search commands'), h('kbd', { 'aria-hidden': 'true' }, shortcutLabel('Mod+K'))),
       h('span.alpha-tag', { title: 'Early preview: features may change' }, 'Alpha'),
       this.themeBtn,
       h('a.icon-btn', { href: REPO_URL, target: '_blank', rel: 'noopener noreferrer', 'aria-label': 'Source code on GitHub (opens in a new tab)', 'data-tip': 'Source code on GitHub' }, icon('github', 17)),
-      this.accountEl);
+      this.accountEl,
+      this.userMenuEl);
     this.renderThemeButton();
 
     // Panels.
@@ -205,19 +389,22 @@ export class App extends Emitter {
 
     this.leftDock = this._dock('left', LEFT_PANELS, 'Project panels');
     this.rightDock = this._dock('right', RIGHT_PANELS, 'Design panels');
-    this.bottomDock = h('section.dock.dock-bottom', { 'aria-label': 'Messages', hidden: true }, h('div.resizer', { 'aria-hidden': 'true' }), this.panels.messages.el);
+    // No landmark of its own: the Messages panel inside it is the labelled region.
+    this.bottomDock = h('div.dock.dock-bottom', { hidden: true }, h('div.resizer', { 'aria-hidden': 'true' }), this.panels.messages.el);
     this._resizer(this.bottomDock.firstChild, 'bottom');
 
     this.docTabs = h('div.doc-tabs');
     this.editorHost = h('div.editor-host');
     this.center = h('main.center#main', { tabindex: -1 }, this.docTabs, this.editorHost, this.bottomDock);
     this.sideStrip = h('div.side-strip', { role: 'toolbar', 'aria-label': 'Panels', 'aria-orientation': 'vertical' });
-    this.scrim = h('div.scrim', { hidden: true, onClick: () => this.closeDrawers() });
+    this.scrim = h('div.scrim', { hidden: true, onClick: () => this.closeDrawers({ restoreFocus: true }) });
     this.workspace = h('div.workspace', this.leftDock.el, this.center, this.rightDock.el, this.sideStrip, this.scrim);
 
     this.status = h('footer.statusbar', { role: 'contentinfo', 'aria-label': 'Status' });
     this.mobileBar = h('div.mobile-bar', { role: 'toolbar', 'aria-label': 'Quick actions' });
-    root.append(titlebar, this.menubar.el, this.workspace, this.status, this.mobileBar);
+    // A region landmark around the phone toolbar, like the status bar it replaces.
+    const mobileRegion = h('section.mobile-region', { 'aria-label': 'Quick actions' }, this.mobileBar);
+    root.append(titlebar, this.menubar.el, this.workspace, this.status, mobileRegion);
     // The mobile bar replaces the status bar row on phones.
     root.style.gridTemplateRows = '';
     this.refreshMenus();
@@ -264,8 +451,10 @@ export class App extends Emitter {
 
   _resizer(handle, side) {
     handle.addEventListener('pointerdown', (e) => {
+      // One drag at a time, with the primary button or a touch.
+      if (e.button !== 0 || handle.classList.contains('dragging')) return;
       e.preventDefault();
-      handle.setPointerCapture(e.pointerId);
+      handle.setPointerCapture?.(e.pointerId);
       handle.classList.add('dragging');
       const start = { x: e.clientX, y: e.clientY };
       const prop = side === 'left' ? '--dock-left-w' : side === 'right' ? '--dock-right-w' : '--dock-bottom-h';
@@ -277,14 +466,17 @@ export class App extends Emitter {
         const v = Math.max(side === 'bottom' ? 90 : 180, Math.min(max, startSize + d));
         document.documentElement.style.setProperty(prop, `${v}px`);
       };
+      // A drag ends on release, and also when the browser takes the pointer
+      // away (pointercancel on touch, lost capture), or it would stay stuck.
+      const ends = ['pointerup', 'pointercancel', 'lostpointercapture'];
       const up = () => {
         handle.classList.remove('dragging');
         handle.removeEventListener('pointermove', move);
-        handle.removeEventListener('pointerup', up);
+        for (const t of ends) handle.removeEventListener(t, up);
         uiState.set(prop, getComputedStyle(document.documentElement).getPropertyValue(prop).trim());
       };
       handle.addEventListener('pointermove', move);
-      handle.addEventListener('pointerup', up);
+      for (const t of ends) handle.addEventListener(t, up);
     });
     const saved = uiState.get(side === 'left' ? '--dock-left-w' : side === 'right' ? '--dock-right-w' : '--dock-bottom-h', null);
     if (saved) document.documentElement.style.setProperty(side === 'left' ? '--dock-left-w' : side === 'right' ? '--dock-right-w' : '--dock-bottom-h', saved);
@@ -339,8 +531,10 @@ export class App extends Emitter {
     if (id === 'messages') { this.setBottomDock(true); return; }
     const left = LEFT_PANELS.includes(id);
     if (left) { this.leftTab = id; this.leftOpen = true; uiState.set('leftOpen', true); } else { this.rightTab = id; this.rightOpen = true; uiState.set('rightOpen', true); }
-    if (this.isCompact) { this._drawerLeft = left; this._drawerRight = !left; }
+    const wasOpen = left ? this._drawerLeft : this._drawerRight;
+    if (this.isCompact) { this._noteDrawerOpener(); this._drawerLeft = left; this._drawerRight = !left; }
     this.applyDocks();
+    if (this.isCompact && !focus && !wasOpen) this._focusDrawer(left ? 'left' : 'right');
     if (focus) {
       const panel = this.panels[id];
       const target = focusSearch ? panel.el.querySelector('input[type=search]') : panel.el.querySelector('input, button, [tabindex="0"]');
@@ -361,11 +555,37 @@ export class App extends Emitter {
     if (open) this.panels.messages.render();
   }
 
-  closeDrawers() {
+  /**
+   * Closes the drawers. Dismissing them (Escape, the scrim) returns focus to
+   * the control that opened them; otherwise (a document or part was chosen in
+   * them) focus goes to the canvas.
+   */
+  closeDrawers({ restoreFocus = false } = {}) {
+    const wasOpen = this._drawerLeft || this._drawerRight;
     this._drawerLeft = false;
     this._drawerRight = false;
     this.applyDocks();
-    this.activeEditor?.canvas.focus();
+    const opener = this._drawerOpener;
+    this._drawerOpener = null;
+    if (restoreFocus && wasOpen && opener?.isConnected && !opener.closest('[hidden]')) opener.focus();
+    if (document.activeElement !== opener || !restoreFocus) this.activeEditor?.canvas.focus();
+  }
+
+  /** Remembers what had focus before a drawer opened (kept while switching drawers). */
+  _noteDrawerOpener() {
+    const a = document.activeElement;
+    if (this._drawerLeft || this._drawerRight) return;
+    this._drawerOpener = a && a !== document.body ? a : null;
+  }
+
+  /**
+   * Moves focus into an opened drawer, onto its selected panel tab: from
+   * there Tab reaches the panel and Escape still closes the drawer (a field
+   * would take Escape for itself).
+   */
+  _focusDrawer(side) {
+    const dock = side === 'left' ? this.leftDock : this.rightDock;
+    dock.tabs.querySelector('[aria-selected="true"]')?.focus({ preventScroll: true });
   }
 
   resetLayout() {
@@ -388,7 +608,6 @@ export class App extends Emitter {
 
   _themeMenu() {
     openMenu([{ command: 'theme.system' }, { command: 'theme.light' }, { command: 'theme.dark' }], { anchor: this.themeBtn, label: 'Theme' });
-    setTimeout(() => this.renderThemeButton(), 0);
   }
 
   _mobileMenu(e) {
@@ -414,8 +633,12 @@ export class App extends Emitter {
   }
 
   _toggleDrawer(side) {
+    const opening = side === 'left' ? !this._drawerLeft : !this._drawerRight;
+    if (opening) this._noteDrawerOpener();
     if (side === 'left') { this._drawerLeft = !this._drawerLeft; this._drawerRight = false; } else { this._drawerRight = !this._drawerRight; this._drawerLeft = false; }
     this.applyDocks();
+    if (opening) this._focusDrawer(side);
+    else this._drawerOpener = null;
   }
 
   // ---------- Account ----------
@@ -423,6 +646,9 @@ export class App extends Emitter {
   renderAccount() {
     const el = this.accountEl;
     clear(el);
+    // puter.js's user menu holds the account where it renders.
+    el.hidden = !!this.userMenu;
+    if (this.userMenu) return;
     if (!P.puter()) return;
     if (!this.user) {
       if (this.env === 'app') return;
@@ -443,27 +669,39 @@ export class App extends Emitter {
   async signIn() {
     try {
       await P.signIn();
-      await this._loadUser();
-      this.renderAccount();
-      this.userLibrary.load();
-      toast(`Signed in as ${this.user?.username || 'you'}. New projects are saved to your Puter cloud.`, { kind: 'success' });
-      if (this.project && this.location?.type === 'local') {
-        toast('This project is stored in this browser only.', {
-          title: 'Keep it in your cloud?', timeout: 0,
-          actions: [{ label: 'Move to cloud', primary: true, run: () => this.moveToCloud() }, { label: 'Not now' }],
-        });
-      }
+      await this._signedIn();
     } catch (err) {
       if (err?.error !== 'auth_window_closed') toast('Sign in did not complete.', { kind: 'info' });
+    }
+  }
+
+  /** After signing in here, or after puter.js's user menu signed in. */
+  async _signedIn() {
+    await this._loadUser();
+    this.renderAccount();
+    this.userLibrary.load();
+    toast(`Signed in as ${this.user?.username || 'you'}. New projects are saved to your Puter cloud.`, { kind: 'success' });
+    if (this.project && this.location?.type === 'local') {
+      toast('This project is stored in this browser only.', {
+        title: 'Keep it in your cloud?', timeout: 0,
+        actions: [{ label: 'Move to cloud', primary: true, run: () => this.moveToCloud() }, { label: 'Not now' }],
+      });
     }
   }
 
   async signOut() {
     if (this.project?.dirty) await this.save();
     await P.signOut();
+    await this._signedOut();
+  }
+
+  /** After signing out here, or after puter.js's user menu signed out by itself. */
+  async _signedOut() {
     this.user = null;
     this.picture = null;
     this.renderAccount();
+    // My library is the account's: show the one kept in this browser again.
+    this.userLibrary.load();
     if (this.location?.type === 'cloud') await this.closeProject(true);
     toast('Signed out.');
   }
@@ -491,9 +729,16 @@ export class App extends Emitter {
   setProject(project, location) {
     this._disposeEditors();
     this._unsubProject?.();
+    // Check results belong to the project they were run on.
+    this.panels.messages.set([], '');
     this.project = project;
     this.location = location;
     this.saveState = project.dirty ? 'dirty' : 'saved';
+    // Autosave and version timing belong to one project; start afresh.
+    clearTimeout(this._autosaveTimer);
+    this._dirtySince = 0;
+    this._lastVersionAt = 0;
+    this._saveErrorShown = false;
     const offs = [
       project.on('docchange', () => this._onProjectChanged()),
       project.on('meta', () => this._onProjectChanged()),
@@ -578,17 +823,31 @@ export class App extends Emitter {
   async openLocation(location, { quiet = false } = {}) {
     if (this.project && storage.sameLocation(location, this.location)) return true;
     if (!(await this._confirmLeave())) return false;
+    // Opens can overlap (a slow file, then another choice): the last one asked for wins.
+    const token = (this._openToken = (this._openToken || 0) + 1);
+    // Changes the user has just chosen to discard are not asked about again below.
+    const open = this.project;
+    const stamp = () => open.docs.map((d) => `${d.id}:${d.store.revision}`).join();
+    let discarded = open?.dirty ? stamp() : null;
+    const offMeta = open?.on('meta', () => { discarded = null; });
     try {
       const text = await storage.loadText(location);
       const project = parseProject(text);
+      if (token !== this._openToken) return false;
+      // Edits made to the open project while this one loaded are saved or asked about.
+      const edited = this.project?.dirty && !(this.project === open && discarded !== null && discarded === stamp());
+      if (edited && (!(await this._confirmLeave()) || token !== this._openToken)) return false;
       project.markSaved();
       this.setProject(project, location);
       storage.rememberRecent({ location, name: project.name });
       return true;
     } catch (err) {
-      if (!quiet) toast(`Could not open the project: ${P.isMissing(err) ? 'the file no longer exists.' : err.message}`, { kind: 'error' });
+      const why = P.isMissing(err) ? 'the file no longer exists.' : fileError(err);
+      if (!quiet) toast(`Could not open the project: ${why}`, { kind: 'error' });
       if (P.isMissing(err)) storage.forgetRecent(location);
       return false;
+    } finally {
+      offMeta?.();
     }
   }
 
@@ -608,25 +867,14 @@ export class App extends Emitter {
 
   async importFromDevice() {
     const files = await pickFiles('.circuits,.json,.kicad_sch,.kicad_pcb,.kicad_pro');
-    if (!files.length) return;
-    if (files.some((f) => /\.kicad_(sch|pcb|pro)$/i.test(f.name))) { await this.importKicad(files); return; }
-    const f = { text: await files[0].text(), name: files[0].name.replace(/\.(circuits|json)$/i, '') };
-    if (!(await this._confirmLeave())) return;
-    try {
-      const project = parseProject(f.text);
-      // Imported projects get a fresh identity and a new storage location.
-      const location = await storage.newLocation(project.name, project.id).catch(() => null);
-      this.setProject(project, location);
-      if (location) await this.save({ quiet: true });
-      toast(`Opened ${f.name}.`, { kind: 'success' });
-    } catch (err) { toast(err.message, { kind: 'error', title: 'Could not open the file' }); }
+    if (files.length) await this.openDeviceFiles(files);
   }
 
   /** Imports KiCad schematics and boards as a new project. */
   async importKicad(fileList) {
     const files = fileList || await pickFiles('.kicad_sch,.kicad_pcb,.kicad_pro');
-    if (!files.length) return;
-    if (!(await this._confirmLeave())) return;
+    if (!files.length) return false;
+    if (!(await this._confirmLeave())) return false;
     const t = toast('Importing...', { timeout: 0 });
     try {
       const { importKicad } = await import('../io/kicad/index.js');
@@ -641,8 +889,10 @@ export class App extends Emitter {
         this.setBottomDock(true);
       }
       toast(`Imported ${files.length} file${files.length === 1 ? '' : 's'}${warnings.length ? ` with ${warnings.length} note${warnings.length === 1 ? '' : 's'} (see Messages)` : ''}. Run Compile and a design rule check to review the result.`, { kind: 'success', title: 'Import finished', timeout: 8000 });
+      return true;
     } catch (err) {
       toast(err.message || String(err), { kind: 'error', title: 'Import failed' });
+      return false;
     } finally { t.close(); }
   }
 
@@ -657,25 +907,39 @@ export class App extends Emitter {
       if (auto) return false;
       try { this.location = await storage.newLocation(p.name, p.id); } catch (err) { toast(err.message, { kind: 'error' }); return false; }
     }
-    if (this._saving) { this._saveAgain = true; return this._saving; }
+    if (this._saving) {
+      if (auto) { this._saveAgain = true; return this._saving; }
+      // Asked for by the user: once this write is done, write again what was edited after it began.
+      return this._saving.then(() => (this.project === p && p.dirty ? this.save({ quiet }) : !p.dirty));
+    }
     clearTimeout(this._autosaveTimer);
     this.saveState = 'saving';
     this.updateTitle();
     const revisions = p.docs.map((d) => d.store.revision);
+    // Renames, added or removed documents and library changes do not move a
+    // document's revision, so they are watched for separately.
+    let metaChanged = false;
+    const offMeta = p.on('meta', () => { metaChanged = true; });
     const run = (async () => {
       try {
         const text = JSON.stringify(p.toJSON());
-        this.location = await storage.saveText(this.location, p.name, text);
+        const location = await storage.saveText(this.location, p.name, text);
         // Only mark saved if nothing changed while writing.
-        if (p.docs.every((d, i) => d.store.revision === revisions[i])) p.markSaved();
+        if (!metaChanged && p.docs.every((d, i) => d.store.revision === revisions[i])) p.markSaved();
+        // Another project may have opened while writing: the location, the
+        // badge and the timers are its own now.
+        if (this.project !== p) { recordVersion(location, p.id, text); return true; }
+        this.location = location;
         this.saveState = p.dirty ? 'dirty' : 'saved';
         this._dirtySince = 0;
+        this._saveErrorShown = false; // a later failure is a new problem to report
         try { localStorage.setItem(LAST_KEY, JSON.stringify(this.location)); } catch { /* storage unavailable */ }
         if (!auto && !quiet) announce('Project saved');
         // Keep a restorable version (throttled while autosaving).
-        recordVersion(this.location, p.id, text, { auto, lastAt: this._lastVersionAt || 0 }).then((at) => { this._lastVersionAt = at; });
+        recordVersion(this.location, p.id, text, { auto, lastAt: this._lastVersionAt || 0 }).then((at) => { if (this.project === p) this._lastVersionAt = at; });
         return true;
       } catch (err) {
+        if (this.project !== p) return false;
         this.saveState = 'error';
         if (!auto || !this._saveErrorShown) {
           this._saveErrorShown = true;
@@ -683,6 +947,7 @@ export class App extends Emitter {
         }
         return false;
       } finally {
+        offMeta();
         this._saving = null;
         this.updateTitle();
         this.renderTabs();
@@ -713,9 +978,19 @@ export class App extends Emitter {
     }
     const name = await promptDialog({ title: 'Save a copy', label: 'Project name', value: `${p.name} copy`, confirm: 'Save', validate: (v) => (!v ? 'Enter a name' : null) });
     if (!name) return;
+    // Find the new location first: if that fails, the project must stay as
+    // it was, or its next save would write the copy over the original.
+    const id = `${p.id}-${Date.now().toString(36)}`;
+    let location;
+    try {
+      location = await storage.newLocation(name, id);
+    } catch (err) {
+      toast(`Could not save a copy: ${err.message}`, { kind: 'error' });
+      return;
+    }
     p.rename(name);
-    p.id = `${p.id}-${Date.now().toString(36)}`;
-    this.location = await storage.newLocation(name, p.id);
+    p.id = id;
+    this.location = location;
     await this.save();
     this.panels.projects.refresh();
   }
@@ -740,6 +1015,8 @@ export class App extends Emitter {
 
   /** Asks before replacing a project with unsaved changes. */
   async _confirmLeave() {
+    // Components open in the editor first: saving one changes the project.
+    for (const id of [...this._libDocs.keys()]) if (!(await this._confirmCloseLib(id))) return false;
     const p = this.project;
     if (!p || !p.dirty) return true;
     if (this.location) { await this.save({ quiet: true }); if (!p.dirty) return true; }
@@ -758,10 +1035,12 @@ export class App extends Emitter {
     this._unsubProject?.();
     this.project = null;
     this.location = null;
+    this.panels.messages.set([], '');
     try { localStorage.removeItem(LAST_KEY); } catch { /* storage unavailable */ }
     this.showStart();
     this.panels.projects.refresh();
     this.updateTitle();
+    this.updateStatus();
     this.emit('project', null);
   }
 
@@ -790,7 +1069,10 @@ export class App extends Emitter {
     ed.on('highlight', () => { if (this.isPanelVisible('navigator')) this.panels.navigator.refresh(); });
     ed.on('drc', () => { if (this.activeEditor === ed) this.updateStatus(); });
     ed.on('pours', () => { if (this.view3dOpen && this.activeEditor === ed) this._update3d(); });
-    ed.doc.store.on('change', () => { if (this.view3dOpen && this.activeEditor === ed) { clearTimeout(this._3dTimer); this._3dTimer = setTimeout(() => this._update3d(), 300); } });
+    const offStore = ed.doc.store.on('change', () => { if (this.view3dOpen && this.activeEditor === ed) { clearTimeout(this._3dTimer); this._3dTimer = setTimeout(() => this._update3d(), 300); } });
+    // The document outlives the editor (tabs close and reopen), so let go of it.
+    const dispose = ed.dispose.bind(ed);
+    ed.dispose = () => { offStore(); dispose(); };
     this._buildActiveBar(ed);
     return ed;
   }
@@ -801,6 +1083,11 @@ export class App extends Emitter {
     this.hideStart();
     if (!this.openTabs.includes(id)) this.openTabs.push(id);
     let ed = this.editors.get(id);
+    // Browsers keep a limited number of WebGL contexts and drop the oldest
+    // for good, which leaves that editor's canvas blank: with many documents
+    // open, an editor that lost its context is rebuilt when it is shown.
+    let view = null;
+    if (ed?.renderer?.gl?.isContextLost?.()) { view = { ...ed.renderer.view }; ed.dispose(); this.editors.delete(id); ed = null; }
     if (!ed) { ed = this._createEditor(doc); this.editors.set(id, ed); }
     if (this.view3dOpen && this.activeDocId !== id) this.set3d(false);
     this.activeDocId = id;
@@ -816,6 +1103,7 @@ export class App extends Emitter {
     if (this.isCompact) this.closeDrawers();
     // Size the view now (layout is synchronous) so coordinates are valid at once.
     ed._resize();
+    if (view && ed.renderer) { Object.assign(ed.renderer.view, view); ed.onViewChanged(); }
     ed.requestRender(true);
     ed.canvas.focus({ preventScroll: true });
   }
@@ -851,6 +1139,9 @@ export class App extends Emitter {
   removeDoc(id) {
     this.closeTab(id);
     this.project.removeDoc(id);
+    // Its check results would otherwise point into whichever document is open.
+    const msgs = this.panels.messages;
+    if (msgs.items.some((m) => m.docId === id)) { msgs.set(msgs.items.filter((m) => m.docId !== id), msgs.source); this.updateStatus(); }
   }
 
   addDoc(kind) {
@@ -1152,6 +1443,7 @@ export class App extends Emitter {
   }
 
   focusMessage(m) {
+    if (m.docId && !this._doc(m.docId)) return;
     if (m.docId) this.openDoc(m.docId);
     const ed = this.activeEditor;
     if (!ed) return;
@@ -1181,12 +1473,13 @@ export class App extends Emitter {
     else { const b = this.project.boards[0]; this.openDoc(b.id); dialogs.boardInfoDialog(this, this.editors.get(b.id)); }
   }
 
+  /** Resolves to false when the user chose not to remove the inner layers. */
   async setCopperLayers(n) {
     const ed = this.activeEditor;
     if (ed?.kind !== 'pcb' || ed.copperCount === n) return;
     const keep = new Set(copperLayers(n));
     const lost = [...ed.doc.items()].filter((o) => o.layer && copperLayers(6).includes(o.layer) && !keep.has(o.layer));
-    if (lost.length && !(await confirmDialog({ title: 'Remove inner layers', message: `${lost.length} object${lost.length === 1 ? ' is' : 's are'} on layers that will be removed and will be deleted.`, confirm: 'Remove layers', danger: true }))) return;
+    if (lost.length && !(await confirmDialog({ title: 'Remove inner layers', message: `${lost.length} object${lost.length === 1 ? ' is' : 's are'} on layers that will be removed and will be deleted.`, confirm: 'Remove layers', danger: true }))) return false;
     ed.doc.store.transact('Change copper layers', (s) => { s.update('board', { copper: n }); for (const o of lost) s.remove(o.id); });
     if (!keep.has(ed.activeLayer)) ed.setActiveLayer('top');
     ed._renderLayerTabs();
@@ -1218,6 +1511,8 @@ export class App extends Emitter {
 
   async set3d(on) {
     const ed = this.activeEditor;
+    // Invalidates an open still loading its modules (a quick double press of 3).
+    const token = (this._3dToken = (this._3dToken || 0) + 1);
     if (!on || ed?.kind !== 'pcb') {
       if (this.view3dOpen) {
         this.view3d?.viewer.dispose();
@@ -1227,12 +1522,15 @@ export class App extends Emitter {
         this.view3dOpen = false;
         this.updateActiveBar();
         this.refreshMenus();
-        ed?.canvas.focus();
+        // The 3D view's context may have pushed out the board's own (see openDoc).
+        if (ed?.renderer?.gl?.isContextLost?.() && this.activeDocId === ed.doc.id) this.openDoc(ed.doc.id);
+        else ed?.canvas.focus();
       }
       return;
     }
     if (this.view3dOpen) return;
     const [{ createViewer3D }, { buildBoardScene }] = await Promise.all([import('../render/viewer3d.js'), import('../render/mesh3d.js')]);
+    if (token !== this._3dToken || this.view3dOpen || this.activeEditor !== ed) return;
     const canvas = h('canvas', { tabindex: 0, 'aria-label': `3D view of ${ed.doc.name}. Drag to orbit, right drag to pan, scroll to zoom. Press 2 to return to 2D.` });
     const back = h('button.btn.sm', { type: 'button', onClick: () => this.set3d(false) }, icon('view-2d', 14), '2D view');
     const views = h('div.activebar.view3d-bar', { role: 'toolbar', 'aria-label': '3D view' }, back, h('span.ab-sep'),
@@ -1247,6 +1545,8 @@ export class App extends Emitter {
     }
     this.view3d = { el, viewer, buildBoardScene, textStrokes, editor: ed };
     this.view3dOpen = true;
+    // A 2D tool (routing, a half-drawn outline) cannot be used from the 3D view.
+    if (ed.tool !== ed.select) ed.setTool(ed.select);
     ed.activeBar.hidden = true;
     ed.hud.hidden = true;
     this._update3d();
@@ -1279,8 +1579,8 @@ export class App extends Emitter {
   }
 
   async _fills(doc, ed) {
-    if (ed && ed.pourFills) return ed.pourFills;
-    return this.kernel.pours(doc.snapshot(), this.project.library);
+    // The open editor's fills, once they match the board as it is now.
+    return (await ed?.currentFills()) || this.kernel.pours(doc.snapshot(), this.project.library);
   }
 
   async exportFabrication() {
@@ -1299,7 +1599,7 @@ export class App extends Emitter {
       }
       const { buildFabricationZip } = await import('../io/fabrication.js');
       const nl = exportShape(this.project.netlist(), this.project.sheetObjects(), this.project.library);
-      const zip = buildFabricationZip(this.project.toJSON(), doc.id, { pourFills: fills, netlist: nl, untentVias: opts.untentVias });
+      const zip = buildFabricationZip(this.project.toJSON(), doc.id, { pourFills: fills, netlist: nl, untentVias: opts.untentVias, units: this.settings.get('units') });
       storage.download(new Blob([zip], { type: 'application/zip' }), `${storage.safeName(this.project.name)}-${storage.safeName(doc.name.replace(/\.pcb$/i, ''))}-fabrication.zip`);
       toast('Fabrication package downloaded.', { kind: 'success' });
     } catch (err) {
@@ -1311,7 +1611,7 @@ export class App extends Emitter {
     const { doc, ed } = this._board();
     if (!doc) return;
     const [{ exportGerbers }, { zipSync, strToU8 }] = await Promise.all([import('../io/gerber.js'), import('fflate')]);
-    const files = exportGerbers(doc.snapshot(), this.project.library, { pourFills: await this._fills(doc, ed) });
+    const files = exportGerbers(doc.snapshot(), this.project.library, { pourFills: await this._fills(doc, ed), units: this.settings.get('units') });
     const zip = zipSync(Object.fromEntries(files.map((f) => [f.name, strToU8(f.content)])));
     storage.download(new Blob([zip], { type: 'application/zip' }), `${storage.safeName(doc.name.replace(/\.pcb$/i, ''))}-gerber.zip`);
   }
@@ -1332,8 +1632,9 @@ export class App extends Emitter {
   async exportPnp() {
     const { doc } = this._board();
     if (!doc) return;
-    const { pickAndPlace } = await import('../io/pnp.js');
-    storage.download(pickAndPlace(doc.snapshot(), this.project.library), `${storage.safeName(doc.name.replace(/\.pcb$/i, ''))}-pick-and-place.csv`, 'text/csv');
+    const { pickAndPlace, unpopulated } = await import('../io/pnp.js');
+    const skip = unpopulated(this.project.toJSON());
+    storage.download(pickAndPlace(doc.snapshot(), this.project.library, { skip }), `${storage.safeName(doc.name.replace(/\.pcb$/i, ''))}-pick-and-place.csv`, 'text/csv');
   }
 
   async exportNetlist() {
@@ -1356,7 +1657,7 @@ export class App extends Emitter {
     if (ed.kind === 'pcb') {
       const { boardToSvgView } = await import('../io/board-svg.js');
       const layers = [...copperLayers(ed.copperCount), 'topOverlay', 'bottomOverlay', 'mech1', 'multi', 'keepout'].filter((l) => ed.isLayerVisible(l));
-      return boardToSvgView(ed.doc, this.project.library, { layers, pourFills: ed.pourFills, colors: this.settings.get('layerColors'), theme: theme === 'print' ? 'light' : theme, active: ed.activeLayer });
+      return boardToSvgView(ed.doc, this.project.library, { layers, pourFills: (await ed.currentFills()) || ed.pourFills, colors: this.settings.get('layerColors'), theme: theme === 'print' ? 'light' : theme, active: ed.activeLayer });
     }
     return null;
   }
@@ -1365,7 +1666,8 @@ export class App extends Emitter {
     const ed = this.activeEditor;
     if (!ed) return;
     const svg = await this._svgOf(ed, 'light');
-    storage.download(svg, `${storage.safeName(ed.doc.name)}.svg`, 'image/svg+xml');
+    if (!svg) return;
+    storage.download(svg, `${storage.safeName(ed.doc.name.replace(/\.(sch|pcb)$/i, ''))}.svg`, 'image/svg+xml');
   }
 
   /** Prints the active document through the browser (also saves as PDF). */
@@ -1373,10 +1675,11 @@ export class App extends Emitter {
     const ed = this.activeEditor;
     if (!ed) return;
     const svg = await this._svgOf(ed, 'print');
+    if (!svg) return;
     const frame = h('iframe', { title: 'Print preview', style: { position: 'fixed', right: '0', bottom: '0', width: '0', height: '0', border: '0' } });
     document.body.append(frame);
     const landscape = ed.kind === 'sch' ? ed.doc.sheet.orientation !== 'portrait' : true;
-    const docHtml = `<!doctype html><html><head><meta charset="utf-8"><title>${ed.doc.name}</title><style>@page{size:${landscape ? 'landscape' : 'portrait'};margin:8mm}html,body{margin:0;background:#fff}svg{width:100%;height:auto;max-height:100vh;display:block}</style></head><body>${svg}</body></html>`;
+    const docHtml = `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(ed.doc.name)}</title><style>@page{size:${landscape ? 'landscape' : 'portrait'};margin:8mm}html,body{margin:0;background:#fff}svg{width:100%;height:auto;max-height:100vh;display:block}</style></head><body>${svg}</body></html>`;
     frame.srcdoc = docHtml;
     frame.addEventListener('load', () => {
       try { frame.contentWindow.focus(); frame.contentWindow.print(); } catch { toast('Printing is blocked in this browser.', { kind: 'error' }); }
@@ -1384,3 +1687,6 @@ export class App extends Emitter {
     }, { once: true });
   }
 }
+
+const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+const escapeHtml = (s) => String(s).replace(/[&<>"]/g, (c) => HTML_ESCAPES[c]);

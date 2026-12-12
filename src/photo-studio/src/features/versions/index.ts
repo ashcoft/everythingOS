@@ -12,7 +12,8 @@ import { escapeXML } from '../../model/assets';
 import { replaceDocument, type PhotoDocument } from '../../model/document';
 import { deserialize, serialize } from '../../model/serialization';
 import { formDialog } from '../../ui/dialog';
-import { relativeTime, VersionStore, type VersionEntry, type VersionKind } from '../../persistence/versions';
+import { relativeTime, VersionStore, versionFileKey, type VersionEntry, type VersionKind } from '../../persistence/versions';
+import { openedFiles } from '../../app/app-events';
 import { documentThumbnail } from './thumbs';
 import { installRecovery, recoveryTick } from './recovery';
 import { warnOnce } from '../preferences/warnings';
@@ -20,45 +21,53 @@ import { warnOnce } from '../preferences/warnings';
 const store = new VersionStore();
 const kindLabel: Record<VersionKind, string> = { auto: 'Autosave', save: 'Saved', named: 'Named' };
 // Per panel: the document listed and its versions.
-let listed: { docId: string; list: VersionEntry[]; urls: string[] } | undefined;
+let listed: { docId: string; file?: string; list: VersionEntry[]; urls: string[] } | undefined;
+/** The file a session's versions are also found by. */
+const fileOf = (s: DocumentSession) => versionFileKey(s.storage.path, openedFiles.get(s));
 let revision = 0;
 let previewing: { id: string; name: string; docId: string } | undefined;
 
 /** Store a version of a session's current document. */
 export async function addVersion(e: Editor, s: DocumentSession, name: string, kind: VersionKind, project?: Blob) {
-  const doc = s.doc;
+  // Save pickers release the editor: their project can predate the current edits.
+  const doc = project ? s.saved ?? s.doc : s.doc;
+  const extrasRevision = project ? s.savedExtrasRevision : s.extrasRevision;
   const blob = project ?? (await serialize(doc, s.assets));
-  const thumb = await documentThumbnail(e, s).catch(() => undefined);
-  const v = await store.add({ docId: doc.id, docName: doc.name, name, kind, width: doc.width, height: doc.height, thumb }, blob, e.preferences.versionsPerDocument);
-  lastVersioned.set(s, doc);
+  const thumb = await documentThumbnail(e, s, 192, doc).catch(() => undefined);
+  const file = fileOf(s);
+  const v = await store.add({ docId: doc.id, ...(file ? { file } : {}), docName: doc.name, name, kind, width: doc.width, height: doc.height, thumb }, blob, e.preferences.versionsPerDocument);
+  lastVersioned.set(s, { doc, extrasRevision });
   revision++;
   refresh(e);
   return v;
 }
 // The document state each session last stored as a version.
-const lastVersioned = new WeakMap<DocumentSession, PhotoDocument>();
+const lastVersioned = new WeakMap<DocumentSession, { doc: PhotoDocument; extrasRevision: number }>();
 /** Autosave interval: a version of every document changed since its last one. */
 export async function autosaveVersions(e: Editor) {
   if (!e.preferences.versionsOnSave) return;
   for (const s of e.sessions) {
-    if (!s.hasDocument || !s.dirty || lastVersioned.get(s) === s.doc || s.saveHandler) continue;
-    await addVersion(e, s, 'Autosave', 'auto');
+    const previous = lastVersioned.get(s);
+    if (!s.hasDocument || !s.dirty || (previous?.doc === s.doc && previous.extrasRevision === s.extrasRevision) || s.saveHandler) continue;
+    // One document that cannot be stored does not stop the others.
+    await addVersion(e, s, 'Autosave', 'auto').catch((error) => console.error(error));
   }
 }
 
 function refresh(e: Editor) {
+  for (const u of listed?.urls ?? []) if (u) URL.revokeObjectURL(u);
   listed = undefined;
   e.dock?.update();
 }
 
-async function loadDocument(e: Editor, id: string, into = e.assets) {
+async function loadDocument(id: string, into?: Editor['assets']) {
   const blob = await store.project(id);
   if (!blob) throw new Error('This version is no longer stored in this browser.');
   return deserialize(blob, into);
 }
 async function preview(e: Editor, v: VersionEntry) {
   if (previewing?.id === v.id) return exitPreview(e);
-  const { document } = await loadDocument(e, v.id);
+  const { document } = await loadDocument(v.id, e.assets);
   e.modal?.cancel();
   previewing = { id: v.id, name: v.name, docId: e.doc.id };
   // Any other edit or command ends the preview without changing the document.
@@ -74,14 +83,14 @@ function exitPreview(e: Editor) {
   e.update();
 }
 async function restore(e: Editor, v: VersionEntry) {
-  const { document } = await loadDocument(e, v.id);
+  const { document } = await loadDocument(v.id, e.assets);
   exitPreview(e);
   e.command(`Restore Version “${v.name}”`, (d) => replaceDocument(d, document, { id: d.id, name: d.name }));
   e.fit();
   e.message(`Restored “${v.name}”. Undo returns to the state before.`);
 }
 async function openCopy(e: Editor, v: VersionEntry) {
-  const loaded = await loadDocument(e, v.id, undefined);
+  const loaded = await loadDocument(v.id);
   exitPreview(e);
   const s = e.sessionForOpen();
   s.assets = loaded.assets;
@@ -136,7 +145,8 @@ const versionsPanel: Panel = {
   },
   update: (e, el) => {
     const docId = e.doc.id;
-    const key = `${docId}:${revision}:${previewing?.id ?? ''}:${e.hasDocument}`;
+    const file = fileOf(e.session);
+    const key = `${docId}:${file ?? ''}:${revision}:${previewing?.id ?? ''}:${e.hasDocument}`;
     if (el.dataset.key === key) return;
     el.dataset.key = key;
     const draw = () => {
@@ -150,10 +160,12 @@ const versionsPanel: Panel = {
           : '<p class="versions-empty">No versions yet. Versions are kept when you save, at the autosave interval, and with Save Version.</p>';
       el.innerHTML = head + banner + body;
     };
-    if (listed?.docId === docId) return draw();
-    void store.list(docId).then((list) => {
+    if (listed?.docId === docId && listed.file === file) return draw();
+    void store.list(docId, file).then((list) => {
+      // A tab switch or refresh can supersede this request before it resolves.
+      if (el.dataset.key !== key) return;
       for (const u of listed?.urls ?? []) URL.revokeObjectURL(u);
-      listed = { docId, list, urls: list.map((v) => (v.thumb ? URL.createObjectURL(v.thumb) : '')) };
+      listed = { docId, file, list, urls: list.map((v) => (v.thumb ? URL.createObjectURL(v.thumb) : '')) };
       draw();
     });
   },
@@ -181,7 +193,10 @@ export function installVersions(e: Editor) {
   );
   // A version on every save.
   e.saveHooks.push((s, project) => {
-    if (e.preferences.versionsOnSave) void addVersion(e, s, 'Saved', 'save', project).catch((err) => console.error(err));
+    if (!e.preferences.versionsOnSave) return;
+    // Versions are native projects: a save that wrote a PSD gets one of what it saved.
+    const saved = s.saved ?? s.doc;
+    void (async () => addVersion(e, s, 'Saved', 'save', project ?? (await serialize(saved, s.assets))))().catch((err) => console.error(err));
   });
   e.closeHooks.push((s) => {
     if (s === e.session) exitPreview(e);

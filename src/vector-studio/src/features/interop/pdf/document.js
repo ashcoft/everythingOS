@@ -361,18 +361,23 @@ export class PDFDocument {
 
   // ---- pages ----
 
-  collectPages(node, inherited, seen) {
-    if (!(node instanceof PDFDict) || seen.has(node)) return;
-    seen.add(node);
-    const inh = { ...inherited };
-    for (const k of ['Resources', 'MediaBox', 'CropBox', 'Rotate']) if (node.has(k)) inh[k] = node.get(k);
-    const kids = node.get('Kids');
-    const type = node.name('Type');
-    if (Array.isArray(kids) && type !== 'Page') {
-      for (const k of kids) this.collectPages(this.fetch(k), inh, seen);
-      return;
+  /** Pages in document order (a work list, not recursion: page trees can be deeper than the call stack). */
+  collectPages(root, inherited, seen) {
+    const todo = [[root, inherited]];
+    while (todo.length) {
+      const [node, inh0] = todo.pop();
+      if (!(node instanceof PDFDict) || seen.has(node)) continue;
+      seen.add(node);
+      const inh = { ...inh0 };
+      for (const k of ['Resources', 'MediaBox', 'CropBox', 'Rotate']) if (node.has(k)) inh[k] = node.get(k);
+      const kids = node.get('Kids');
+      const type = node.name('Type');
+      if (Array.isArray(kids) && type !== 'Page') {
+        for (let i = kids.length - 1; i >= 0; i--) todo.push([this.fetch(kids[i]), inh]);
+        continue;
+      }
+      this.pages.push(new PDFPage(this, node, inh, this.pages.length));
     }
-    this.pages.push(new PDFPage(this, node, inh, this.pages.length));
   }
 
   /** Document title from the info dictionary. */
@@ -407,7 +412,14 @@ export class PDFPage {
     this.index = index;
     this.resources = inherited.Resources instanceof PDFDict ? inherited.Resources : new PDFDict(doc);
     const media = rectOf(inherited.MediaBox) || { x: 0, y: 0, w: 612, h: 792 };
-    this.mediaBox = media.w > 0 && media.h > 0 ? media : { x: 0, y: 0, w: 612, h: 792 };
+    // Absurd boxes (damaged or hostile files) are cut to a size an artboard can have.
+    const MAX = 1e6;
+    let box = media.w > 0 && media.h > 0 ? media : { x: 0, y: 0, w: 612, h: 792 };
+    if (!(Math.abs(box.x) <= MAX && Math.abs(box.y) <= MAX && box.w <= MAX && box.h <= MAX)) {
+      box = { x: Math.max(-MAX, Math.min(MAX, box.x || 0)), y: Math.max(-MAX, Math.min(MAX, box.y || 0)), w: Math.min(MAX, box.w), h: Math.min(MAX, box.h) };
+      this.oversized = true;
+    }
+    this.mediaBox = box;
     this.cropBox = intersect(this.mediaBox, rectOf(inherited.CropBox));
     this.bleedBox = intersect(this.cropBox, rectOf(dict.get('BleedBox'))) || this.cropBox;
     this.trimBox = intersect(this.cropBox, rectOf(dict.get('TrimBox'))) || this.cropBox;

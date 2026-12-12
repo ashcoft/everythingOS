@@ -7,7 +7,7 @@
 //         status, progress, message, output }  (range: part of an open file, from the Markers panel)
 // status: 'ready' | 'waiting' | 'running' | 'done' | 'error' | 'cancelled' | 'skipped'
 
-import { withExtension, sanitizeFileName, getFormat, conformOptions } from '../export/formats.js';
+import { withExtension, stripExtension, sanitizeFileName, getFormat, conformOptions } from '../export/formats.js';
 
 let nextItem = 1;
 
@@ -74,6 +74,8 @@ export const BATCH_DEFAULTS = {
   dir: null,
   collision: 'rename',
   favorite: '',
+  // Off: the favorite is applied to the files in the editor instead of exporting them.
+  export: true,
 };
 
 /** Settings completed with defaults. */
@@ -100,7 +102,7 @@ export function exportOptionsFor(settings, source) {
 
 /** Output file name: prefix + name without extension + suffix + the format's extension. */
 export function outputName(name, settings) {
-  const stem = String(name || 'Untitled').replace(/\.[a-z0-9]{1,5}$/i, '');
+  const stem = stripExtension(name || 'Untitled');
   const base = sanitizeFileName(`${settings.prefix || ''}${stem}${settings.suffix || ''}`) || 'Untitled';
   return withExtension(base, settings.format);
 }
@@ -116,10 +118,29 @@ export function uniqueName(name, taken) {
   return candidate;
 }
 
-/** Output names for items in order, unique within the batch. */
-export function plannedNames(items, settings) {
+/**
+ * Output names for items in order, unique within the batch. With the Puter output
+ * folder `dir`, names of Puter files queued from that folder are kept free except
+ * for the item's own file: with "Replace the existing file" an earlier output would
+ * otherwise overwrite a later item's source before it was read.
+ */
+export function plannedNames(items, settings, { dir = null } = {}) {
+  const folder = dir ? String(dir).replace(/\/+$/, '') : null;
+  const sourceName = (i) => {
+    const path = i.source?.type === 'puter' ? String(i.source.path || '') : '';
+    const at = path.lastIndexOf('/');
+    if (!folder || at < 0 || path.slice(0, at) !== folder) return null;
+    return path.slice(at + 1).toLowerCase();
+  };
+  const sources = items.map(sourceName);
   const taken = new Set();
-  return items.map((i) => uniqueName(outputName(i.name, settings), taken));
+  return items.map((i, k) => {
+    const blocked = new Set(taken);
+    for (const n of sources) if (n && n !== sources[k]) blocked.add(n);
+    const name = uniqueName(outputName(i.name, settings), blocked);
+    taken.add(name.toLowerCase());
+    return name;
+  });
 }
 
 /** Sample type of a queued source when known without decoding: open files, and local files once probed (item.probe). */
@@ -153,20 +174,31 @@ export function describeBatch(settings) {
 // ------------------------------------------------------------------ runner
 
 /**
- * Runs `process(item, { signal, onProgress })` for each item in order.
+ * Runs `process(item, { signal, onProgress })` for each item in order, `concurrency` at a time
+ * (Preferences > Data).
  * `onUpdate(items)` receives a new array after every change. Cancelling the
- * signal stops the current item and marks the rest Cancelled. Resolves
+ * signal asks the current item to stop and marks the rest Cancelled. The
+ * process callback rejects if cancelled, or resolves if its output was saved.
+ * A completed write remains Done even if cancellation arrived during it. Resolves
  * { items, done, failed, cancelled }.
  */
-export async function runQueue(items, { process, onUpdate, signal, names }) {
+export async function runQueue(items, { process, onUpdate, signal, names, concurrency = 1 }) {
   let list = items.map((i, k) => ({ ...i, status: 'waiting', progress: 0, message: '', output: names?.[k] || '' }));
   const set = (id, patch) => {
     list = list.map((i) => (i.id === id ? { ...i, ...patch } : i));
     onUpdate?.(list);
   };
   onUpdate?.(list);
-  for (const item of items) {
-    if (signal?.aborted) break;
+  let next = 0;
+  let stopped = false;
+  const lane = async () => {
+    while (!stopped && next < items.length && !signal?.aborted) {
+      const item = items[next++];
+      if (await runOne(item)) stopped = true;
+    }
+  };
+  /** Runs one item; true when it was cancelled (which stops the queue). */
+  const runOne = async (item) => {
     set(item.id, { status: 'running', progress: 0 });
     try {
       const current = list.find((i) => i.id === item.id);
@@ -174,17 +206,16 @@ export async function runQueue(items, { process, onUpdate, signal, names }) {
         signal,
         onProgress: (f) => set(item.id, { progress: Math.max(0, Math.min(1, Number(f) || 0)) }),
       });
-      if (signal?.aborted) {
-        set(item.id, { status: 'cancelled', message: 'Cancelled', progress: 0 });
-        break;
-      }
       set(item.id, { status: result?.skipped ? 'skipped' : 'done', progress: 1, message: result?.message || '', output: result?.output || current.output });
     } catch (err) {
       const cancelled = signal?.aborted || err?.name === 'AbortError' || err?.message === 'Cancelled';
       set(item.id, { status: cancelled ? 'cancelled' : 'error', message: cancelled ? 'Cancelled' : err?.message || 'Processing failed', progress: 0 });
-      if (cancelled) break;
+      return cancelled;
     }
-  }
+    return false;
+  };
+  const lanes = Math.max(1, Math.min(items.length, Math.round(Number(concurrency)) || 1));
+  await Promise.all(Array.from({ length: lanes }, lane));
   list = list.map((i) => (i.status === 'waiting' ? { ...i, status: 'cancelled', message: 'Cancelled' } : i));
   onUpdate?.(list);
   return {

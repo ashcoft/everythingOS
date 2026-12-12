@@ -112,6 +112,32 @@ describe('Sound Assistant panel', () => {
     expect(synced).toBeGreaterThanOrEqual(2);
     panel.el.remove();
   });
+
+  it('keeps keyboard focus in the panel after Apply rebuilds it', async () => {
+    const tone = Channel.fromSamples(new Float32Array(RATE).fill(0.1));
+    const doc = new AudioFile({ name: 'v.wav', sampleRate: RATE, channels: [tone] });
+    const app = appWith(doc);
+    const panel = soundAssistantPanel(app);
+    document.body.append(panel.el);
+    try {
+      panel.el.querySelector('.sa-type-btn[data-type="dialogue"]').click();
+      // Assigning a type focuses the panel's first control on the next frame.
+      await new Promise((r) => requestAnimationFrame(r));
+      const level = panel.el.querySelector('.sa-volume input[type="range"]');
+      level.value = '3';
+      level.dispatchEvent(new Event('input'));
+      const apply = panel.el.querySelector('.sa-apply');
+      apply.focus();
+      apply.click();
+      await expect.poll(() => doc.history.index).toBe(1);
+      await tick();
+      // Apply turned the tasks off and rebuilt the panel: focus stays in it, not on the page.
+      expect(panel.el.querySelector('.sa-apply').disabled).toBe(true);
+      expect(document.activeElement).toBe(panel.el.querySelector('.sa-preview'));
+    } finally {
+      panel.el.remove();
+    }
+  });
 });
 
 describe('Diagnostics panel', () => {
@@ -196,5 +222,14 @@ describe('Batch Process panel', () => {
     fav.dispatchEvent(new Event('change'));
     expect(panel.el.querySelector('.batch-note').textContent).toMatch(/cannot run/);
     panel.el.remove();
+  });
+});
+
+describe('Sound Assistant layout', () => {
+  it('wraps its header in narrow panels instead of pushing Clear Audio Type past the edge', async () => {
+    const fs = await import('node:fs');
+    const css = fs.readFileSync(`${import.meta.dirname}/../src/styles/sound-assistant.css`, 'utf8');
+    // Measured in Chromium at 820 x 1180: the button ended past the panel's right edge.
+    expect(css).toMatch(/\.sa-head \{[^}]*flex-wrap: wrap;/);
   });
 });

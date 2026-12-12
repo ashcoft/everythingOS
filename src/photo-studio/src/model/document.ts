@@ -156,7 +156,7 @@ export interface Layer {
   // current time); see model/video-layer.
   video?: import('./video-layer').VideoLayerData;
 }
-export type GeneratedInfo = { kind: 'generate' | 'edit' | 'upscale' | 'fill' | 'expand'; prompt: string; model?: string; style?: string };
+export type GeneratedInfo = { kind: 'generate' | 'edit' | 'upscale' | 'fill' | 'expand' | 'recompose' | 'reflection' | 'rotate'; prompt: string; model?: string; style?: string };
 // One Live Filter: an operation ID from the filter catalog with its settings
 // and blending options. `seed` keeps noise-like filters stable on re-render.
 export type LiveFilter = {
@@ -216,6 +216,9 @@ export interface PhotoDocument {
   selection: Rect | null;
   // Exact selection coverage; when absent a non-null `selection` is a hard rect.
   selectionMask?: TileGrid | null;
+  // Quick Mask being edited (coverage, origin 0): like the selection, session
+  // state kept in history so its strokes undo; not saved.
+  quickMask?: TileGrid;
   channels?: AlphaChannel[];
   guides?: Guide[];
   // Display width of one pixel relative to its height (non-square video
@@ -317,6 +320,8 @@ export function newDocument(
     selection: null,
   };
 }
+/** Most layers (groups included) a document can hold. */
+export const MAX_LAYERS = 8000;
 export function assertSize(w: number, h: number) {
   if (
     !Number.isInteger(w) ||
@@ -344,6 +349,13 @@ export function containerOf(layers: Layer[], id: string): Layer[] | undefined {
     const found = containerOf(l.children, id);
     if (found) return found;
   }
+}
+/** Insert `l` into the stack `list` at `index` (0 is the bottom). A layer
+ * inserted below a clipped layer, i.e. between a clipping group's base (or one
+ * of its clipped layers) and the clipped layers above, joins the group; left unclipped it would become their base and break the group. */
+export function insertLayerAt(list: Layer[], index: number, l: Layer) {
+  if (list[index]?.clipped) l.clipped = true;
+  list.splice(index, 0, l);
 }
 export function allLayers(layers: Layer[]): Layer[] {
   return layers.flatMap((l) => [l, ...allLayers(l.children)]);
@@ -479,12 +491,19 @@ export function cropDocument(doc: PhotoDocument, rect: Rect) {
       l.transform.x -= x;
       l.transform.y -= y;
     }
+    // Masks stay over the same pixels. Linked masks of other layers follow
+    // their content when the history bakes the move; group masks and
+    // unlinked masks have no content to follow.
+    if (l.maskGrid && (l.kind === "group" || l.maskUnlinked))
+      l.maskGrid = { ...l.maskGrid, x: l.maskGrid.x - x, y: l.maskGrid.y - y };
     if (l.mask) {
       l.mask.x -= x;
       l.mask.y -= y;
     }
   }
   mapDocumentGeometry(doc, (px, py) => [px - x, py - y]);
+  if (doc.quickMask) doc.quickMask = { ...doc.quickMask, x: doc.quickMask.x - x, y: doc.quickMask.y - y };
+  if (doc.channels) doc.channels = doc.channels.map((c) => ({ ...c, grid: { ...c.grid, x: c.grid.x - x, y: c.grid.y - y } }));
   // Guides that end up outside the canvas are removed.
   if (doc.guides) doc.guides = doc.guides.filter((g) => g.position >= 0 && g.position <= (g.orientation === 'vertical' ? w : h));
   doc.width = w;

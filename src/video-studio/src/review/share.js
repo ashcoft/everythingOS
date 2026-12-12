@@ -76,12 +76,21 @@ export async function shareForReview({ puter, project, library, scope = 'all', t
     if (project.timelineId) video.timelineId = project.timelineId;
     const input = { op: 'review.publish', clientId, projectId: project.id, title: cleanTitle(title || project.name), video };
     let published;
+    let uncertain = false;
     try {
-      published = await d.call(puter, server, input);
+      try {
+        published = await d.call(puter, server, input);
+      } catch (err) {
+        // The publish is keyed by clientId, so one retry after a lost answer is safe.
+        if (err.status) throw err;
+        uncertain = true;
+        published = await d.call(puter, server, input);
+      }
     } catch (err) {
-      // The publish is keyed by clientId, so one retry after a lost answer is safe.
-      if (err.status) throw err;
-      published = await d.call(puter, server, input);
+      // A direct refusal cannot have published this request. A refusal after
+      // a lost answer says nothing about the first worker still in flight.
+      if (!uncertain && err.status >= 400 && err.status < 500) await puter.fs.delete(item.path).catch(() => {});
+      throw err;
     }
     return { server, review: published.review, version: published.version };
   } finally {

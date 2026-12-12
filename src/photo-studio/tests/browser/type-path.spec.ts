@@ -192,12 +192,40 @@ test('area type flows inside a closed path; arc text converts point text', async
   await page.keyboard.type('ARCHED');
   await page.keyboard.press('Escape');
   await idle(page);
+  // The former Convert to Arc Text command now makes dynamic text.
   await run(page, 'type.arc-arch');
+  expect(await page.evaluate(() => window.photoStudio.layer!.textData!.fit?.shape)).toBe('arch');
+  expect(await page.evaluate(() => window.photoStudio.history.labels.at(-1))).toBe('Convert to Dynamic Text');
+  // Released, it is text along an arch path.
+  await run(page, 'type.release-fit');
   const arc = await page.evaluate(() => window.photoStudio.layer!.textData!.path!);
   expect(arc.kind).toBe('path');
   expect(arc.arc?.preset).toBe('arch');
-  expect(await page.evaluate(() => window.photoStudio.history.labels.at(-1))).toBe('Convert to Arc Text');
   const px = await compositePixel(page, 5, 5);
   expect(px[0]).toBe(255);
   await page.screenshot({ path: test.info().outputPath('type-area-arc.png') });
+});
+
+test('cancelling Path Type Options while editing leaves no undo step behind', async ({ page }) => {
+  await workArc(page);
+  await tool(page, 'Horizontal Type Tool');
+  await canvasClick(page, 92, 148);
+  await page.keyboard.type('Arch');
+  const session = () =>
+    page.evaluate(async () => {
+      const s = (window as unknown as { photoStudioType: typeof import('../../src/features/type/session') }).photoStudioType.currentSession()!;
+      const { plainText } = await import('/src/imaging/text/model.ts');
+      return { text: plainText(s.data.content), start: s.data.path!.start };
+    });
+  const before = await session();
+  await page.evaluate(() => void window.photoStudio.runCommand('type.path-options'));
+  const dialog = page.locator('dialog[open]');
+  await dialog.locator('input[name="start"]').fill('40');
+  await expect.poll(async () => (await session()).start).toBeCloseTo(0.4, 5);
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  expect(await session()).toEqual(before);
+  // The first undo removes the typing.
+  await page.keyboard.press('Meta+z');
+  expect((await session()).text).toBe('');
 });

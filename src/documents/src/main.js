@@ -6,7 +6,7 @@ import { closeAllModals, confirmDialog, openModal } from './ui/modal.js';
 import { closeMenu } from './ui/menu.js';
 import { session } from './lib/session.js';
 import * as P from './lib/puter.js';
-import { Doc, needsUnloadWarning } from './lib/doc.js';
+import { Doc, needsUnloadWarning, autosaveEnabled } from './lib/doc.js';
 import { errorView, signInView } from './views/gate.js';
 import { homeView } from './views/home.js';
 import { editorView } from './views/editor.js';
@@ -57,7 +57,7 @@ function go(hash, { newDocument = false } = {}) {
 }
 
 /** Why a document could not be opened, in the user's terms. */
-const openFailureMessage = (e) => (P.isNotFound(e) ? 'That file no longer exists' : e?.name === 'HwpError' ? e.message : 'Could not open the file');
+const openFailureMessage = (e) => (P.isNotFound(e) ? 'That file no longer exists' : e?.name === 'HwpError' || e?.tooLarge ? e.message : 'Could not open the file');
 
 /** The URL that shows a document: its file, the invitation to the shared document it is, or the template it is being written from. */
 const docHash = (doc) => (doc.path ? `#/edit/${encodeURIComponent(doc.path)}` : doc.collab?.hash ? doc.collab.hash : doc.template ? `#/new/${encodeURIComponent(doc.template)}` : '#/new');
@@ -288,14 +288,26 @@ const nav = {
 function openEditor(doc) {
   const view = editorView({ doc, ...nav });
   mount('editor', view);
-  // Once an unsaved document gets a file, the URL follows so a reload reopens it.
+  // Once an unsaved document gets a file, the URL follows so a reload reopens it. The URL must still show this
+  // document: Home or a link pressed as a save lands has moved it before the browser reports the change, and
+  // replacing it then put the document back and dropped where the user was going.
+  let shown = null, shownPath = doc.path;
+  const showsDocument = (hash, path) => {
+    if (hash === shown) return true;
+    const { route: r, path: p } = parseHash(hash);
+    return r === 'edit' ? p === path : r === 'new' && !path;
+  };
   doc.addEventListener('path', () => {
-    if (doc.path && current?.view === view && !routing) {
+    const was = shownPath;
+    shownPath = doc.path;
+    if (doc.path && current?.view === view && !routing && showsDocument(location.hash, was)) {
       history.replaceState(null, '', `#/edit/${encodeURIComponent(doc.path)}`);
+      shown = location.hash;
     }
   });
   if (doc.path) history.replaceState(null, '', `#/edit/${encodeURIComponent(doc.path)}`);
   else if (doc.importInfo) history.replaceState(null, '', '#/new');
+  shown = location.hash;
 }
 
 let routing = false;
@@ -385,6 +397,15 @@ async function openInvitation(link, requestedHash) {
   if (!link.local && session.signedOut) { mountSignInGate(requestedHash, 'shared document'); return; }
   showLoading('Joining the shared document', { cancel: () => go(HOME) });
   try {
+    // The owner's own invitation (from their mail, say) opens the file the room belongs to: that is the document they
+    // own, saved as they edit. Joined from the link, it would be a copy of the room that nothing saves.
+    if (!link.local) {
+      const { fileOfRoom } = await import('./collab/room-memory.js');
+      const path = await unlessLeft(requestedHash, fileOfRoom(link));
+      if (path === LEFT) return LEFT;
+      if (location.hash !== requestedHash) return;
+      if (path) { history.replaceState(null, '', `#/edit/${encodeURIComponent(path)}`); return; }
+    }
     const { joinRoom } = await import('./collab/live.js');
     const user = { id: session.user?.uuid || session.username, name: session.username };
     const joining = joinRoom(link, user);
@@ -419,6 +440,7 @@ async function start() {
   P.onLaunchedWithItems((items) => {
     const first = items.find((it) => it?.path);
     if (!first) return;
+    P.noteFileSize(first.path, first.size);
     if (booted) nav.openPath(first.path);
     else launchedPath = first.path;
   });
@@ -520,16 +542,18 @@ function setupOfflineBanner() {
   let banner = null;
   const update = () => {
     if (!navigator.onLine && !banner) {
-      banner = el('div.offline-banner', { html: icon('wifiOff', 15, 2) }, ' Offline. Changes will save when you reconnect');
+      // With AutoSave off only Save writes, the reconnection included: the banner must not promise otherwise.
+      const text = autosaveEnabled() ? 'Offline. Changes will save when you reconnect' : 'Offline. Save your changes when you reconnect';
+      banner = el('div.offline-banner', { html: icon('wifiOff', 15, 2) }, ` ${text}`);
       document.body.append(banner);
-      announce('Offline. Changes will save when you reconnect');
+      announce(text);
     } else if (navigator.onLine && banner) {
       banner.remove();
       banner = null;
       announce('Back online');
       // Only pending edits go out; an untouched new document has no file to write yet.
       const doc = current?.view?.doc;
-      if (doc?.dirty) doc.save({ auto: true }).catch(() => {});
+      if (doc?.dirty) doc.save({ auto: true, fresh: true }).catch(() => {});
     }
   };
   window.addEventListener('online', update);

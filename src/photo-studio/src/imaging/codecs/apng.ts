@@ -4,8 +4,9 @@
 // default image and later frames are fdAT chunks (a sequence number followed
 // by zlib data, exactly like IDAT).
 import { deflate, inflate } from 'pako';
-import { checkCancelled, type Progress, type RGBA8 } from '../types';
-import { CodecError, rethrowAsCodecError } from './bytes';
+import { inflateLimited } from './inflate';
+import { checkCancelled, rgba8, type Progress, type RGBA8 } from '../types';
+import { CodecError, frameBudgetBytes, rethrowAsCodecError } from './bytes';
 import { buildPng, readPngChunks, type NewChunk } from './png-chunks';
 
 export type ApngEncodeFrame = { rgba: RGBA8; delayMs: number };
@@ -25,42 +26,116 @@ const u16 = (v: number) => [(v >>> 8) & 255, v & 255];
 
 export function encodeApng(frames: ApngEncodeFrame[], opts: ApngEncodeOptions = {}): Uint8Array {
   if (!frames.length) throw new CodecError('No frames to encode.');
-  const { width, height } = frames[0].rgba;
-  if (!width || !height) throw new CodecError('APNG frames need a size.');
-  for (const f of frames) if (f.rgba.width !== width || f.rgba.height !== height) throw new CodecError('All APNG frames must have the same size.');
-  // Opaque animations are stored as RGB, saving a quarter of the samples.
-  const opaque = frames.every((f) => {
-    const d = f.rgba.data;
-    for (let i = 3; i < d.length; i += 4) if (d[i] !== 255) return false;
-    return true;
-  });
-  const channels = opaque ? 3 : 4;
-  const level = Math.max(0, Math.min(9, opts.level ?? 6)) as 0;
-  const ihdr = new Uint8Array([...u32(width), ...u32(height), 8, opaque ? 2 : 6, 0, 0, 0]);
-  const chunks: NewChunk[] = [{ type: 'IHDR', data: ihdr }, { type: 'acTL', data: new Uint8Array([...u32(frames.length), ...u32(Math.max(0, Math.min(0x7fffffff, opts.plays ?? 0)))]) }];
-  let seq = 0;
+  const writer = new ApngWriter(opts);
   for (let i = 0; i < frames.length; i++) {
     if (opts.progress) {
       checkCancelled(opts.progress);
       opts.progress.report?.(i / frames.length);
     }
-    const cur = frames[i].rgba;
-    const rect = i && opts.optimize !== false ? changedRect(frames[i - 1].rgba, cur) : { x: 0, y: 0, width, height };
-    const [num, den] = apngDelay(frames[i].delayMs);
-    // Frames replace their rectangle (blend SOURCE) and stay for the next one
-    // (dispose NONE), so a rectangle covering every change is exact.
-    chunks.push({ type: 'fcTL', data: new Uint8Array([...u32(seq++), ...u32(rect.width), ...u32(rect.height), ...u32(rect.x), ...u32(rect.y), ...u16(num), ...u16(den), 0, 0]) });
-    const z = deflate(filterRows(cur, rect, channels), { level });
-    if (i === 0) chunks.push({ type: 'IDAT', data: z });
-    else {
-      const data = new Uint8Array(4 + z.length);
-      data.set(u32(seq++));
-      data.set(z, 4);
-      chunks.push({ type: 'fdAT', data });
-    }
+    writer.add(frames[i]);
   }
-  chunks.push({ type: 'IEND', data: new Uint8Array() });
-  return buildPng(chunks);
+  return writer.finish();
+}
+
+/** An APNG encoded one frame at a time, so a long animation never needs all
+ * its frames in memory: only the previous frame and the compressed data are
+ * kept. The file is the same as `encodeApng` writes. */
+export class ApngWriter {
+  private width = 0;
+  private height = 0;
+  private previous?: RGBA8;
+  // Opaque animations are stored as RGB, saving a quarter of the samples.
+  private opaque = true;
+  private frames: { rect: Rect; delayMs: number; z: Uint8Array }[] = [];
+  private level: 0;
+  constructor(private opts: Omit<ApngEncodeOptions, 'progress'> = {}) {
+    this.level = Math.max(0, Math.min(9, opts.level ?? 6)) as 0;
+  }
+  add({ rgba: cur, delayMs }: ApngEncodeFrame) {
+    if (!this.previous) {
+      if (!cur.width || !cur.height) throw new CodecError('APNG frames need a size.');
+      this.width = cur.width;
+      this.height = cur.height;
+    } else if (cur.width !== this.width || cur.height !== this.height)
+      throw new CodecError('All APNG frames must have the same size.');
+    if (this.opaque && !isOpaque(cur)) {
+      // Frames stored as RGB so far are stored again with alpha.
+      this.opaque = false;
+      for (const f of this.frames) {
+        const stride = f.rect.width * 3;
+        const raw = inflate(f.z);
+        unfilter(raw, stride, f.rect.height, 3);
+        const img = rgba8(f.rect.width, f.rect.height);
+        for (let y = 0, q = 0; y < f.rect.height; y++)
+          for (let x = 0, o = y * (stride + 1) + 1; x < f.rect.width; x++, o += 3, q += 4) {
+            img.data[q] = raw[o];
+            img.data[q + 1] = raw[o + 1];
+            img.data[q + 2] = raw[o + 2];
+            img.data[q + 3] = 255;
+          }
+        f.z = deflate(filterRows(img, { x: 0, y: 0, width: img.width, height: img.height }, 4), {
+          level: this.level,
+        });
+      }
+    }
+    const full = { x: 0, y: 0, width: this.width, height: this.height };
+    const rect =
+      this.previous && this.opts.optimize !== false ? changedRect(this.previous, cur) : full;
+    const z = deflate(filterRows(cur, rect, this.opaque ? 3 : 4), { level: this.level });
+    this.frames.push({ rect, delayMs, z });
+    this.previous = cur;
+  }
+  finish(): Uint8Array {
+    if (!this.frames.length) throw new CodecError('No frames to encode.');
+    const ihdr = new Uint8Array([
+      ...u32(this.width),
+      ...u32(this.height),
+      8,
+      this.opaque ? 2 : 6,
+      0,
+      0,
+      0,
+    ]);
+    const plays = Math.max(0, Math.min(0x7fffffff, this.opts.plays ?? 0));
+    const chunks: NewChunk[] = [
+      { type: 'IHDR', data: ihdr },
+      { type: 'acTL', data: new Uint8Array([...u32(this.frames.length), ...u32(plays)]) },
+    ];
+    let seq = 0;
+    for (const [i, { rect, delayMs, z }] of this.frames.entries()) {
+      const [num, den] = apngDelay(delayMs);
+      // Frames replace their rectangle (blend SOURCE) and stay for the next one
+      // (dispose NONE), so a rectangle covering every change is exact.
+      chunks.push({
+        type: 'fcTL',
+        data: new Uint8Array([
+          ...u32(seq++),
+          ...u32(rect.width),
+          ...u32(rect.height),
+          ...u32(rect.x),
+          ...u32(rect.y),
+          ...u16(num),
+          ...u16(den),
+          0,
+          0,
+        ]),
+      });
+      if (i === 0) chunks.push({ type: 'IDAT', data: z });
+      else {
+        const data = new Uint8Array(4 + z.length);
+        data.set(u32(seq++));
+        data.set(z, 4);
+        chunks.push({ type: 'fdAT', data });
+      }
+    }
+    chunks.push({ type: 'IEND', data: new Uint8Array() });
+    return buildPng(chunks);
+  }
+}
+function isOpaque(img: RGBA8) {
+  const d = img.data;
+  for (let i = 3; i < d.length; i += 4) if (d[i] !== 255) return false;
+  return true;
 }
 
 /** Delay as a fraction: milliseconds when they fit 16 bits, else hundredths. */
@@ -69,10 +144,15 @@ function apngDelay(ms: number): [number, number] {
   return v <= 0xffff ? [v, 1000] : [Math.min(0xffff, Math.round(v / 10)), 100];
 }
 
+// Pixels as 32-bit words, without a copy when the bytes are aligned.
+const words = (d: RGBA8['data']) =>
+  d.byteOffset % 4
+    ? new Uint32Array(d.slice().buffer)
+    : new Uint32Array(d.buffer, d.byteOffset, d.length >> 2);
 function changedRect(a: RGBA8, b: RGBA8): Rect {
   const { width, height } = b;
-  const ua = new Uint32Array(a.data.slice().buffer),
-    ub = new Uint32Array(b.data.slice().buffer);
+  const ua = words(a.data),
+    ub = words(b.data);
   let x0 = width,
     y0 = height,
     x1 = -1,
@@ -147,7 +227,8 @@ export type ApngFrame = {
   dispose: 0 | 1 | 2;
   blend: 0 | 1;
 };
-export type ApngDecodeResult = { width: number; height: number; plays: number; frames: ApngFrame[] };
+// `truncated`: frames were left out because they exceed the memory budget.
+export type ApngDecodeResult = { width: number; height: number; plays: number; frames: ApngFrame[]; truncated?: boolean };
 
 /** True when a PNG file carries an animation control chunk before its image data. */
 export function isApng(bytes: Uint8Array) {
@@ -163,14 +244,14 @@ export function isApng(bytes: Uint8Array) {
 }
 
 /** Decode every frame of an APNG (8-bit, non-interlaced; all color types). */
-export function decodeApng(bytes: Uint8Array, opts: { maxFrames?: number } = {}): ApngDecodeResult {
+export function decodeApng(bytes: Uint8Array, opts: { maxFrames?: number; maxBytes?: number } = {}): ApngDecodeResult {
   try {
-    return decodeApngImpl(bytes, opts.maxFrames ?? Infinity);
+    return decodeApngImpl(bytes, opts.maxFrames ?? Infinity, opts.maxBytes ?? frameBudgetBytes);
   } catch (e) {
     rethrowAsCodecError(e, 'APNG');
   }
 }
-function decodeApngImpl(bytes: Uint8Array, maxFrames: number): ApngDecodeResult {
+function decodeApngImpl(bytes: Uint8Array, maxFrames: number, maxBytes: number): ApngDecodeResult {
   const chunks = readPngChunks(bytes);
   const ihdr = chunks.find((c) => c.type === 'IHDR')?.data;
   const actl = chunks.find((c) => c.type === 'acTL')?.data;
@@ -187,6 +268,9 @@ function decodeApngImpl(bytes: Uint8Array, maxFrames: number): ApngDecodeResult 
   const plte = chunks.find((c) => c.type === 'PLTE')?.data;
   const trns = chunks.find((c) => c.type === 'tRNS')?.data;
   if (colorType === 3 && !plte) throw new CodecError('Indexed PNG without a palette.');
+  // tRNS for gray and RGB images names one transparent color (16-bit fields).
+  const key =
+    trns && colorType === 2 && trns.length >= 6 ? [dv(trns).getUint16(0), dv(trns).getUint16(2), dv(trns).getUint16(4)] : trns && colorType === 0 && trns.length >= 2 ? [dv(trns).getUint16(0)] : undefined;
   const plays = dv(actl).getUint32(4);
 
   type Pending = { ctl: Uint8Array; data: Uint8Array[] };
@@ -203,7 +287,12 @@ function decodeApngImpl(bytes: Uint8Array, maxFrames: number): ApngDecodeResult 
   const canvas = new Uint8ClampedArray(width * height * 4);
   const frames: ApngFrame[] = [];
   let prevDispose: { rect: Rect; dispose: number; saved?: Uint8ClampedArray } | undefined;
+  let truncated = false;
   for (const p of pending.slice(0, maxFrames)) {
+    if (frames.length && (frames.length + 1) * canvas.length > maxBytes) {
+      truncated = true;
+      break;
+    }
     const d = dv(p.ctl);
     if (p.ctl.length < 26) throw new CodecError('Damaged frame control chunk.');
     const rect = { width: d.getUint32(4), height: d.getUint32(8), x: d.getUint32(12), y: d.getUint32(16) };
@@ -225,31 +314,45 @@ function decodeApngImpl(bytes: Uint8Array, maxFrames: number): ApngDecodeResult 
       z.set(a, o);
       o += a.length;
     }
-    const raw = inflate(z);
     const stride = rect.width * channels;
-    if (raw.length < (stride + 1) * rect.height) throw new CodecError('Frame data is too short.');
+    const raw = inflateLimited(z, (stride + 1) * rect.height);
+    if (!raw || raw.length < (stride + 1) * rect.height) throw new CodecError('Frame data is too short.');
     unfilter(raw, stride, rect.height, channels);
     for (let y = 0; y < rect.height; y++) {
       const row = raw.subarray(y * (stride + 1) + 1);
       for (let x = 0; x < rect.width; x++) {
         let r: number, g: number, b: number, a: number;
         const s = x * channels;
-        if (colorType === 6) [r, g, b, a] = [row[s], row[s + 1], row[s + 2], row[s + 3]];
-        else if (colorType === 2) {
-          [r, g, b] = [row[s], row[s + 1], row[s + 2]];
-          a = trns && trns.length >= 6 && dv(trns).getUint16(0) === r && dv(trns).getUint16(2) === g && dv(trns).getUint16(4) === b ? 0 : 255;
+        if (colorType === 6) {
+          r = row[s];
+          g = row[s + 1];
+          b = row[s + 2];
+          a = row[s + 3];
+        } else if (colorType === 2) {
+          r = row[s];
+          g = row[s + 1];
+          b = row[s + 2];
+          a = key && key[0] === r && key[1] === g && key[2] === b ? 0 : 255;
         } else if (colorType === 3) {
           const i = row[s];
-          [r, g, b] = [plte![i * 3] ?? 0, plte![i * 3 + 1] ?? 0, plte![i * 3 + 2] ?? 0];
+          r = plte![i * 3] ?? 0;
+          g = plte![i * 3 + 1] ?? 0;
+          b = plte![i * 3 + 2] ?? 0;
           a = trns && i < trns.length ? trns[i] : 255;
-        } else if (colorType === 4) [r, g, b, a] = [row[s], row[s], row[s], row[s + 1]];
-        else {
+        } else if (colorType === 4) {
           r = g = b = row[s];
-          a = trns && trns.length >= 2 && dv(trns).getUint16(0) === r ? 0 : 255;
+          a = row[s + 1];
+        } else {
+          r = g = b = row[s];
+          a = key && key[0] === r ? 0 : 255;
         }
         const q = ((rect.y + y) * width + rect.x + x) * 4;
-        if (blend === 0 || a === 255) canvas.set([r, g, b, a], q);
-        else if (a) {
+        if (blend === 0 || a === 255) {
+          canvas[q] = r;
+          canvas[q + 1] = g;
+          canvas[q + 2] = b;
+          canvas[q + 3] = a;
+        } else if (a) {
           // Source-over in straight alpha.
           const da = canvas[q + 3] / 255,
             sa = a / 255,
@@ -265,7 +368,7 @@ function decodeApngImpl(bytes: Uint8Array, maxFrames: number): ApngDecodeResult 
     prevDispose = { rect, dispose: dispose === 2 && frames.length === 1 ? 1 : dispose, saved };
   }
   if (!frames.length) throw new CodecError('The animated PNG contains no frames.');
-  return { width, height, plays, frames };
+  return { width, height, plays, frames, ...(truncated ? { truncated } : {}) };
 }
 
 function unfilter(raw: Uint8Array, stride: number, rows: number, bpp: number) {

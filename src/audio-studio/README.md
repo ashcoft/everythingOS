@@ -1,16 +1,19 @@
 # Audio Studio
 
+**Live app:** [as.puter.com](https://as.puter.com/)
+
 A waveform and multitrack audio editor for the browser, built on [Puter](https://puter.com). Record, edit, restore, mix and master audio with a docked panel workspace, studio effects and spectral editing. Audio is processed on your device; projects and exported files are stored in your own Puter cloud.
 
 An open-source alternative to Adobe Audition. No framework: vanilla JavaScript modules built with Vite. Puter.js is the only backend.
 
 ## What it does
 
-- **Waveform editor**: sample-accurate editing with five clipboards, zero-crossing adjustment, markers (cue, range, subclip, cart, CD) edited in place, spectral frequency and pitch displays with marquee, lasso, brush and healing tools, and a Preview Editor that shows an effect's result before it is applied.
-- **Multitrack editor**: clips with fades, crossfades, envelopes, groups, stretching, remixing to a new length and speech alignment; buses, eight sends per track, track EQ and effect chains; automation; punch-in and loop recording into takes; mixdowns and bounces; session templates.
+- **Waveform editor**: sample-accurate editing with five clipboards, zero-crossing adjustment, markers (cue, range, subclip, cart, CD) edited in place, sample points you can drag when zoomed all the way in, dB, percent, normalized or sample-value amplitude rulers, spectral frequency and pitch displays with marquee, lasso, brush and healing tools, and a Preview Editor that shows an effect's result before it is applied.
+- **Learn**: six short guided tutorials (voice cleanup, spectral click healing, a podcast in Multitrack, mastering, punch-in recording, splitting a file into takes) that point at each control and move on as you work, with practice audio generated on the spot.
+- **Multitrack editor**: clips with fades, crossfades, envelopes, groups, stretching, remixing to a new length and speech alignment; buses, eight sends per track, track EQ and effect chains; automation lanes for volume, mute, pan, send levels, EQ and effect settings; punch-in and loop recording into takes; mixdowns (the master and each track or bus as its own file) and bounces; session templates.
 - **Effects**: amplitude, delay, filter and EQ, modulation, restoration (noise prints, sound models, click/pop elimination, hum, reverb and hiss removal), reverb, special and time/pitch processors, all in WebAssembly, usable live in the Effects Rack and track chains or applied to a selection, with presets and Favorites.
 - **Analysis**: frequency analysis, amplitude statistics, phase meter, loudness measurement and matching, diagnostics.
-- **Workspace**: docked panels (Files, Media Browser for Puter and folders on this device, Markers, Playlist, Mixer, Tracks, Track Panner, Time, Zoom, Transport, Tools, Events, Video...) arranged in saved workspaces; categorized Preferences; MIDI control surfaces; batch processing; JavaScript automation scripts.
+- **Workspace**: docked panels (Files, Media Browser for Puter and folders on this device, Markers, Playlist, History with snapshots, Metadata with BWF, iXML, ID3, RIFF, cart and XMP tags, Mixer, Tracks, Track Panner, Time, Zoom, Transport, Tools, Events, Video...) arranged in saved workspaces, with floating frames for undocked panels; a Sound Assistant that suggests an audio type (dialogue, music, effects, ambience) and offers task presets for files and clips; categorized Preferences; MIDI control surfaces; batch processing that exports or changes files in place; JavaScript automation scripts.
 
 ## Architecture
 
@@ -47,4 +50,4 @@ In development, `window.as` is the app and `as.openDev(['name.wav'])` opens test
 
 ## License
 
-This repository, including all its contents, sub-projects, modules, and components, is licensed under [MIT](../../LICENSE) unless explicitly stated otherwise. Third-party libraries included in this repository may be subject to their own licenses.
+This app, including all its contents, modules, and components, is licensed under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). Third-party libraries included in this app may be subject to their own licenses.

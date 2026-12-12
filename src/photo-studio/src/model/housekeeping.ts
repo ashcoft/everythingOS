@@ -1,6 +1,7 @@
 import { allLayers, type Layer } from './document';
 import { gridDocBounds } from './tiles';
 import { cleanLinks } from './links';
+import { layerLock } from './locks';
 import type { Mask8, RGBA8 } from '../imaging/types';
 
 // Whole-document layer housekeeping: removing empty or hidden layers and
@@ -17,23 +18,33 @@ export function isEmptyLayer(l: Layer): boolean {
 /** Remove matching layers anywhere in the tree (a removed group takes its
  * children along); returns how many layers were removed. */
 export function removeLayers(layers: Layer[], match: (l: Layer) => boolean): number {
+  const removed = removeMatching(layers, match);
+  // Links are counted over the whole tree: a layer in a group may be linked
+  // to one outside it.
+  if (removed) cleanLinks(layers);
+  return removed;
+}
+function removeMatching(layers: Layer[], match: (l: Layer) => boolean): number {
   let removed = 0;
   for (let i = layers.length - 1; i >= 0; i--) {
     const l = layers[i];
     if (match(l)) {
       layers.splice(i, 1);
       removed += 1 + allLayers(l.children).length;
-    } else removed += removeLayers(l.children, match);
+    } else removed += removeMatching(l.children, match);
   }
-  if (removed) cleanLinks(layers);
   return removed;
 }
 /** Remove empty layers repeatedly, so groups emptied by the pass go too.
- * The Background layer is kept even when it is blank. */
+ * The Background layer is kept even when it is blank, and so are locked
+ * layers and the layers of locked groups. */
 export function removeEmptyLayers(layers: Layer[]): number {
   let total = 0;
   for (;;) {
-    const n = removeLayers(layers, (l) => !l.background && isEmptyLayer(l));
+    const n = removeLayers(
+      layers,
+      (l) => !l.background && isEmptyLayer(l) && !layerLock(layers, l.id),
+    );
     total += n;
     if (!n) return total;
   }

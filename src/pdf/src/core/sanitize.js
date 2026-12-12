@@ -1,15 +1,18 @@
-import { PDFArray, PDFDict, PDFName, PDFRef, PDFStream } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFName, PDFNumber, PDFRawStream, PDFRef, PDFStream } from 'pdf-lib';
 import { decode, pageSource, setPageSource } from './text-edit.js';
 import { annotationList, annotationsOf } from './structure.js';
 import { contentReport, filterContent, tokenize } from './content-filter.js';
-import { removeStructReferences } from './redact.js';
+import { clearStructText, removeStructReferences } from './redact.js';
 
 /**
  * "Sanitize document", after Acrobat: remove information a reader does not see but a recipient
  * could recover. Every category can be switched off; the defaults follow Acrobat, which removes
  * all of them, except bookmarks, which Acrobat's Sanitize keeps navigable.
  *
- *  - metadata: the Info dictionary and XMP, for the document and for individual objects
+ *  - metadata: the Info dictionary and XMP, for the document and for individual objects, the
+ *    information article threads keep, and what JPEG pictures carry of their own (EXIF with
+ *    camera, time and GPS location, XMP, IPTC, comments); a PDF/A file keeps only the XMP that
+ *    identifies it as PDF/A
  *  - privateData: application data (PieceInfo) and its LastModified stamps
  *  - javascript: document scripts, JavaScript actions anywhere (links, bookmarks, fields, open
  *    action, action chains), every additional-action (AA) trigger, and XFA scripting
@@ -83,6 +86,42 @@ const EXTERNAL_ACTIONS = new Set([
   'RichMediaExecute',
   'SetOCGState',
 ]);
+
+/**
+ * An XMP packet holding only the PDF/A identification (part, conformance, amendment, revision)
+ * of `stream`, the document's metadata, or null when it claims no PDF/A part.
+ */
+function pdfaIdentification(stream) {
+  if (!(stream instanceof PDFStream)) return null;
+  let xml;
+  try {
+    xml = decode(stream);
+  } catch {
+    return null;
+  }
+  const value = (key) => {
+    const match = new RegExp(
+      `pdfaid:${key}\\s*=\\s*["']\\s*([A-Za-z0-9.]+)\\s*["']|<pdfaid:${key}>\\s*([A-Za-z0-9.]+)\\s*<`,
+    ).exec(xml);
+    return match?.[1] ?? match?.[2];
+  };
+  if (!/^[1-9]$/.test(value('part') ?? '')) return null;
+  const properties = ['part', 'conformance', 'amd', 'corr', 'rev']
+    .map((key) => [key, value(key)])
+    .filter(([, text]) => text)
+    .map(
+      ([key, text]) =>
+        `<pdfaid:${key}>${key === 'conformance' ? text.toUpperCase() : text}</pdfaid:${key}>`,
+    )
+    .join('');
+  return (
+    '<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>' +
+    '<x:xmpmeta xmlns:x="adobe:ns:meta/">' +
+    '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">' +
+    `<rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/">${properties}</rdf:Description>` +
+    '</rdf:RDF></x:xmpmeta><?xpacket end="w"?>'
+  );
+}
 
 /** Every dictionary reachable from the document root (stream dictionaries included). */
 function reachableDicts(doc) {
@@ -302,6 +341,73 @@ function pruneUnusedXObjects(doc) {
   return removed;
 }
 
+/**
+ * A JPEG without its metadata segments: EXIF (camera, time, GPS location, a thumbnail of the
+ * photo), XMP, IPTC, JFXX thumbnails, other applications' private segments, and comments. What
+ * decoding needs stays: JFIF (APP0), the ICC profile (APP2), and Adobe's colour transform (APP14). Null when
+ * there is nothing to remove or the header cannot be followed.
+ */
+export function stripJpegMetadata(bytes) {
+  if (!(bytes?.[0] === 0xff && bytes[1] === 0xd8)) return null;
+  const keep = [bytes.subarray(0, 2)];
+  let at = 2,
+    removed = false;
+  while (at + 4 <= bytes.length) {
+    if (bytes[at] !== 0xff) return null;
+    // Fill bytes may pad a marker.
+    if (bytes[at + 1] === 0xff) {
+      at++;
+      continue;
+    }
+    const marker = bytes[at + 1];
+    // Start of scan (or a premature end): the rest is image data.
+    if (marker === 0xda || marker === 0xd9) break;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      keep.push(bytes.subarray(at, at + 2));
+      at += 2;
+      continue;
+    }
+    const end = at + 2 + ((bytes[at + 2] << 8) | bytes[at + 3]);
+    if (end - at < 4 || end > bytes.length) return null;
+    // APP0 also holds JFXX thumbnails, which can show a photo as it was before it was cropped.
+    const jfif =
+      marker === 0xe0 && String.fromCharCode(...bytes.subarray(at + 4, at + 9)) === 'JFIF\0';
+    const metadata =
+      (marker >= 0xe0 && marker <= 0xef && marker !== 0xe2 && marker !== 0xee && !jfif) ||
+      marker === 0xfe;
+    if (metadata) removed = true;
+    else keep.push(bytes.subarray(at, end));
+    at = end;
+  }
+  if (!removed) return null;
+  keep.push(bytes.subarray(at));
+  const out = new Uint8Array(keep.reduce((sum, part) => sum + part.length, 0));
+  let offset = 0;
+  for (const part of keep) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+/** Remove the metadata segments of every JPEG picture stored as such; returns how many. */
+function stripImageMetadata(doc) {
+  let count = 0;
+  for (const [ref, object] of doc.context.enumerateIndirectObjects()) {
+    if (!(object instanceof PDFRawStream) || get(object.dict, 'Subtype') !== name('Image'))
+      continue;
+    const filter = get(object.dict, 'Filter');
+    const filters = filter instanceof PDFArray ? filter.asArray() : [filter];
+    if (filters.length !== 1 || doc.context.lookup(filters[0]) !== name('DCTDecode')) continue;
+    const stripped = stripJpegMetadata(object.getContents());
+    if (!stripped) continue;
+    const dict = object.dict.clone(doc.context);
+    dict.set(name('Length'), PDFNumber.of(stripped.length));
+    doc.context.assign(ref, PDFRawStream.of(dict, stripped));
+    count++;
+  }
+  return count;
+}
+
 /** Terminal fields in a field tree (fields whose kids, if any, are only widgets). */
 function countFields(doc, fields) {
   let count = 0;
@@ -321,6 +427,13 @@ function countFields(doc, fields) {
   }
   return count;
 }
+
+/** How many things a sanitize report says were removed, warnings aside. */
+export const sanitizedCount = (report) =>
+  Object.entries(report).reduce(
+    (sum, [key, value]) => (key === 'warnings' ? sum : sum + (Number(value) || 0)),
+    0,
+  );
 
 export async function sanitizeDocument(doc, options = {}) {
   const o = { ...SANITIZE_DEFAULTS, ...options };
@@ -409,10 +522,18 @@ export async function sanitizeDocument(doc, options = {}) {
       names.delete(name('EmbeddedFiles'));
       report.attachments++;
     } else if (o.searchIndex && names.has(name('EmbeddedFiles'))) {
-      // Without removing attachments, still drop embedded search indexes (.pdx).
-      const tree = get(names, 'EmbeddedFiles');
-      const leaves = get(tree, 'Names');
-      if (leaves instanceof PDFArray) {
+      // Without removing attachments, still drop embedded search indexes (.pdx), in every
+      // leaf of the tree: a longer list branches into Kids.
+      const pending = [get(names, 'EmbeddedFiles')];
+      const seen = new Set();
+      while (pending.length && seen.size < 10000) {
+        const node = context.lookup(pending.pop());
+        if (!(node instanceof PDFDict) || seen.has(node)) continue;
+        seen.add(node);
+        const kids = get(node, 'Kids');
+        if (kids instanceof PDFArray) pending.push(...kids.asArray());
+        const leaves = get(node, 'Names');
+        if (!(leaves instanceof PDFArray)) continue;
         const kept = [];
         const items = leaves.asArray();
         for (let i = 0; i + 1 < items.length; i += 2) {
@@ -420,7 +541,7 @@ export async function sanitizeDocument(doc, options = {}) {
           if (/\.(pdx|idx)$/i.test(label)) report.searchIndex++;
           else kept.push(items[i], items[i + 1]);
         }
-        if (kept.length !== items.length) tree.set(name('Names'), context.obj(kept));
+        if (kept.length !== items.length) node.set(name('Names'), context.obj(kept));
       }
     }
     if (o.webCapture)
@@ -443,9 +564,32 @@ export async function sanitizeDocument(doc, options = {}) {
     report.bookmarks++;
   }
   if (o.metadata && catalog.has(name('Metadata'))) {
-    catalog.delete(name('Metadata'));
+    const identification = pdfaIdentification(get(catalog, 'Metadata'));
+    // A PDF/A file must identify itself in XMP; it keeps that and nothing else.
+    if (identification)
+      catalog.set(
+        name('Metadata'),
+        context.register(
+          context.stream(new TextEncoder().encode(identification), {
+            Type: 'Metadata',
+            Subtype: 'XML',
+          }),
+        ),
+      );
+    else catalog.delete(name('Metadata'));
     report.metadata++;
   }
+  // Article threads keep an information dictionary of their own (title, author, subject,
+  // keywords, as the document's); the threads themselves stay to guide reading.
+  const threads = get(catalog, 'Threads');
+  if (o.metadata && threads instanceof PDFArray)
+    for (const ref of threads.asArray()) {
+      const thread = context.lookup(ref);
+      if (thread instanceof PDFDict && thread.has(name('I'))) {
+        thread.delete(name('I'));
+        report.metadata++;
+      }
+    }
   const xfaHolder = get(catalog, 'AcroForm');
   if (o.javascript && xfaHolder instanceof PDFDict && xfaHolder.has(name('XFA'))) {
     // XFA forms carry their own scripts; the AcroForm fields remain.
@@ -460,7 +604,10 @@ export async function sanitizeDocument(doc, options = {}) {
     if (o.javascript && kind === 'JavaScript') return true;
     if (o.actions && EXTERNAL_ACTIONS.has(kind)) return true;
     // A rendition action's script runs alongside its rendition.
-    if (o.javascript && kind === 'Rendition' && action.has(name('JS'))) action.delete(name('JS'));
+    if (o.javascript && kind === 'Rendition' && action.has(name('JS'))) {
+      action.delete(name('JS'));
+      jsCounter.count++;
+    }
     return false;
   };
   const jsCounter = { count: 0 },
@@ -498,7 +645,8 @@ export async function sanitizeDocument(doc, options = {}) {
           }
       }
     }
-    if (o.metadata && dict.has(name('Metadata'))) {
+    // The document's own metadata was dealt with above.
+    if (o.metadata && dict !== catalog && dict.has(name('Metadata'))) {
       dict.delete(name('Metadata'));
       report.metadata++;
     }
@@ -625,6 +773,8 @@ export async function sanitizeDocument(doc, options = {}) {
       if (!result.changed) continue;
       page.node.set(name('Resources'), result.resources);
       setPageSource(doc, page, result.source);
+      // The tags' replacement and alternate text would still read out what went.
+      clearStructText(doc, page.ref, result.mcids);
     }
     report.hiddenText = invisibleGlyphs;
     if (o.hiddenLayers)
@@ -639,6 +789,7 @@ export async function sanitizeDocument(doc, options = {}) {
   removeStructReferences(doc, removedAnnotations, structKeys);
 
   if (o.metadata) {
+    report.metadata += stripImageMetadata(doc);
     const info = context.lookup(context.trailerInfo.Info);
     if (info instanceof PDFDict) {
       report.metadata += info.keys().length;

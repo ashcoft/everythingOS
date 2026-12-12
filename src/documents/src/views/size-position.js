@@ -1,4 +1,4 @@
-import { el, isComposing } from '../ui/dom.js';
+import { el, isComposing, amountInRange } from '../ui/dom.js';
 import { openModal } from '../ui/modal.js';
 import { commandIconEl } from '../ui/ribbon.js';
 import { drawingParts } from '../engine/drawing-format.js';
@@ -52,12 +52,23 @@ export function openLayoutDialog({ engine, image, describe, tab = 'position', ki
   /* ---- Position ---- */
   const h = frame.horizontal || { relativeFrom: 'column', offset: 0 }, v = frame.vertical || { relativeFrom: 'paragraph', offset: 0 };
   const hGroup = `pic-h-${++ids}`, vGroup = `pic-v-${++ids}`;
-  // Aligned axes show their current place as an offset too, so switching keeps the object where it is.
-  const offsetOf = axis => {
+  // What an absolute position can be measured from (§20.4.3.4 ST_RelFromH, §20.4.3.5 ST_RelFromV, as far as
+  // the document's layout places them).
+  const H_FROM = [['column', 'Column'], ['margin', 'Margin'], ['page', 'Page']];
+  const V_FROM = [['paragraph', 'Paragraph'], ['line', 'Line'], ['margin', 'Margin'], ['page', 'Page'], ['topMargin', 'Top margin'], ['bottomMargin', 'Bottom margin']];
+  // The frame an axis's offset is shown from: its own, or for an aligned axis (or one measured from a frame not
+  // offered) the column or paragraph.
+  const shownFrom = axis => {
     const value = axis === 'x' ? h : v;
-    if (value.offset !== undefined) return value.offset;
-    if (!laidOut) return 0;
-    const at = offsetsFor(laidOut, laidOut.x, laidOut.y);
+    return !value.align && (axis === 'x' ? H_FROM : V_FROM).some(([key]) => key === value.relativeFrom) ? value.relativeFrom : axis === 'x' ? 'column' : 'paragraph';
+  };
+  // Aligned axes show their current place as an offset too, so switching keeps the object where it is. An offset
+  // is measured from the frame shown beside it, so confirming the dialog does not move the object.
+  const offsetOf = axis => {
+    const value = axis === 'x' ? h : v, from = shownFrom(axis);
+    if (value.offset !== undefined && value.relativeFrom === from) return value.offset;
+    if (!laidOut) return value.offset ?? 0;
+    const at = offsetsFor({ ...laidOut, image: { ...laidOut.image, anchor: { ...laidOut.image.anchor, [axis === 'x' ? 'horizontal' : 'vertical']: from } } }, laidOut.x, laidOut.y);
     return axis === 'x' ? at.x : at.y;
   };
   const inlinePlace = frame.inline ? place?.() || { x: 0, y: 0 } : null;
@@ -65,12 +76,12 @@ export function openLayoutDialog({ engine, image, describe, tab = 'position', ki
   const hAlign = choice([['left', 'Left'], ['center', 'Centered'], ['right', 'Right']], h.align || 'left', { 'aria-label': 'Horizontal alignment' });
   const hAlignFrom = choice([['margin', 'Margin'], ['page', 'Page'], ['column', 'Column']], h.align ? h.relativeFrom : 'column', { 'aria-label': 'Horizontal alignment relative to' });
   const hOffset = num(inches(inlinePlace ? inlinePlace.x : offsetOf('x')), { min: -22, max: 22, 'aria-label': 'Horizontal absolute position (in)' });
-  const hOffsetFrom = choice([['column', 'Column'], ['margin', 'Margin'], ['page', 'Page']], h.align ? 'column' : h.relativeFrom, { 'aria-label': 'Horizontal position to the right of' });
+  const hOffsetFrom = choice(H_FROM, shownFrom('x'), { 'aria-label': 'Horizontal position to the right of' });
   const vAlignRadio = radio(vGroup, 'align', !!v.align, 'Alignment'), vAbsRadio = radio(vGroup, 'offset', !v.align, 'Absolute position');
   const vAlign = choice([['top', 'Top'], ['center', 'Centered'], ['bottom', 'Bottom']], v.align || 'top', { 'aria-label': 'Vertical alignment' });
   const vAlignFrom = choice([['margin', 'Margin'], ['page', 'Page'], ['topMargin', 'Top margin'], ['bottomMargin', 'Bottom margin']], v.align ? v.relativeFrom : 'margin', { 'aria-label': 'Vertical alignment relative to' });
   const vOffset = num(inches(inlinePlace ? inlinePlace.y : offsetOf('y')), { min: -22, max: 22, 'aria-label': 'Vertical absolute position (in)' });
-  const vOffsetFrom = choice([['paragraph', 'Paragraph'], ['line', 'Line'], ['margin', 'Margin'], ['page', 'Page']], v.align ? 'paragraph' : v.relativeFrom, { 'aria-label': 'Vertical position below' });
+  const vOffsetFrom = choice(V_FROM, shownFrom('y'), { 'aria-label': 'Vertical position below' });
   // An offset left as shown (rounded to 0.01 in) keeps its exact value, so OK does not nudge the object.
   const shownOffsets = inlinePlace ? null : { h: hOffset.value, hFrom: hOffsetFrom.value, x: offsetOf('x'), v: vOffset.value, vFrom: vOffsetFrom.value, y: offsetOf('y') };
   const offsetValue = axis => {
@@ -97,11 +108,12 @@ export function openLayoutDialog({ engine, image, describe, tab = 'position', ki
     vOffset.value = String(inches(at.y)); lastVerticalFrom = vOffsetFrom.value;
   }
   vOffsetFrom.addEventListener('change', () => { moveWithText.input.checked = ['paragraph', 'line'].includes(vOffsetFrom.value); convertVertical(); });
-  hOffsetFrom.addEventListener('change', () => {
+  function convertHorizontal() {
     if (!laidOut || hOffsetFrom.value === lastHorizontalFrom) return;
     const at = offsetsFor({ ...laidOut, image: { ...laidOut.image, anchor: { ...laidOut.image.anchor, horizontal: hOffsetFrom.value } } }, laidOut.x, laidOut.y);
     hOffset.value = String(inches(at.x)); lastHorizontalFrom = hOffsetFrom.value;
-  });
+  }
+  hOffsetFrom.addEventListener('change', convertHorizontal);
   const position = el('div.pic-layout-tab', { role: 'tabpanel', 'aria-label': 'Position' },
     el('fieldset.pic-fieldset', {}, el('legend', {}, 'Horizontal'),
       el('div.pic-position-row', {}, hAlignRadio.node, hAlign, el('span.pic-hint', {}, 'relative to'), hAlignFrom),
@@ -125,7 +137,10 @@ export function openLayoutDialog({ engine, image, describe, tab = 'position', ki
   height.addEventListener('input', () => { if (lock.input.checked && Number(height.value) > 0) width.value = String(Math.round(Number(height.value) * ratio * 100) / 100); scaleH.value = String(Math.round(Number(height.value) * IN / image.height * 100)); if (lock.input.checked) scaleW.value = scaleH.value; });
   scaleW.addEventListener('input', () => { width.value = String(inches(image.width * Number(scaleW.value) / 100)); if (lock.input.checked) { scaleH.value = scaleW.value; height.value = String(inches(image.height * Number(scaleW.value) / 100)); } });
   scaleH.addEventListener('input', () => { height.value = String(inches(image.height * Number(scaleH.value) / 100)); if (lock.input.checked) { scaleW.value = scaleH.value; width.value = String(inches(image.width * Number(scaleH.value) / 100)); } });
-  const source = engine.images?.get(image.assetId), pixels = source?.bitmap || source;
+  // A picture with a style (outline, shadow, 3D frame) is a drawing whose scene holds the picture itself.
+  const scenePicture = node => !node ? null : node.image?.assetId && ['picture', 'picture3d'].includes(node.type) ? node.image.assetId : (node.children || []).map(scenePicture).find(Boolean) || null;
+  const pictureAsset = image.retainedDrawing && scenePicture(engine.model?.assets?.[image.assetId]?.scene) || image.assetId;
+  const source = engine.images?.get(pictureAsset), pixels = source?.bitmap || source;
   const original = kind === 'picture' && pixels?.width ? { width: pixels.width * EMU_PER_PX, height: pixels.height * EMU_PER_PX } : null;
   const resetSize = el('button.btn.btn-outline.btn-sm', { type: 'button', disabled: !original, onclick: () => { width.value = String(inches(original.width)); height.value = String(inches(original.height)); scaleW.value = scaleH.value = '100'; rotation.value = '0'; } }, 'Reset');
   const size = el('div.pic-layout-tab', { role: 'tabpanel', 'aria-label': 'Size' },
@@ -157,7 +172,11 @@ export function openLayoutDialog({ engine, image, describe, tab = 'position', ki
     if (wrapped) {
       hAbsRadio.input.checked = vAbsRadio.input.checked = true;
       for (const control of [hAlignRadio.input, vAlignRadio.input, hAlign, hAlignFrom, vAlign, vAlignFrom, moveWithText.input]) control.disabled = true;
-      if (sided || mode === 'topAndBottom') { hOffsetFrom.value = 'column'; vOffsetFrom.value = 'paragraph'; hOffsetFrom.disabled = vOffsetFrom.disabled = true; }
+      if (sided || mode === 'topAndBottom') {
+        hOffsetFrom.value = 'column'; vOffsetFrom.value = 'paragraph'; hOffsetFrom.disabled = vOffsetFrom.disabled = true;
+        // Measured from the column and paragraph now, the offsets change so the object stays where it is.
+        convertHorizontal(); convertVertical();
+      }
       moveWithText.input.checked = true;
       allowOverlap.input.disabled = layoutInCell.input.disabled = true;
     }
@@ -176,7 +195,8 @@ export function openLayoutDialog({ engine, image, describe, tab = 'position', ki
     e.preventDefault();
     error.hidden = true;
     const form = e.target;
-    for (const input of form.querySelectorAll('input[type=number]:not(:disabled)')) if (!input.checkValidity() || input.value === '') {
+    // The arrows step by hundredths, but any amount in range is taken, as Page Setup takes it (1.125 in).
+    for (const input of form.querySelectorAll('input[type=number]:not(:disabled)')) if (!amountInRange(input)) {
       // Show the tab holding the field, so the browser can point at it.
       const tab = Object.entries(panels).find(([, panel]) => panel.contains(input))?.[0];
       if (tab) select(tab);
@@ -216,7 +236,7 @@ export function openLayoutDialog({ engine, image, describe, tab = 'position', ki
     }, 'Layout');
       modal.close();
     } catch (failure) {
-      error.textContent = /pictures with|drawing|floating|unsupported|could not be created/i.test(failure.message) && !/Select|changed/.test(failure.message)
+      error.textContent = /pictures with|drawing|floating|unsupported|could not be created/i.test(failure.message) && !/^Select |^The document changed/.test(failure.message)
         ? 'This combination of position and wrapping is not available for this object. Try another wrapping style or position.' : failure.message;
       error.hidden = false;
     }

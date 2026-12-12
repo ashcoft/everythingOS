@@ -2,13 +2,15 @@
 // the target layer (or mask) within the selection.
 import type { Editor } from '../../editor';
 import { registerCommand } from '../../app/registry';
-import { ADJUSTMENT_KINDS, ADJUSTMENT_LABELS, adjustmentOperations, autoLevels, defaultParams, equalizeMap, histograms, type Adjustment, type AdjustmentKind } from '../../imaging/adjust';
+import { ADJUSTMENT_KINDS, ADJUSTMENT_LABELS, LAYER_ONLY_KINDS, adjustmentOperations, autoLevels, defaultParams, equalizeMap, histograms, type Adjustment, type AdjustmentKind } from '../../imaging/adjust';
 import type { RGBA8 } from '../../imaging/types';
 import { readMask } from '../../model/tiles';
 import { selectionGrid } from '../../model/selection';
 import { applyToLayer } from '../pixels';
 import { lazy } from '../../app/lazy';
 import { adjustInWorker } from './worker-client';
+import { deferRecording } from '../filters/record';
+import { specAdjustment } from './spec';
 
 // Image > Adjustments works on pixels, masks and Quick Mask; groups have no
 // pixels, and an adjustment layer only offers its mask.
@@ -34,24 +36,43 @@ function selectionFor(e: Editor, rect: { x: number; y: number; width: number; he
   return sel ? readMask(e.assets.tiles, sel, rect) : undefined;
 }
 
+/** Settings given as { params } by an action step or a script. */
+function paramsOf(arg: unknown, key: 'params' | 'initial' = 'params'): Record<string, unknown> | undefined {
+  const p = arg && typeof arg === 'object' ? (arg as Record<string, unknown>)[key] : undefined;
+  return p && typeof p === 'object' && !Array.isArray(p) ? (p as Record<string, unknown>) : undefined;
+}
+
 /** Apply an adjustment derived from the target pixels themselves. */
 async function analyzed(e: Editor, label: string, make: (src: RGBA8, sel?: ReturnType<typeof selectionFor>) => Adjustment) {
   await applyToLayer(e, label, (src, rect) => adjustInWorker(src, make(src, selectionFor(e, rect))));
 }
 
 export function registerDestructiveCommands(e: Editor) {
-  for (const kind of ADJUSTMENT_KINDS)
+  for (const kind of ADJUSTMENT_KINDS) {
+    // Relight works on what lies below a layer: there is no destructive form.
+    if (LAYER_ONLY_KINDS.includes(kind)) continue;
+    // A dialog's settings are recorded when it is confirmed, and settings
+    // given as { params } (actions, scripts) apply without the dialog.
+    if (kind !== 'invert') deferRecording(`adjust.${kind}`);
     registerCommand({
       id: `adjust.${kind}`,
       label: kind === 'invert' ? 'Invert' : `${ADJUSTMENT_LABELS[kind]}…`,
       shortcut: SHORTCUTS[kind],
       enabled: canAdjust,
-      run: async (ed, arg) =>
-        kind === 'invert'
-          ? void applyToLayer(ed, 'Invert', (src) => adjustInWorker(src, { kind: 'invert', params: {} }))
-          : (await dialogs()).adjustmentDialog(ed, kind, arg && typeof arg === 'object' ? (arg as never) : undefined),
+      run: async (ed, arg) => {
+        if (kind === 'invert') return void (await applyToLayer(ed, 'Invert', (src) => adjustInWorker(src, { kind: 'invert', params: {} })));
+        const m = await dialogs();
+        const given = paramsOf(arg);
+        if (given) await m.applyAdjustment(ed, kind, given);
+        else {
+          // { initial } opens the dialog with those settings (a played action step with its dialog on).
+          const initial = paramsOf(arg, 'initial');
+          await m.adjustmentDialog(ed, kind, initial ? (specAdjustment({ kind, params: initial })?.params as never) : undefined);
+        }
+      },
       prefetch: kind === 'invert' ? undefined : dialogs.prefetch,
     });
+  }
   const auto = (id: string, label: string, mode: 'tone' | 'contrast' | 'color', shortcut: string) =>
     registerCommand({
       id,
@@ -91,16 +112,18 @@ export function registerDestructiveCommands(e: Editor) {
     id: 'adjust.shadows-highlights',
     label: 'Shadows/Highlights…',
     enabled: canAdjust,
-    run: async (ed) => (await dialogs()).operationDialog(ed, op('adjust.shadows-highlights')),
+    run: async (ed, arg) => (await dialogs()).operationDialog(ed, op('adjust.shadows-highlights'), undefined, paramsOf(arg), paramsOf(arg, 'initial')),
     prefetch: dialogs.prefetch,
   });
+  deferRecording('adjust.shadows-highlights');
+  deferRecording('adjust.replace-color');
   registerCommand({
     id: 'adjust.replace-color',
     label: 'Replace Color…',
     enabled: canAdjust,
-    run: async (ed) => {
+    run: async (ed, arg) => {
       const m = await dialogs();
-      return m.operationDialog(ed, op('adjust.replace-color'), m.sampledColorControl('color'));
+      return m.operationDialog(ed, op('adjust.replace-color'), m.sampledColorControl('color'), paramsOf(arg), paramsOf(arg, 'initial'));
     },
     prefetch: dialogs.prefetch,
   });

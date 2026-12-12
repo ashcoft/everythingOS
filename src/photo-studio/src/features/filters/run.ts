@@ -5,18 +5,21 @@ import { defaults, type ParamValues } from '../../imaging/types';
 import { isBlendMode, type BlendMode } from '../../imaging/blend';
 import { GALLERY_ID, RESTORE_ID, filterOp, normalizeFor } from './catalog';
 import { applyDirect, filterState } from './apply';
-import { filterDialog, lastUsed } from './dialog';
+import { customDialogs, filterDialog, lastUsed } from './dialog';
+import { developWorkspace } from './develop/workspace';
 import { galleryDialog } from './gallery';
 import { fade } from './fade';
 import { convertForLiveFilters, toggleLiveMask } from './live';
 import { installWideAngle } from './wide-angle';
+import { noteDialogCancelled } from '../action-settings';
 
 export { liquify } from './liquify';
 export { perspectivePlanes } from './perspective-planes';
 export { convertForLiveFilters, toggleLiveMask };
 
-// Adaptive Wide Angle opens its own workspace instead of the generic dialog.
+// Wide Angle Correction and Develop open their own workspaces instead of the generic dialog.
 installWideAngle();
+customDialogs.set('develop', developWorkspace);
 
 export function paramsOf(arg: unknown): Record<string, unknown> | undefined {
   if (!arg || typeof arg !== 'object') return undefined;
@@ -45,7 +48,11 @@ export async function runFilter(e: Editor, opId: string, arg?: unknown) {
   if (given || op.immediate) {
     const params = normalizeFor(opId, given ?? defaults(op));
     if (await applyDirect(e, opId, params)) lastUsed.set(opId, params);
-  } else await filterDialog(e, opId);
+  } else {
+    // { initial } opens the dialog with those settings (a played action step with its dialog on).
+    const initial = (arg as { initial?: unknown } | undefined)?.initial;
+    if (!(await filterDialog(e, opId, initial && typeof initial === 'object' ? { initial: initial as ParamValues } : {}))) noteDialogCancelled();
+  }
 }
 export function editLive(e: Editor, layerId: string, index: number, id: string) {
   void e.run(async () => {

@@ -104,8 +104,64 @@
   gap: 4px;
 }
 
+/* <puter-user-menu> (puter.js; src/ui/user-menu.js): when the loaded puter.js has it, it holds
+   the Apps launcher and the account in place of the Sign in and account buttons. Its parts
+   take the icon button, avatar and small primary button looks, its panels the menus'. */
+.account {
+  display: flex;
+  align-items: center;
+}
+
+puter-user-menu {
+  flex: none;
+}
+
+puter-user-menu::part(apps-button) {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  color: var(--text-2);
+}
+
+puter-user-menu::part(apps-button):hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+puter-user-menu::part(avatar) {
+  width: 26px;
+  height: 26px;
+  line-height: 26px;
+  font-size: 12px;
+}
+
+puter-user-menu::part(sign-in) {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+puter-user-menu::part(sign-in):hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+puter-user-menu::part(menu),
+puter-user-menu::part(apps-panel) {
+  background: var(--bg-elev);
+  border-color: var(--border);
+  --caret-border: var(--border);
+  --caret-fill: var(--bg-elev);
+}
+
 /* ---- Workspace ---- */
 .workspace {
+  position: relative;
   display: grid;
   grid-template-columns: var(--toolbar-w) minmax(0, 1fr) auto;
   grid-template-rows: minmax(0, 1fr);
@@ -136,7 +192,25 @@
 .toolbar-head {
   display: flex;
   justify-content: center;
+  align-items: center;
+  gap: 2px;
   padding-top: 4px;
+}
+
+/* Drags the Tools panel out to float, or to an edge to dock it there. */
+.toolbar-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--text-3);
+  cursor: grab;
+  touch-action: none;
+}
+
+.toolbar-grip:hover {
+  color: var(--text);
 }
 
 .toolbar-cols {
@@ -619,6 +693,8 @@ body:has(.app.hide-panels) .tool-tearoff {
 
 .has-rulers .ruler {
   display: block;
+  /* A finger dragging out a guide must not scroll or zoom the page instead. */
+  touch-action: none;
 }
 
 .ruler-top {
@@ -721,6 +797,21 @@ body:has(.app.hide-panels) .tool-tearoff {
   background: var(--bg-panel);
   border-top: 1px solid var(--border);
   min-width: 0;
+}
+
+/* A narrow document area (a tablet with the panels open) drops the tool name
+   and the first and last artboard buttons, as on phones, so the Panels
+   button at the end stays on screen. */
+.statusbar {
+  container-type: inline-size;
+}
+
+@container (max-width: 480px) {
+  .artboard-nav .icon-btn:first-child,
+  .artboard-nav .icon-btn:last-child,
+  .status-tool {
+    display: none;
+  }
 }
 
 .statusbar.no-doc .status-row > :not(.status-panels):not(.status-spacer) {

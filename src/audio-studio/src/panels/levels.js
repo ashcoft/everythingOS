@@ -34,11 +34,18 @@ export function scaleSteps(range, len) {
 }
 
 export function levelsPanel(app) {
-  const canvas = h('canvas', { 'aria-hidden': 'true' });
+  // The canvas is the meter: a meter's children are hidden from assistive
+  // technology, and the clip indicators beside it are buttons.
+  const canvas = h('canvas', {
+    role: 'meter',
+    'aria-label': 'Output level',
+    'aria-valuemin': '-60',
+    'aria-valuemax': '0',
+  });
   const clipL = h('button.clip-led', { type: 'button', 'aria-label': 'Left channel clip indicator. Click to reset.' });
   const clipR = h('button.clip-led', { type: 'button', 'aria-label': 'Right channel clip indicator. Click to reset.' });
   const readout = h('div.sr-only', { 'aria-live': 'off' });
-  const el = h('div.levels-panel', { role: 'meter', 'aria-label': 'Output level', 'aria-valuemin': '-60', 'aria-valuemax': '0' }, canvas, h('div.clip-leds', clipL, clipR), readout);
+  const el = h('div.levels-panel', canvas, h('div.clip-leds', clipL, clipR), readout);
   const state = { level: [0, 0], hold: [0, 0], holdAt: [0, 0], valley: [1, 1], valleyAt: [0, 0], clip: [false, false], last: 0 };
   let raf = 0;
   let visible = false;
@@ -55,6 +62,9 @@ export function levelsPanel(app) {
   };
   clipL.addEventListener('click', reset);
   clipR.addEventListener('click', reset);
+  // Clicking the meter itself also resets the peak holds and clip indicators.
+  canvas.addEventListener('click', reset);
+  canvas.title = 'Click to reset the peak holds and clip indicators';
 
   const feed = (peaks) => {
     const now = performance.now();
@@ -107,13 +117,29 @@ export function levelsPanel(app) {
     const range = prefs.get('meterRange') || 60;
     const horizontal = meterHorizontal(W, H, prefs.get('meterOrientation'));
     const scale = 18;
-    const len = horizontal ? W - 30 : H - 24;
+    // Clip indicators are finger-sized on touch screens (24 px along the bar, the bar's own thickness across).
+    const touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+    const ledSize = touch ? 24 : horizontal ? 14 : 10;
+    // Vertical meters keep a strip at the top for the clip indicators.
+    const ledRoom = horizontal ? 0 : ledSize + 4;
+    const len = horizontal ? W - 16 - ledSize : H - 24 - ledRoom;
     const pos = (db) => Math.max(0, Math.min(1, (db + range) / range)) * len;
     const toDb = (v) => (v <= 0 ? -Infinity : 20 * Math.log10(v));
     const bars = 2;
     const thick = horizontal ? Math.max(4, Math.min(24, (H - scale - 10) / bars - 2)) : Math.max(4, Math.min(24, (W - 34) / bars - 2));
     // The scale sits right under the bars (horizontal) so a tall panel has no dead gap.
     const scaleY = Math.min(H - 4, 6 + bars * (thick + 2) + 13);
+    // Clip indicators sit at the loud end of each bar: right of it, or above it.
+    if (el.dataset.orientation !== (horizontal ? 'horizontal' : 'vertical')) el.dataset.orientation = horizontal ? 'horizontal' : 'vertical';
+    [clipL, clipR].forEach((led, c) => {
+      const box = horizontal
+        ? { left: W - 8 - ledSize, top: 6 + c * (thick + 2), width: ledSize, height: thick }
+        : { left: 4 + c * (thick + 2), top: 4, width: thick, height: ledSize };
+      for (const [k, v] of Object.entries(box)) {
+        const px = `${Math.round(v)}px`;
+        if (led.style[k] !== px) led.style[k] = px;
+      }
+    });
     ctx.font = CANVAS_FONT;
     ctx.fillStyle = cssVar('--text-dim');
     const { step, labelEvery } = scaleSteps(range, len);
@@ -210,7 +236,9 @@ export function levelsPanel(app) {
     }
     if (!app.engine.playing) state.valley = [1, 1];
     const peakDb = toDb(Math.max(state.hold[0], state.hold[1]));
-    el.setAttribute('aria-valuenow', String(Number.isFinite(peakDb) ? Math.round(peakDb) : -range));
+    canvas.setAttribute('aria-valuemin', String(-range));
+    const shown = Number.isFinite(peakDb) ? Math.max(-range, Math.round(peakDb)) : -range;
+    canvas.setAttribute('aria-valuenow', String(shown));
     if (active || app.engine.playing) schedule();
     else state.last = 0;
   };
@@ -218,6 +246,8 @@ export function levelsPanel(app) {
   const ro = new ResizeObserver(() => schedule());
   ro.observe(el);
   prefs.on('change', (key) => /^meter/.test(key) && schedule());
+  // Theme, accent and brightness changes recolor the meter while playback is stopped too.
+  window.addEventListener('themechange', () => schedule());
   el.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     app.openMenu(app.levelsMenu(), { x: e.clientX, y: e.clientY, label: 'Levels' });

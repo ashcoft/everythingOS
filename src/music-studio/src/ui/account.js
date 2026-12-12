@@ -1,17 +1,33 @@
 // Account control in the app bar: a sign-in button when signed out, the
 // user's profile picture with a menu when signed in. Sign-out is hidden when
-// running inside the Puter desktop (puter.env === 'app').
+// running inside the Puter desktop (puter.env === 'app'). Where the loaded
+// puter.js has <puter-user-menu> (user-menu.js), that element is the control.
 
 import { h } from '../lib/dom.js';
 import { icon } from './icons.js';
 import * as puter from '../storage/puter.js';
+import { userMenu } from './user-menu.js';
 
 export function createAccount(app) {
   const el = h('div.account');
   let user = null;
   let picture = null;
+  let refreshRequest = 0;
+
+  // puter.js's own menu keeps itself current; the app only follows its sign-ins and sign-outs.
+  const sdkMenu = userMenu({
+    onSessionChange: () => {
+      user = null;
+      picture = null;
+      refresh();
+    },
+  });
 
   const render = () => {
+    if (sdkMenu) {
+      if (sdkMenu.parentNode !== el) el.replaceChildren(sdkMenu);
+      return;
+    }
     el.replaceChildren();
     if (!puter.sdk()) return;
     if (!puter.isSignedIn()) {
@@ -53,11 +69,12 @@ export function createAccount(app) {
           label: 'Sign Out',
           enabled: true,
           run: async () => {
-            await puter.signOut();
-            user = null;
-            picture = null;
-            render();
-            app.emit('account');
+            try {
+              await puter.signOut();
+              await refresh();
+            } catch (err) {
+              app.notify(err?.msg || err?.message || 'Sign out failed. Please try again.', { error: true });
+            }
           },
         });
       }
@@ -67,11 +84,17 @@ export function createAccount(app) {
   };
 
   const refresh = async () => {
-    if (puter.isSignedIn()) {
-      [user, picture] = await Promise.all([puter.getUser(), puter.getProfilePicture()]);
-    }
+    const request = ++refreshRequest;
+    user = null;
+    picture = null;
     render();
     app.emit('account');
+    if (puter.isSignedIn()) {
+      const details = await Promise.all([puter.getUser(), puter.getProfilePicture()]);
+      if (request !== refreshRequest) return;
+      [user, picture] = details;
+    }
+    render();
   };
 
   render();

@@ -38,6 +38,15 @@ import { prefs, setPref, onThemeChange } from './prefs.js';
 const PANEL_LIMITS = { left: [240, 720], right: [260, 640] };
 const MIN_PLAYER = 280;
 const RESIZERS = 8;
+/** Run the command for a keydown (where: see commands.handleKey), keeping the key from the browser. */
+function runKey(commands, e, where) {
+  if (!commands.handleKey(e, { where })) return;
+  e.preventDefault();
+  e.stopPropagation();
+}
+
+/** Elements where typed keys are text, not editor shortcuts. */
+const TYPING_FIELDS = 'input:not([type=range]):not([type=checkbox]):not([type=color]), textarea, select, [contenteditable="true"]';
 
 /** The gallery cover is saved this long after the last edit (then when the browser is idle). */
 const COVER_DELAY = 8000;
@@ -93,8 +102,8 @@ export class Editor {
       exitToHome: () => this.exit(),
       newProject: () => this.exit({ create: true }),
       openProject: onOpenProject ? (id) => this.exit({ open: id }) : null,
-      openScriptVideo: () => import('./script-video.js').then((m) => m.openScriptVideo(ctx)),
-      openHighlights: () => import('./highlights-dialog.js').then((m) => m.openHighlights(ctx)),
+      openScriptVideo: () => this.openScriptVideo(),
+      openHighlights: () => this.openHighlights(),
       openExport: () => {
         // Exports cover the whole project, so leave any compound clip being edited.
         while (store.nest?.length) store.closeCompound();
@@ -150,10 +159,11 @@ export class Editor {
     ctx.timeline = createTimeline(ctx);
 
     const p = prefs();
+    const heading = h('h1.sr-only', `${project.name} - Video Studio editor`);
     // The workspace and, beside it, the AI sidebar (added once the mobile chrome knows the layout).
     const body = h('div.editor-body',
       h('main#main.workspace', { tabindex: '-1' },
-        h('h1.sr-only', `${project.name} - Video Studio editor`),
+        heading,
         h('div.upper',
           ctx.assets.el,
           this._resizer('v', 'left'),
@@ -199,9 +209,12 @@ export class Editor {
 
     this._onKey = (e) => this.onKey(e);
     document.addEventListener('keydown', this._onKey);
+    // Fields that keep their keys to themselves (stopPropagation) still let Save and the like through.
+    this._onFieldKey = (e) => this.onFieldKey(e);
+    document.addEventListener('keydown', this._onFieldKey, true);
     this._onUnload = (e) => {
       // pageLeaving: the user already chose to leave (signing out, closing the window).
-      if (!this.pageLeaving && (store.dirty || library.unsavedMedia)) {
+      if (!this.pageLeaving && (store.dirty || library.unsavedMedia || ctx.imports?.size)) {
         this.saver.save();
         e.preventDefault();
         e.returnValue = '';
@@ -211,7 +224,15 @@ export class Editor {
     ctx.playerView.mounted?.();
     ctx.timeline.mounted?.();
     document.title = `${project.name} - Video Studio`;
-    store.on('change', () => (document.title = `${store.project.name} - Video Studio`));
+    store.on('change', () => {
+      document.title = `${store.project.name} - Video Studio`;
+      const title = `${store.project.name} - Video Studio editor`;
+      if (heading.textContent !== title) heading.textContent = title;
+    });
+    // The store refuses edits that would lose work when saved, and says which.
+    store.on('limit', ({ kind, max }) => {
+      if (kind === 'compound-depth') toast(`Compound clips can sit inside each other ${max} deep at most.`, { kind: 'info' });
+    });
     this._coverTimer = null;
     this._coverIdle = null;
     store.on('change', () => this._scheduleCover());
@@ -287,25 +308,43 @@ export class Editor {
     return el;
   }
 
-  onKey(e) {
-    if (e.defaultPrevented) return;
+  /**
+   * Keys typed in a text field (seen before the field, which may keep them to itself): Save,
+   * Export, Preferences and Keyboard shortcuts still work instead of the browser's own.
+   */
+  onFieldKey(e) {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || document.querySelector('dialog[open]')) return;
     const t = e.target;
-    if (document.querySelector('dialog[open]')) return;
-    if (t.closest?.('.menu')) return;
-    const typing = t.matches?.('input:not([type=range]):not([type=checkbox]):not([type=color]), textarea, select, [contenteditable="true"]');
-    if (typing) {
+    if (t.closest?.('.menu, puter-user-menu') || !t.matches?.(TYPING_FIELDS)) return;
+    runKey(this.ctx.commands, e, 'field');
+  }
+
+  onKey(e) {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    const t = e.target;
+    // With a dialog open only Save works (instead of the browser's Save page).
+    if (document.querySelector('dialog[open]')) return void runKey(this.ctx.commands, e, 'dialog');
+    // puter.js's user menu takes its own keys (they arrive from the element).
+    if (t.closest?.('.menu, puter-user-menu')) return;
+    if (t.matches?.(TYPING_FIELDS)) {
       // Undo inside text fields belongs to the field, but Escape leaves it.
       if (e.key === 'Escape') t.blur();
       return;
     }
+    // Text selected in an assistant reply keeps the browser's own Copy and Select all (and Cut, which
+    // has nothing to cut there): the clip commands would copy, or delete, a clip instead.
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && ['c', 'x', 'a'].includes(e.key.toLowerCase())) {
+      const sel = typeof getSelection === 'function' ? getSelection() : null;
+      const inLog = (n) => Boolean((n?.nodeType === 1 ? n : n?.parentElement)?.closest?.('.ai-log'));
+      const focus = document.activeElement;
+      const here = !focus || focus === document.body || Boolean(focus.closest?.('.ai-panel, .sheet'));
+      if (e.key.toLowerCase() === 'a' ? inLog(t) : here && sel && !sel.isCollapsed && inLog(sel.anchorNode)) return;
+    }
     // Space and Enter activate focused buttons and check boxes, except where a control opts in to play.
-    if ((e.key === ' ' || e.key === 'Enter') && t.matches?.('button, [role=button], [role=tab], [role=radio], [role=switch], [role=checkbox], input[type=checkbox], a') && !t.closest('[data-space-plays]')) return;
+    if ((e.key === ' ' || e.key === 'Enter') && t.matches?.('button, [role=button], [role=tab], [role=radio], [role=switch], [role=checkbox], input[type=checkbox], input[type=color], a') && !t.closest('[data-space-plays]')) return;
     // Arrow keys belong to sliders, tab lists and the timeline's own navigation.
     if (e.key.startsWith('Arrow') && (t.matches?.('input[type=range], [role=tab], [role=radio], [role=separator], [role=slider]') || t.closest?.('[data-own-arrows]'))) return;
-    if (this.ctx.commands.handleKey(e)) {
-      e.preventDefault();
-      e.stopPropagation();
-    }
+    runKey(this.ctx.commands, e);
   }
 
   /**
@@ -389,6 +428,7 @@ export class Editor {
    * for a quiet moment and then for the browser to be idle.
    */
   _scheduleCover() {
+    if (this._disposed) return;
     this._cancelCover();
     this._coverDue = true;
     this._coverTimer = setTimeout(() => {
@@ -401,6 +441,8 @@ export class Editor {
   }
 
   _cancelCover() {
+    this._coverController?.abort();
+    this._coverController = null;
     clearTimeout(this._coverTimer);
     this._coverTimer = null;
     this._coverIdle?.cancel();
@@ -414,26 +456,36 @@ export class Editor {
    */
   async saveCover() {
     const { store, player } = this.ctx;
-    if (!player?.supported || store.duration <= 0) return;
+    if (this._disposed || !player?.supported || store.duration <= 0) return;
     if (player.playing) {
       this._scheduleCover();
       return;
     }
     this._cancelCover();
     this._coverDue = false;
+    const controller = new AbortController();
+    this._coverController = controller;
+    const project = store.project;
     try {
-      const t = store.project.cover?.time ?? Math.min(store.duration - 1, 1_000_000);
+      const t = project.cover?.time ?? Math.min(store.duration - 1, 1_000_000);
       const { renderStill } = await import('../engine/exporter.js');
-      const bmp = await renderStill(store.project, this.library, t, { maxWidth: 480 });
+      if (controller.signal.aborted) return;
+      const bmp = await renderStill(project, this.library, t, { maxWidth: 480, signal: controller.signal });
       const c = document.createElement('canvas');
-      c.width = bmp.width;
-      c.height = bmp.height;
-      c.getContext('2d').drawImage(bmp, 0, 0);
-      bmp.close?.();
+      try {
+        if (controller.signal.aborted) return;
+        c.width = bmp.width;
+        c.height = bmp.height;
+        c.getContext('2d').drawImage(bmp, 0, 0);
+      } finally {
+        bmp.close?.();
+      }
       const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.82));
-      if (blob) await this.library.saveCover(store.project.id, blob);
+      if (blob && !controller.signal.aborted) await this.library.saveCover(project.id, blob);
     } catch {
       /* covers are cosmetic */
+    } finally {
+      if (this._coverController === controller) this._coverController = null;
     }
   }
 
@@ -464,21 +516,43 @@ export class Editor {
    * waitForUploads: also wait for media uploads (the page is going away).
    */
   prepareToLeave({ waitForUploads = false } = {}) {
+    // Leaving for Home keeps uploads alive, but closing the page does not. A page-close
+    // request arriving during an editor-only save must still check the media afterwards.
+    // Share that follow-up too, so repeated close requests ask only once.
+    if (this._leavingPage) return this._leavingPage;
+    if (waitForUploads && this._leaving && !this._leavingWaitForUploads) {
+      this._leavingPage = this._leaving.then(async (ok) => {
+        if (!ok) return false;
+        return this._saveBeforeLeaving(true);
+      }).finally(() => (this._leavingPage = null));
+      return this._leavingPage;
+    }
+    if (!this._leaving) this._leavingWaitForUploads = waitForUploads;
     // Asked twice (a double click, the window closing while asking): one question.
     this._leaving ||= (async () => {
       this.ctx.player?.pause();
-      let saved = true;
+      return this._saveBeforeLeaving(waitForUploads);
+    })().finally(() => (this._leaving = null));
+    return this._leaving;
+  }
+
+  /** Reads and edits can begin during any await; leave only after their latest state is saved. */
+  async _saveBeforeLeaving(waitForUploads) {
+    let saved, media;
+    do {
+      // Drain new reads too, rather than only the set present when leaving began.
+      while (this.ctx.imports?.size) await Promise.allSettled([...this.ctx.imports]);
+      saved = true;
       try {
         await this.saver.flush();
       } catch {
         saved = false;
       }
       // Media still uploading keeps going after the editor closes, but not after the page does.
-      const media = waitForUploads ? await finishUploads(this.library) : 0;
-      if (saved && !media) return true;
-      return confirmLeave(this.library, { edits: !saved, media });
-    })().finally(() => (this._leaving = null));
-    return this._leaving;
+      media = waitForUploads ? await finishUploads(this.library) : 0;
+    } while (this.ctx.imports?.size || (saved && this.store.dirty));
+    if (saved && !media) return true;
+    return confirmLeave(this.library, { edits: !saved, media });
   }
 
   /** Leave for the home screen (or another project). Resolves false when the user chose to stay. */
@@ -489,6 +563,9 @@ export class Editor {
     try {
       if (!(await this.prepareToLeave()) || this._disposed) return false;
       await this.saveCover();
+      // Saving the cover takes a moment on a slow connection, and the editor still works
+      // meanwhile: an edit made then is saved as well (or asked about) before leaving.
+      if ((this.store.dirty || this.ctx.imports?.size) && (!(await this.prepareToLeave()) || this._disposed)) return false;
       this.dispose();
     } finally {
       this._exiting = false;
@@ -546,8 +623,45 @@ export class Editor {
     }
   }
 
+  openScriptVideo() {
+    if (this._disposed) return Promise.resolve(null);
+    if (this._scriptOpening) return this._scriptOpening;
+    this._scriptOpening = import('./script-video.js')
+      .then(m => m.openScriptVideo(this.ctx))
+      .catch(err => {
+        if (!this._disposed) {
+          console.error(err);
+          toast("Couldn't open Script to video. Check your connection and try again.", { kind: 'error' });
+        }
+        return null;
+      })
+      .finally(() => { this._scriptOpening = null; });
+    return this._scriptOpening;
+  }
+
+  openHighlights() {
+    if (this._disposed) return Promise.resolve(null);
+    if (this._highlightsOpening) return this._highlightsOpening;
+    this._highlightsOpening = import('./highlights-dialog.js')
+      .then(m => m.openHighlights(this.ctx))
+      .catch(err => {
+        if (!this._disposed) {
+          console.error(err);
+          toast("Couldn't open Find highlights. Check your connection and try again.", { kind: 'error' });
+        }
+        return null;
+      })
+      .finally(() => { this._highlightsOpening = null; });
+    return this._highlightsOpening;
+  }
+
   dispose() {
+    // Leaving disposes the editor, and the next screen disposes the view it replaces: once is enough.
+    if (this._disposed) return;
     this._disposed = true;
+    this._scriptLifetime?.abort();
+    this._highlightsLifetime?.abort();
+    this._frameDialogLifetime?.abort();
     this._fitObserver?.disconnect();
     this._offTheme?.();
     this._offTipKeys?.();
@@ -558,6 +672,7 @@ export class Editor {
     this._cancelCover();
     document.removeEventListener('visibilitychange', this._onHidden);
     document.removeEventListener('keydown', this._onKey);
+    document.removeEventListener('keydown', this._onFieldKey, true);
     window.removeEventListener('beforeunload', this._onUnload);
     this.saver.dispose();
     this._topbar?.dispose?.();

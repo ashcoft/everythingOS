@@ -53,7 +53,7 @@ async function prepare(page) {
       return post.call(this, message, ...rest);
     };
   });
-  return page.getByRole('searchbox', { name: 'Find in PDF', exact: true });
+  return page.getByRole('combobox', { name: 'Find in PDF', exact: true });
 }
 async function goTo(page, number) {
   const input = page.getByRole('spinbutton', { name: 'Page number', exact: true });
@@ -88,7 +88,7 @@ for (const direction of ['forward', 'backward'])
         await goTo(page, selectedPage);
       } else if (newer === 'link') {
         await page
-          .getByRole('button', { name: 'Link to another page', exact: true })
+          .getByRole('button', { name: /^Link to (another page|page \d+)$/ })
           .click({ button: 'right' });
         await page.getByRole('menuitem', { name: 'Go to linked page', exact: true }).click();
         await expect

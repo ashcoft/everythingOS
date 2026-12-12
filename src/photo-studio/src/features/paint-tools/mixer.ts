@@ -14,11 +14,16 @@ import { bindBrushOptions, brushFor, strokeTool } from '../paint';
 import { compositeRGBA, hexRgb, rgbHex, type PixelTarget } from '../pixels';
 import { layersBelow } from '../clone-source/state';
 import { escapeXML } from '../../model/assets';
+import { bindNumberField } from './fields';
 
 const ID = 'mixer-brush';
 let brush: MixerBrush | undefined;
 // True after Alt-click loaded the brush by hand (kept for the next stroke).
 let manualLoad = false;
+// An Alt-click load is in progress (its release ends no stroke).
+let loading = false;
+// The stroke being started (its target may still be reading pixels).
+let starting: Promise<unknown> | undefined;
 const pct = (e: Editor, key: string, d: number) => Number(e.settings[key] ?? d);
 export function mixerSettings(e: Editor): MixerSettings {
   return { wet: pct(e, 'mixerWet', 50) / 100, load: pct(e, 'mixerLoad', 50) / 100, mix: pct(e, 'mixerMix', 50) / 100, flow: brushFor(ID).flow };
@@ -57,11 +62,14 @@ async function warmBelow(e: Editor) {
   below = { key, img };
 }
 
-function mixerTarget(e: Editor, target: PixelTarget): PaintTarget | undefined {
+async function mixerTarget(e: Editor, target: PixelTarget): Promise<PaintTarget | undefined> {
   if (target.kind !== 'pixels') {
     e.message('The Mixer Brush paints on pixel layers.');
     return;
   }
+  // Reading the layers below can take a while: the stroke's samples (and its
+  // release) wait in the stroke meanwhile.
+  if (sampleAll(e)) await warmBelow(e);
   const b = mixer(e);
   b.lift();
   if (loadAfter(e) && !manualLoad) b.loadColor(hexRgb(e.color));
@@ -146,9 +154,7 @@ ${field('mixer-wet', 'Wet', pct(e, 'mixerWet', 50), 'Paint picked up from the ca
 function bind(e: Editor, el: HTMLElement) {
   bindBrushOptions(e, el, ID);
   const num = (id: string, key: string) =>
-    el.querySelector<HTMLInputElement>(`#${id}`)?.addEventListener('change', (ev) => {
-      const v = Number((ev.target as HTMLInputElement).value);
-      if (!Number.isFinite(v)) return;
+    bindNumberField(el, `#${id}`, () => pct(e, key, 50), (v) => {
       e.settings[key] = Math.max(0, Math.min(100, v));
       e.settings.mixerPreset = 'custom';
       e.options();
@@ -191,14 +197,30 @@ export function mixerBrushTool(): Tool {
     },
     pointerDown: async (e, p) => {
       if (p.alt) {
+        loading = true;
         await loadFromCanvas(e, p.x, p.y);
         return;
       }
-      if (sampleAll(e)) await warmBelow(e);
-      return base.pointerDown!(e, p);
+      loading = false;
+      const started = Promise.resolve(base.pointerDown!(e, p));
+      starting = started;
+      try {
+        await started;
+      } finally {
+        if (starting === started) starting = undefined;
+      }
     },
     pointerUp: async (e, p) => {
+      // The release of an Alt-click that loaded the brush: no stroke ended,
+      // so the loaded paint stays for the next one.
+      if (loading) {
+        loading = false;
+        return;
+      }
       await base.pointerUp!(e, p);
+      // A stroke still starting ends once it has painted what it received;
+      // the brush is cleaned and reloaded only after that.
+      await starting;
       const b = mixer(e);
       manualLoad = false;
       if (cleanAfter(e)) b.clean(false);

@@ -29,6 +29,7 @@ import {
 } from './model.js';
 import { fitTransform } from '../panels/links.js';
 import { updateGraph } from '../graphs/graph-ops.js';
+import { VDocument } from '../../model/document.js';
 
 export const LIBRARY_FORMAT = 'vector-studio-variables';
 
@@ -44,6 +45,14 @@ async function fetchSource(app, src) {
 }
 
 const setText = (doc, node, text) => replaceIn(doc, node, 0, node.text.length, text, 'Apply Data Set');
+
+/** A document with the same content, to change without touching the original or its history. */
+function scratchCopy(doc) {
+  const copy = new VDocument();
+  for (const [id, n] of doc.nodes) copy.nodes.set(id, n);
+  copy.assets = new Map(doc.assets);
+  return copy;
+}
 
 export class VariablesPanel extends Panel {
   static id = 'variables';
@@ -91,7 +100,11 @@ export class VariablesPanel extends Panel {
   render() {
     const doc = this.doc;
     const sets = dataSetsOf(doc);
-    this.dsSelect.replaceChildren(...(sets.length ? sets.map((ds) => h('option', { value: ds.id, selected: ds.id === doc.root.dataSet }, ds.name)) : [h('option', { value: '' }, 'No data sets')]));
+    const options = sets.map((ds) => h('option', { value: ds.id, selected: ds.id === doc.root.dataSet }, ds.name));
+    if (!sets.some((ds) => ds.id === doc.root.dataSet)) {
+      options.unshift(h('option', { value: '', selected: true, disabled: true }, sets.length ? 'Choose a data set' : 'No data sets'));
+    }
+    this.dsSelect.replaceChildren(...options);
     this.dsSelect.disabled = !sets.length;
     this.prevBtn.disabled = this.nextBtn.disabled = sets.length < 2;
     this.captureBtn.disabled = !variablesOf(doc).length;
@@ -168,6 +181,8 @@ export class VariablesPanel extends Panel {
   }
 
   async newVariable() {
+    const doc = this.doc;
+    if (!doc) return;
     const v = await this.app.dialogs.form({
       title: 'New Variable',
       fields: [
@@ -175,32 +190,36 @@ export class VariablesPanel extends Panel {
         { key: 'type', label: 'Type', type: 'select', value: 'text', options: Object.entries(VARIABLE_TYPES).map(([value, label]) => ({ value, label })) },
       ],
     });
-    if (!v) return;
-    this.doc.transact('New Variable', () => {
-      this.selected = addVariable(this.doc, v.type, v.name || null).id;
+    if (!v || this.doc !== doc) return;
+    doc.transact('New Variable', () => {
+      this.selected = addVariable(doc, v.type, v.name || null).id;
     });
   }
 
   async renameVariable(v) {
+    const doc = this.doc;
+    if (!doc) return;
     const r = await this.app.dialogs.form({ title: 'Variable Options', fields: [{ key: 'name', label: 'Name', type: 'text', value: v.name }] });
-    if (!r?.name) return;
+    if (!r?.name || this.doc !== doc) return;
     const name = cleanName(r.name);
-    if (variablesOf(this.doc).some((x) => x.name === name && x.id !== v.id)) {
+    if (variablesOf(doc).some((x) => x.name === name && x.id !== v.id)) {
       this.app.notify(`A variable named ${name} already exists.`, { error: true });
       return;
     }
-    this.doc.transact('Rename Variable', () => this.doc.updateRoot({ variables: variablesOf(this.doc).map((x) => (x.id === v.id ? { ...x, name } : x)) }));
+    doc.transact('Rename Variable', () => doc.updateRoot({ variables: variablesOf(doc).map((x) => (x.id === v.id ? { ...x, name } : x)) }));
   }
 
   async deleteVariable(id = this.selected) {
-    if (!id) return;
-    const v = variablesOf(this.doc).find((x) => x.id === id);
-    const bound = boundTo(this.doc, id).length;
+    const doc = this.doc;
+    if (!id || !doc) return;
+    const v = variablesOf(doc).find((x) => x.id === id);
+    if (!v) return;
+    const bound = boundTo(doc, id).length;
     if (bound) {
       const ok = await this.app.dialogs.confirm({ title: 'Delete Variable', message: `Delete ${v.name}? ${bound === 1 ? 'Its object stays' : `Its ${bound} objects stay`} as they are now.`, okLabel: 'Delete', danger: true });
-      if (!ok) return;
+      if (!ok || this.doc !== doc) return;
     }
-    this.doc.transact('Delete Variable', () => removeVariables(this.doc, [id]));
+    doc.transact('Delete Variable', () => removeVariables(doc, [id]));
   }
 
   capture() {
@@ -211,6 +230,15 @@ export class VariablesPanel extends Panel {
   async apply(id) {
     if (!id) return false;
     const doc = this.doc;
+    const request = (this.applyRequest = {});
+    const options = await this.#applyOptions(doc, id);
+    if (this.doc !== doc || this.applyRequest !== request) return false;
+    doc.transact('Apply Data Set', () => applyDataSet(doc, id, setText, options));
+    return true;
+  }
+
+  /** What applyDataSet needs for data set `id` of `doc`: its linked files loaded, and graphs redrawn. */
+  async #applyOptions(doc, id) {
     const loaded = new Map();
     const sources = imageSources(doc, id);
     if (sources.size) {
@@ -223,7 +251,6 @@ export class VariablesPanel extends Panel {
           this.app.notify(err?.message || `Could not load ${src}.`, { error: true });
         }
       }
-      if (this.doc !== doc) return false;
     }
     const setImage = (d, node, src) => {
       const data = loaded.get(src);
@@ -232,8 +259,7 @@ export class VariablesPanel extends Panel {
       const link = /^(https?:|data:|blob:)/i.test(src) ? { source: 'url', url: src, name: src.split('/').pop() } : { source: 'puter', path: src, name: src.split('/').pop(), modified: Date.now() };
       d.update(node.id, { asset: data.assetId, width: data.width, height: data.height, transform: fitTransform(node, data.width, data.height, this.app.prefs.get('linkPlacement') || 'fit'), link });
     };
-    doc.transact('Apply Data Set', () => applyDataSet(doc, id, setText, { setImage, setGraph: (d, gid, cells) => updateGraph(d, gid, { data: cells }) }));
-    return true;
+    return { setImage, setGraph: (d, gid, cells) => updateGraph(d, gid, { data: cells }) };
   }
 
   menu() {
@@ -289,6 +315,8 @@ export class VariablesPanel extends Panel {
 
   /** Load a library: variables with names not in use are added (bindings are not), data sets replace the document's. */
   async loadLibrary(file = null) {
+    const doc = this.doc;
+    if (!doc) return 0;
     if (!file) {
       const { pickWithInput } = await import('../files/service.js');
       [file] = await pickWithInput('.json,application/json');
@@ -302,20 +330,23 @@ export class VariablesPanel extends Panel {
       this.app.notify('This file is not a variable library.', { error: true });
       return 0;
     }
-    const doc = this.doc;
+    if (this.doc !== doc) return 0;
     let added = 0;
+    // Entries that are not variables or data sets (a damaged file) are left out.
+    const isObject = (x) => Boolean(x) && typeof x === 'object' && !Array.isArray(x);
+    const dataSets = (Array.isArray(data.dataSets) ? data.dataSets : []).filter(isObject);
     doc.transact('Load Variable Library', () => {
       const idMap = new Map();
       for (const v of data.variables) {
-        if (!VARIABLE_TYPES[v.type]) continue;
+        if (!isObject(v) || !VARIABLE_TYPES[v.type]) continue;
         const existing = variablesOf(doc).find((x) => x.name === cleanName(v.name));
         idMap.set(v.id, existing ? existing.id : addVariable(doc, v.type, v.name).id);
         if (!existing) added++;
       }
-      const sets = (data.dataSets || []).map((ds, i) => ({ id: `ds-${Date.now().toString(36)}-${i}`, name: String(ds.name || `Data Set ${i + 1}`), values: Object.fromEntries(Object.entries(ds.values || {}).filter(([k]) => idMap.has(k)).map(([k, val]) => [idMap.get(k), val])) }));
+      const sets = dataSets.map((ds, i) => ({ id: `ds-${Date.now().toString(36)}-${i}`, name: String(ds.name || `Data Set ${i + 1}`), values: Object.fromEntries(Object.entries(ds.values || {}).filter(([k]) => idMap.has(k)).map(([k, val]) => [idMap.get(k), val])) }));
       if (sets.length) doc.updateRoot({ dataSets: sets, dataSet: null });
     });
-    this.app.notify(`Loaded ${added} new variable${added === 1 ? '' : 's'} and ${(data.dataSets || []).length} data sets.`, { polite: true });
+    this.app.notify(`Loaded ${added} new variable${added === 1 ? '' : 's'} and ${dataSets.length} data sets.`, { polite: true });
     return added;
   }
 
@@ -338,18 +369,21 @@ export class VariablesPanel extends Panel {
   }
 
   importData() {
-    const input = h('input', { type: 'file', accept: '.csv,text/csv', hidden: true });
+    const doc = this.doc;
+    if (!doc) return;
+    const input = h('input', { type: 'file', accept: '.csv,.tsv,.txt,text/csv,text/tab-separated-values', hidden: true });
     input.addEventListener('change', async () => {
       const file = input.files?.[0];
       input.remove();
       if (!file) return;
       try {
         const text = await file.text();
+        if (this.doc !== doc) return;
         let n = 0;
-        this.doc.transact('Import Data Sets', () => {
-          n = importCSV(this.doc, text);
+        doc.transact('Import Data Sets', () => {
+          n = importCSV(doc, text);
         });
-        const first = dataSetsOf(this.doc)[dataSetsOf(this.doc).length - n];
+        const first = dataSetsOf(doc)[dataSetsOf(doc).length - n];
         if (first) this.apply(first.id);
         this.app.notify(`Imported ${n} data set${n === 1 ? '' : 's'}.`, { polite: true });
       } catch (err) {
@@ -360,7 +394,11 @@ export class VariablesPanel extends Panel {
     input.click();
   }
 
-  /** Apply each data set in turn and export the active artboard, then restore. */
+  /**
+   * Export the active artboard once per data set. Each data set is applied
+   * to a scratch copy of the document, so the artwork, its undo history and
+   * edits made meanwhile are left alone.
+   */
   async exportEach() {
     const app = this.app;
     const ed = app.editor;
@@ -373,20 +411,21 @@ export class VariablesPanel extends Panel {
     });
     if (!v) return;
     const doc = ed.doc;
-    const original = doc.root.dataSet;
+    const artboard = ed.activeArtboard;
     const files = [];
     try {
       for (const ds of dataSetsOf(doc)) {
-        doc.transact('Apply Data Set', () => applyDataSet(doc, ds.id, setText));
+        const copy = scratchCopy(doc);
+        const options = await this.#applyOptions(copy, ds.id);
+        copy.transact('Apply Data Set', () => applyDataSet(copy, ds.id, setText, options));
+        const view = { doc: copy, activeArtboard: artboard, artboard: (i = artboard) => copy.artboards[Math.min(i, copy.artboards.length - 1)] || null };
         const base = safeFileName(ds.name, 'Data Set');
-        if (v.format === 'svg') files.push({ name: `${base}.svg`, blob: new Blob([await app.exporters.svg(ed, {})], { type: 'image/svg+xml' }) });
-        else if (v.format === 'pdf') files.push({ name: `${base}.pdf`, blob: new Blob([await app.exporters.pdf(ed, {})], { type: 'application/pdf' }) });
-        else files.push({ name: `${base}.png`, blob: await app.exporters.raster(ed, { format: 'png', scale: 1 }) });
+        if (v.format === 'svg') files.push({ name: `${base}.svg`, blob: new Blob([await app.exporters.svg(view, {})], { type: 'image/svg+xml' }) });
+        else if (v.format === 'pdf') files.push({ name: `${base}.pdf`, blob: new Blob([await app.exporters.pdf(view, {})], { type: 'application/pdf' }) });
+        else files.push({ name: `${base}.png`, blob: await app.exporters.raster(view, { format: 'png', scale: 1 }) });
       }
     } catch (err) {
       app.notify(`Export failed: ${err?.message || err}`, { error: true });
-    } finally {
-      if (original) doc.transact('Apply Data Set', () => applyDataSet(doc, original, setText));
     }
     if (files.length) {
       const msg = await deliverFiles(app, files, { zip: v.zip, zipName: `${safeFileName(ed.name || 'Data Sets')}.zip` });

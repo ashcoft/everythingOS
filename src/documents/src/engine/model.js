@@ -1,6 +1,6 @@
 import { MAX_DOCUMENT_CHARACTERS, DOCUMENT_CHARACTER_LIMIT_MESSAGE, xmlAttributeText } from './text-limits.js';
 import { validFontSize } from './font-size.js';
-import { typedScriptRuns } from './script-input.js';
+import { typedScriptRuns, directedRuns } from './script-input.js';
 import {noteMarkRanges,noteMarkSelection} from './note-marks.js';
 import {bodySymbolText} from './body-symbols.js';
 import { plainTextFormattingRange, checkPlainTextObjects, formatPlainTextInputs } from './plain-text-controls.js';
@@ -24,8 +24,10 @@ import { checkedCellMargins, resolveCellMargins } from './cell-margins.js';
 import { checkedRowHeight, rowHeight } from './row-height.js';
 import { checkedLineSpacing } from './line-spacing.js';
 import { hasDirectRunFormatting, clearedRun, hasDirectMarkFormatting, clearMark, hasDirectParagraphFormatting, clearParagraph } from './direct-formatting.js';
-import { findText, checkedSearchText, replacedRuns, replacedBookmarks } from './search.js';
+import { linkStyleId, hasLinkFormat, linkLook, withoutLinkLook } from './link-appearance.js';
+import { findText, checkedSearchText, replacedRuns, replacedBookmarks, matchedCase } from './search.js';
 import { advancedFind, replaceAdvanced } from './advanced-search.js';
+import { hiddenRun } from './hidden-text.js';
 import { checkedHyperlinkDestination, hyperlinkLabel, hyperlinkId, hyperlinkAt, hyperlinkRanges, hyperlinkBoundaryChanges } from './hyperlinks.js';
 import { bookmarkEntries, checkedBookmarkName, newBookmarkMarkers, replaceBookmarkMarkers, bookmarkStructureState, repairStructuralBookmarks, normalizeBlockBookmarkScopes } from './bookmarks.js';
 import { checkedUnderline, underlineDeclaration } from './underlines.js';
@@ -38,22 +40,24 @@ import { checkedCharacterSpacing } from './character-spacing.js';
 import { checkedHighlight, checkedShading, cellShadingFill } from './backgrounds.js';
 import { checkedVerticalAlign, checkedBaselineShift } from './vertical-align.js';
 import { normalizeColor } from './colors.js';
-import { cellContext, tableCells, editableCells, verticalMerges, headerRowCount, tableId, fixedColumnWidths, documentBlocks, cellSpan, rowGrid, spanWidth } from './tables.js';
+import { cellContext, tableCells, editableCells, verticalMerges, headerRowCount, tableId, fixedColumnWidths, documentBlocks, cellSpan, rowGrid, spanWidth, windowShared, windowShares } from './tables.js';
 import { normalizeCellBlock, cellBlockPlacements } from './table-selection.js';
 import { emptyStyles, resolveStyledParagraph, effectiveStyleId, editedStyle, resolveCharacterRun, paragraphRunStyle } from './styles.js';
-import { emptyNumbering, levelFor, listKind, listGeometry, listMarkers, newList, restartList } from './numbering.js';
+import { emptyNumbering, hasListLevel, hasNumberingDefinition, levelFor, listKind, listGeometry, listMarkers, newList, restartList } from './numbering.js';
 import { INDENT_KEYS, validateIndent, normalizeTabStops, sameValue } from './paragraph-geometry.js';
 import { validatePageSettings, readingPageSize, DOCUMENT_PAGE_KEYS, SECTION_TYPES } from './page-settings.js';
+import { sectionColumnIntervals } from './section-columns.js';
 import { OBJECT, inlineSegments, validateImage, normalizeCrop, normalizedRotation, rotationOutsets, imageExtents, CROP_SIDES, isPositionedImage, nextDrawingId } from './images.js';
 import { outlineEntries, builtinOutlineLevel } from './outline.js';
 import { refreshConditionalTable } from './conditional-table-formatting.js';
-import { eachRevisionTarget, revisionRanges, hasRevisions, runFormatChange, paragraphFormatChange, acceptFormatChange, rejectFormatChange, sharedRevision, sameRevision } from './revisions.js';
+import { eachRevisionTarget, revisionRanges, hasRevisions, runFormatChange, paragraphFormatChange, acceptFormatChange, rejectFormatChange, sharedRevision, sameRevision, revisionTimes } from './revisions.js';
 import { footnoteReferenceRun } from './footnotes.js';
 import { commentAnchors, nextCommentId, addCommentMarkers, removeCommentMarkers, commentThread, checkedCommentText, initialsFor } from './comments.js';
 /** Original canvas engine. Positions are UTF-16 offsets in paragraphs joined by '\n'. */
 let nextId = 0;
 export { PAGINATION_DEFAULTS, PARAGRAPH_FORMAT, RUN_FORMAT, runFormat } from './formatting.js';
 import { PAGINATION_DEFAULTS, PARAGRAPH_FORMAT, PARAGRAPH_FLAGS, RUN_FORMAT, runFormat, clearAutomaticSpacing } from './formatting.js';
+import { physicalAlignment } from './rtl-paragraph.js';
 
 function commandRunFormat(run) {
   const format = runFormat(run);
@@ -146,13 +150,19 @@ function tableContent(doc, table) {
     byCell.get(owner).push(p); count++;
   }
   const selection = Object.fromEntries(Object.entries(doc.selection).map(([key, value]) => { const at = locate(doc.paragraphs, value); return [key, { id: doc.paragraphs[at.index].id, offset: at.offset }]; }));
-  const comments = doc.comments?.length ? new Set(commentAnchors(doc.paragraphs).map(a => a.id)) : null;
-  return { start, count, byCell, selection, bookmarks: bookmarkStructureState(doc.paragraphs, doc.tables), comments };
+  return { start, count, byCell, selection, bookmarks: bookmarkStructureState(doc.paragraphs, doc.tables), comments: doc.comments?.length ? commentEdges(doc.paragraphs) : null };
 }
-/**
- * A comment anchored only in cells a table edit removed goes with them (and its replies), as in Word: left
- * without an anchor it could not be reached and was written to the file again on every save.
- */
+/** Where each comment's markers are: { edges: id → { start, end } as { index, marker }, order: the paragraphs' ids }. */
+function commentEdges(paragraphs) {
+  const edges = new Map();
+  paragraphs.forEach((p, index) => {
+    for (const marker of p.bookmarks || []) if (marker.comment) {
+      if (!edges.has(marker.commentId)) edges.set(marker.commentId, {});
+      edges.get(marker.commentId)[marker.edge] = { index, marker };
+    }
+  });
+  return { edges, order: paragraphs.map(p => p.id) };
+}
 /**
  * Make room for an object character inserted at `offset` of paragraph `p`: markers after it move on. A
  * field that starts there (empty or not) starts after the object, which goes before it rather than into
@@ -165,10 +175,38 @@ function shiftMarkersPastObject(p, offset, { commentEnds = false } = {}) {
   const starting = new Set(p.fieldMarkers.filter(m => m.type === 'start' && m.offset === offset).map(m => m.field.id));
   for (const marker of p.fieldMarkers) if (marker.offset > offset || marker.offset === offset && starting.has(marker.field.id)) marker.offset++;
 }
+/**
+ * A comment anchored only in cells a table edit removed goes with them (and its replies), as in Word: left
+ * without an anchor it could not be reached and was written to the file again on every save. `anchored` is
+ * commentEdges() from before the edit. A comment that lost only one end (it ran from text outside the table
+ * into a deleted row or column) keeps the rest of its range: the end goes to the end of the last paragraph
+ * before the removed content that is still there, the start to the beginning of the first one after it. With
+ * one marker it was saved without its reference, and Word showed no comment.
+ */
 function removeUnanchoredComments(doc, anchored) {
-  if (!anchored?.size || !doc.comments) return;
-  const kept = new Set(commentAnchors(doc.paragraphs).map(a => a.id)), gone = new Set([...anchored].filter(id => !kept.has(id)));
+  if (!anchored?.edges.size || !doc.comments) return;
+  const now = new Map();
+  for (const p of doc.paragraphs) for (const marker of p.bookmarks || []) if (marker.comment) {
+    if (!now.has(marker.commentId)) now.set(marker.commentId, {});
+    now.get(marker.commentId)[marker.edge] = true;
+  }
+  const gone = new Set([...anchored.edges.keys()].filter(id => !now.has(id)));
   if (gone.size) doc.comments = doc.comments.filter(c => !gone.has(c.id) && !gone.has(c.parentId));
+  let indices = null;
+  for (const [id, was] of anchored.edges) {
+    const has = now.get(id);
+    if (!has) continue;
+    for (const edge of ['start', 'end']) {
+      if (has[edge] || !was[edge]) continue;
+      indices ||= new Map(doc.paragraphs.map((p, i) => [p.id, i]));
+      const step = edge === 'end' ? -1 : 1;
+      let target;
+      for (let i = was[edge].index; target === undefined && i >= 0 && i < anchored.order.length; i += step) target = indices.get(anchored.order[i]);
+      if (target === undefined) continue;
+      const p = doc.paragraphs[target];
+      (p.bookmarks ||= []).push({ ...was[edge].marker, offset: edge === 'end' ? paragraphLength(p) : 0 });
+    }
+  }
 }
 function removeOrphanedTables(doc) {
   for (;;) {
@@ -352,7 +390,7 @@ function styleChoices(model, type, check) {
   entry[type] ??= Object.values(model.styles.definitions).filter(s => s.type === type).map(s => {
     let error = s.error;
     try { check(s); } catch (e) { error = e.message; }
-    return { id: s.id, name: s.name, error };
+    return { id: s.id, name: s.name, basedOn: s.basedOn || null, error };
   });
   return entry[type].map(choice => ({ ...choice }));
 }
@@ -463,19 +501,30 @@ export class TextDocument {
     return p.width - p.left - p.right;
   }
   /**
+   * The width of one text column of the caret's section, without the gutter: the writing width when it
+   * has one column. Of unequal columns the narrowest, so a table made for it fits whichever holds it.
+   */
+  get sectionColumnWidth() {
+    const p = this.sectionPageSettings, width = p.width - p.left - p.right - (p.gutterAtTop ? 0 : p.gutter || 0);
+    if (!(p.columns?.count > 1)) return width;
+    try { return Math.min(...sectionColumnIntervals(p.columns, 0, width).map(column => column.right - column.left)); } catch { return width; }
+  }
+  /**
    * The selection as plain text. An object's place holder character (U+FFFC) is not text: a field
    * gives its result, an equation its text and a note reference `noteText(run, offset)` (the number
    * shown, which only layout knows), so neither another application nor a paste back here gets it.
    * `[start, end]` is another range to read instead of the selection.
    */
-  clipboardText(noteText = () => '', [start, end] = this.range) {
+  /** The selection as plain text; `hidden(run)` leaves out text the view hides (a deletion in Simple Markup). */
+  clipboardText(noteText = () => '', [start, end] = this.range, hidden = () => false) {
     let at = 0, text = '', rows = null;
     // Cells of one row are separated by a tab and rows by a line, as a copied table reads in other applications.
     const rowOf = id => { if (!rows) { rows = new Map(); for (const table of this.tables) for (const row of table.rows) for (const cell of row.cells) rows.set(cell.id, row); } return rows.get(id); };
     for (const [index, p] of this.paragraphs.entries()) {
       for (const run of p.runs) {
         const length = run.text.length;
-        if (run.image) { if (at >= start && at < end) text += run.image.alt || '[Image]'; }
+        if (hidden(run)) { /* Not shown, not copied. */ }
+        else if (run.image) { if (at >= start && at < end) text += run.image.alt || '[Image]'; }
         else if (run.bodySymbol) { if (at >= start && at < end) text += bodySymbolText(run, run.text); }
         else if (run.text === '\ufffc') { if (at >= start && at < end) text += run.field ? run.field.cachedText || '' : run.math ? run.math.text || '' : run.noteMark ? noteText(run, at) || '' : ''; }
         else text += run.text.slice(Math.max(0, start - at), Math.max(0, end - at));
@@ -506,8 +555,9 @@ export class TextDocument {
     const [start, end] = this.range;
     const first = this.locate(start).index;
     const located = this.locate(end), last = located.index;
-    // A selection ending at the next paragraph's start does not format that paragraph.
-    const stop = end > start && located.offset === 0 ? last - 1 : last;
+    // A selection ending at the next paragraph's start does not format that paragraph. A block of cells (and each
+    // cell of one in turn) runs to the end of its last cell, an empty last paragraph there included.
+    const stop = end > start && located.offset === 0 && !this.cellBlock && !this.inBlockCellPass ? last - 1 : last;
     return this.paragraphs.slice(first, Math.max(first, stop) + 1);
   }
   /**
@@ -521,7 +571,53 @@ export class TextDocument {
   }
   get paragraphFormatting() {
     const formats = this.selectedParagraphs.map(p => paragraphFormat(p, this.numbering, this.pageSettings));
-    return Object.fromEntries(Object.keys(PARAGRAPH_FORMAT).map(key => [key, formats.every(f => sameValue(f[key], formats[0][key])) ? formats[0][key] : null]));
+    const result = Object.fromEntries(Object.keys(PARAGRAPH_FORMAT).map(key => [key, formats.every(f => sameValue(f[key], formats[0][key])) ? formats[0][key] : null]));
+    // The side the text is aligned to on the page: the stored alignment names the reading edge, which
+    // is the right one in a right-to-left paragraph (rtl-paragraph.js). Null where the selection differs.
+    const sides = formats.map(f => physicalAlignment(f.alignment, f.bidi));
+    result.alignmentSide = sides.every(side => side === sides[0]) ? sides[0] ?? null : null;
+    return result;
+  }
+  /**
+   * Align the selected paragraphs to a side of the page. `left` and `right` name physical sides, so a
+   * right-to-left paragraph stores the opposite value (§17.3.1.13 jc, read from the leading edge).
+   */
+  setParagraphAlignment(side) {
+    const pass = this.blockCellPass(() => this.setParagraphAlignment(side));
+    if (pass !== undefined) return pass;
+    if (!['left', 'center', 'right', 'both', 'distribute', 'thaiDistribute'].includes(side)) throw new Error('Choose left, center, right, justified or distributed alignment.');
+    const targets = this.selectedParagraphs.map(p => { const format = paragraphFormat(p, this.numbering); return { p, from: format.alignment, to: physicalAlignment(side, format.bidi) }; }).filter(t => t.from !== t.to);
+    if (!targets.length) return false;
+    this.checkpoint();
+    this.formatChanges?.push({ paragraph: { alignment: side } });
+    for (const { p, to } of targets) {
+      p.format = { ...PARAGRAPH_FORMAT, ...p.format, alignment: to };
+      p.formatOverrides = { ...p.formatOverrides, alignment: to };
+    }
+    this.didChange();
+    return true;
+  }
+  /** Make the selected paragraphs right-to-left or left-to-right (§17.3.1.6 bidi). Alignment and indents keep their stored, reading-relative values, so the paragraph turns over as a whole. */
+  setParagraphDirection(rtl) {
+    const pass = this.blockCellPass(() => this.setParagraphDirection(rtl));
+    if (pass !== undefined) return pass;
+    rtl = !!rtl;
+    const targets = this.selectedParagraphs.filter(p => !!paragraphFormat(p, this.numbering).bidi !== rtl);
+    if (!targets.length) return false;
+    this.checkpoint();
+    for (const p of targets) {
+      p.format = { ...PARAGRAPH_FORMAT, ...p.format, bidi: rtl };
+      p.formatOverrides = { ...p.formatOverrides, bidi: rtl };
+      // Text typed before its paragraph was made right-to-left carries no run direction. Give it the
+      // one its letters have (script-input.js), unless some run already states a direction: such text
+      // was written with its directions chosen.
+      if (rtl && !p.runs.some(r => r.rtl || r.cs)) {
+        const directed = directedRuns(p.runs, 0, paragraphLength(p));
+        if (directed !== p.runs) p.runs = normalize(directed);
+      }
+    }
+    this.didChange();
+    return true;
   }
   get outline() { return outlineEntries(this.paragraphs); }
   get canSetOutlineLevel() { return this.selectedParagraphs.every(p => builtinOutlineLevel(effectiveStyleId(p, this.styles)) === null); }
@@ -575,7 +671,7 @@ export class TextDocument {
       } else if (Object.hasOwn(PAGINATION_DEFAULTS, key) || Object.hasOwn(PARAGRAPH_FLAGS, key) || key === 'contextualSpacing') {
         if (typeof value !== 'boolean') throw new Error('Paragraph pagination must be on or off.');
       } else if (key === 'alignment') {
-        if (!['left', 'center', 'right', 'both', 'distribute'].includes(value)) throw new Error('Choose left, center, right, justified or distributed alignment.');
+        if (!['left', 'center', 'right', 'both', 'distribute', 'thaiDistribute'].includes(value)) throw new Error('Choose left, center, right, justified or distributed alignment.');
       } else if (key === 'lineRule') {
         if (!['auto', 'exact', 'atLeast'].includes(value)) throw new Error('Unsupported line spacing rule.');
       } else if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 600) {
@@ -591,6 +687,7 @@ export class TextDocument {
     }
     if (targets.every(p => !['Before', 'After'].some(side => Object.hasOwn(patch, 'space' + side) && p.format?.['autoSpace' + side]) && Object.entries(patch).every(([key, value]) => key === 'paragraphBorders' ? Object.entries(value).every(([side, border]) => sameValue(paragraphFormat(p, this.numbering).paragraphBorders[side], border)) : sameValue(paragraphFormat(p, this.numbering)[key], value)))) return false;
     this.checkpoint();
+    this.formatChanges?.push({ paragraph: patch });
     for (const p of targets) {
       const borders = patch.paragraphBorders && { ...p.format?.paragraphBorders, ...copy(patch.paragraphBorders) };
       const borderOverrides = patch.paragraphBorders && { ...p.formatOverrides?.paragraphBorders, ...copy(patch.paragraphBorders) };
@@ -630,6 +727,7 @@ export class TextDocument {
     const values = current.map(value => validateIndent(delta < 0 ? Math.max(Math.min(value, 0), value + delta) : value + delta));
     if (!delta || values.every((value, i) => value === current[i])) return false;
     this.checkpoint();
+    this.formatChanges?.push({ paragraph: { indentLeft: values[0] } });
     targets.forEach((p, i) => {
       p.format = { ...PARAGRAPH_FORMAT, ...p.format, indentLeft: values[i] };
       p.formatOverrides = { ...p.formatOverrides, indentLeft: values[i] };
@@ -646,9 +744,12 @@ export class TextDocument {
     const pass = this.blockCellPass(() => this.setParagraphStyle(id));
     if (pass !== undefined) return pass;
     const targets = this.selectedParagraphs;
-    if (targets.every(p => (p.styleId || '') === id)) return false;
+    // A paragraph with no style has the default one (Normal): applying that to it changes nothing.
+    const normal = this.styles.defaultParagraph || '', effective = styleId => styleId || normal;
+    if (targets.every(p => effective(p.styleId || '') === effective(id || ''))) return false;
     const next = targets.map(p => resolveStyledParagraph({ ...copy(p), styleId: id || null, styleChanged: true }, this.styles, this.numbering));
     this.checkpoint(); targets.forEach((p, i) => Object.assign(p, next[i]));
+    this.formatChanges?.push({ style: id || normal });
     this.typingFormat = {}; this.typingStyle = null; this.typingDirectCleared = false; this.stylesEnabled = true; this.didChange(); return true;
   }
   editParagraphStyle(id, patch) { return this.editNamedStyle(id, patch, 'paragraph'); }
@@ -687,6 +788,7 @@ export class TextDocument {
     }
     const targets = this.selectedParagraphs, remove = cells ? cells.remove : this.listFormatting === kind;
     this.checkpoint();
+    this.formatChanges?.push({ list: remove ? null : kind });
     let numId = cells?.numId;
     if (!remove && !numId) {
       // The selected paragraphs start at the range's start (selectedParagraphs).
@@ -696,8 +798,10 @@ export class TextDocument {
       if (cells) cells.numId = numId;
     }
     for (const p of targets) {
-      // A direct numId=0 overrides inherited numbering when removing a list.
-      p.list = remove ? null : { numId, level: listKind(this.numbering, p.list) === kind ? p.list.level : 0, direct: true };
+      // A direct numId=0 overrides inherited numbering when removing a list. An item of another list keeps its level
+      // where the list it joins has one: bullets made numbers (or numbers bullets) stay nested as they were.
+      const level = p.list && hasListLevel(this.numbering, { numId, level: p.list.level }) ? p.list.level : 0;
+      p.list = remove ? null : { numId, level, direct: true };
       p.listChanged = true;
     }
     this.didChange(); return true;
@@ -707,11 +811,68 @@ export class TextDocument {
     if (pass !== undefined) return pass;
     const targets = this.selectedParagraphs;
     if (!targets.every(p => p.list)) return this.adjustIndent(delta * 720);
+    // A list whose definition has no deeper level (Word's one-level List Number and List Bullet definitions,
+    // multiLevelType singleLevel, §17.9.12) indents its items instead, keeping their number, as Word does;
+    // Decrease Indent takes such an indent back before it changes a level.
+    if (delta < 0 && targets.some(p => this.listIndentBeyondLevel(p) > 0)) return this.indentListItems(targets, delta);
     if (targets.some(p => p.list.level + delta < 0 || p.list.level + delta > 8)) return false;
+    if (delta > 0 && targets.some(p => hasNumberingDefinition(this.numbering, p.list.numId) && !hasListLevel(this.numbering, { ...p.list, level: p.list.level + delta }))) return this.indentListItems(targets, delta);
     for (const p of targets) levelFor(this.numbering, { ...p.list, level: p.list.level + delta });
+    // A paragraph in the style its list level is linked to (§17.9.23 pStyle: Heading 1 for level 1 of an
+    // outline list) takes the style linked to its new level, as in Word: Tab makes a numbered Heading 1 a
+    // Heading 2. Kept in Heading 1 with a level-2 number, it stayed a top-level heading in the outline,
+    // the Navigation pane and the table of contents.
+    const restyled = targets.map(p => this.linkedLevelStyle(p, p.list.level + delta));
     this.checkpoint();
-    for (const p of targets) { p.list = { ...p.list, direct: true, level: p.list.level + delta }; p.listChanged = true; }
+    targets.forEach((p, i) => {
+      if (restyled[i]) { Object.assign(p, restyled[i]); return; }
+      p.list = { ...p.list, direct: true, level: p.list.level + delta }; p.listChanged = true;
+    });
     this.didChange(); return true;
+  }
+  /** How far a list item is indented past the indent it has without a direct indent of its own. */
+  listIndentBeyondLevel(p) {
+    const { indentLeft, ...rest } = p.formatOverrides || {};
+    if (indentLeft === undefined) return 0;
+    return indentLeft - paragraphFormat({ ...p, formatOverrides: rest }, this.numbering).indentLeft;
+  }
+  /**
+   * Indent list items a tab stop (720 twips) at a time without changing their level. Going back stops at the
+   * item's own indent, where its direct indent is removed so it follows its level again.
+   */
+  indentListItems(targets, delta) {
+    const plans = targets.map(p => {
+      const from = paragraphFormat(p, this.numbering).indentLeft, own = from - this.listIndentBeyondLevel(p);
+      return { p, from, own, to: validateIndent(delta < 0 ? Math.max(own, from + delta * 720) : from + delta * 720) };
+    });
+    if (plans.every(plan => plan.to === plan.from)) return false;
+    this.checkpoint();
+    for (const { p, own, to } of plans) {
+      // The writer takes a direct indent from the paragraph's own format (as adjustIndent sets it); the value it
+      // had there comes back with the item's own indent.
+      const overrides = { ...p.formatOverrides };
+      if (!('indentLeft' in overrides) && !('listIndentPlain' in p)) p.listIndentPlain = p.format?.indentLeft ?? null;
+      if (to === own) {
+        delete overrides.indentLeft;
+        if ('listIndentPlain' in p) { p.format = { ...PARAGRAPH_FORMAT, ...p.format }; if (p.listIndentPlain === null) delete p.format.indentLeft; else p.format.indentLeft = p.listIndentPlain; delete p.listIndentPlain; }
+      } else {
+        overrides.indentLeft = to;
+        p.format = { ...PARAGRAPH_FORMAT, ...p.format, indentLeft: to };
+      }
+      p.formatOverrides = overrides;
+    }
+    this.didChange(); return true;
+  }
+  /** `p` restyled for list level `level` of its list, when its style is linked to its level and another style to that one; else null. */
+  linkedLevelStyle(p, level) {
+    if (!this.stylesEnabled) return null;
+    const current = levelFor(this.numbering, p.list), next = levelFor(this.numbering, { ...p.list, level });
+    if (!current.styleId || current.styleId !== effectiveStyleId(p, this.styles) || !next.styleId || next.styleId === current.styleId || this.styles.definitions[next.styleId]?.type !== 'paragraph') return null;
+    let candidate;
+    try { candidate = resolveStyledParagraph({ ...copy(p), styleId: next.styleId, styleChanged: true, ...(p.list.direct ? { list: { ...p.list, level }, listChanged: true } : {}) }, this.styles, this.numbering); } catch { return null; }
+    // The new style must number the paragraph in the same list at that level.
+    const abstract = id => this.numbering.instances[id]?.abstractId;
+    return candidate.list && abstract(candidate.list.numId) === abstract(p.list.numId) && candidate.list.level === level ? candidate : null;
   }
   restartNumbering(start = 1) {
     const first = this.selectedParagraphs[0];
@@ -719,16 +880,22 @@ export class TextDocument {
     const counters = listMarkers(this.paragraphs, this.numbering)[this.paragraphs.indexOf(first)].counters;
     const originalList = { ...first.list }, next = copy(this.numbering), numId = restartList(next, first.list, start, counters);
     this.checkpoint(); this.numbering = next;
-    // Restart the contiguous remainder of this list, including nested items.
+    // Restart the remainder of this list, including nested items and those after paragraphs between them that are no
+    // items of it (left in the old list, they went on from its count, and Continue Numbering left them behind).
     for (let i = this.paragraphs.indexOf(first); i < this.paragraphs.length; i++) {
       const p = this.paragraphs[i];
-      if (!p.list || p.list.numId !== originalList.numId) break;
+      if (!p.list || p.list.numId !== originalList.numId) continue;
       if (p !== first && p.list.level < originalList.level) break;
       p.list = { ...p.list, numId, direct: true }; p.listChanged = true;
     }
     this.didChange(); return true;
   }
   insertParagraph() {
+    // Enter at the very start of a table that begins the document (or the header, footer or note) puts an empty
+    // paragraph above the table, as in Word: there is no other place to type before it. With Track Changes on that
+    // paragraph would not be a tracked change, so the cell takes the new paragraph as usual.
+    const first = this.paragraphs[0];
+    if (this.range[0] === 0 && this.range[1] === 0 && first?.cellId && !cellContext(this.tables, first.cellId)?.table.parentCellId && !(this.trackChanges && !this.trackingInternal)) return this.insertTableParagraph(false);
     const p = this.selectedParagraphs[0];
     if (this.range[0] === this.range[1] && p.list && !paragraphText(p)) {
       // An empty nested item steps out one level, as in other word processors; only at the top level does
@@ -761,9 +928,13 @@ export class TextDocument {
    * caret's section, or `section`), 'forward' (from the caret on: a section break of `breakType` starts
    * a new section there unless the caret already starts one) or 'selection' (the selected text becomes
    * its own section between two breaks). Document-wide settings always apply to every section. With one
-   * section the default scope is the document; with several, the caret's section.
+   * section the default scope is the document; with several, the caret's section, or every section the
+   * selection reaches (Word's "Selected sections"). `patch` can be a function of a section's settings giving
+   * that section's own patch (Orientation turns each section's page); it sets section settings only.
    */
   setPageSettings(patch, { scope, section, breakType = 'nextPage' } = {}) {
+    const ownPatch = typeof patch === 'function' ? patch : null;
+    if (ownPatch) patch = {};
     for (const key of ['compatibilityMode', 'splitPgBreakAndParaMark', 'suppressSpBfAfterPgBrk', 'noTabHangInd', 'forgetLastTabAlignment', 'allowSpaceOfSameStyleInTable', 'wrapTrailSpaces', 'ulTrailSpace', 'doNotExpandShiftReturn', 'doNotUseHTMLParagraphAutoSpacing']) if (key in patch && patch[key] !== this.pageSettings[key]) throw new Error('Page compatibility settings are retained from the document.');
     if ('backgroundPicture' in patch && patch.backgroundPicture !== null && JSON.stringify(patch.backgroundPicture) !== JSON.stringify(this.pageSettings.backgroundPicture)) throw new Error('Creating a picture page background is not supported.');
     scope ??= this.sectionCount > 1 ? 'section' : 'document';
@@ -774,23 +945,34 @@ export class TextDocument {
     // Columns of their own widths keep their proportions when the writing width changes (another paper size,
     // orientation or margins), as in Word; kept as they were, they ran past the page's edge.
     const writingWidth = s => readingPageSize(s)[0] - s.left - s.right - (s.gutterAtTop ? 0 : s.gutter || 0);
-    const fitted = (before, after) => {
-      if (!after.columns || after.columns.equalWidth || 'columns' in patch) return after;
+    const sectionPatchOf = settings => {
+      if (!ownPatch) return sectionPatch;
+      const own = ownPatch(settings) || {};
+      if (Object.keys(own).some(key => DOCUMENT_PAGE_KEYS.includes(key))) throw new Error('A section\'s own page settings cannot change the whole document\'s.');
+      return own;
+    };
+    const fitted = (before, after, own) => {
+      if (!after.columns || after.columns.equalWidth || 'columns' in own) return after;
       const from = writingWidth(before), to = writingWidth(after);
       if (!(from > 0) || !(to > 0) || from === to) return after;
       const entries = after.columns.entries.map(e => ({ ...e, width: Math.max(1, Math.round(e.width * to / from)), ...(e.space !== undefined ? { space: Math.round(e.space * to / from) } : {}) }));
       return { ...after, columns: { ...after.columns, entries } };
     };
-    const plan = (first, last) => this.sectionSettings.map((settings, i) => validatePageSettings(fitted(settings, { ...settings, ...documentPatch, ...(i >= first && i <= last ? sectionPatch : {}) })));
+    const plan = (first, last) => this.sectionSettings.map((settings, i) => {
+      const own = i >= first && i <= last ? sectionPatchOf(settings) : {};
+      return validatePageSettings(fitted(settings, { ...settings, ...documentPatch, ...own }, own));
+    });
     const apply = next => {
       const ends = this.paragraphs.filter(p => p.sectionEnd);
       next.forEach((settings, i) => { if (i < ends.length) ends[i].sectionEnd = settings; else this.pageSettings = settings; });
     };
     const changed = next => next.some((settings, i) => Object.keys(settings).some(key => JSON.stringify(settings[key]) !== JSON.stringify(this.sectionSettings[i][key])));
     if (scope === 'document' || scope === 'section') {
-      const at = scope === 'document' ? 0 : section ?? this.sectionIndexAt(this.range[0]);
+      const [start, end] = this.range;
+      const at = scope === 'document' ? 0 : section ?? this.sectionIndexAt(start);
       if (!Number.isInteger(at) || at < 0 || at >= this.sectionCount) throw new Error('There is no such section.');
-      const next = plan(at, scope === 'document' ? this.sectionCount - 1 : at);
+      const last = scope === 'document' ? this.sectionCount - 1 : section ?? this.sectionIndexAt(Math.max(start, end - 1));
+      const next = plan(at, last);
       if (!changed(next)) return false;
       this.checkpoint(); apply(next); this.didChange(); return true;
     }
@@ -997,8 +1179,9 @@ export class TextDocument {
     for (const cell of cells) { cell.vertical = value ?? cell.inheritedVertical ?? 'top'; cell.verticalExplicit = value !== null; cell.verticalChanged = true; }
     this.didChange(); return true;
   }
-  setTableProperties(patch) {
-    const table = this.tableContext?.table; if (!table) return false;
+  /** `table`: the table to change (the selection's block can lie in an outer table); by default the caret's. */
+  setTableProperties(patch, table = this.tableContext?.table) {
+    if (!table) return false;
     const next = copy(table);
     for (const key of Object.keys(patch)) if (!['layout', 'width', 'alignment', 'indent', 'columns', 'clearCellWidths'].includes(key)) throw new Error('Unknown table property.');
     if ('layout' in patch && !['fixed', 'autofit'].includes(patch.layout)) throw new Error('Choose fixed widths or AutoFit.');
@@ -1185,8 +1368,8 @@ export class TextDocument {
     const table = this.tableContext?.table; if (!table) return 0;
     return Math.max(...this.selectedTableRows.filter(row => table.rows.includes(row)).map(row => table.rows.indexOf(row) + 1));
   }
-  setTableHeaderRows(count) {
-    const table = this.tableContext?.table; if (!table) return false;
+  setTableHeaderRows(count, table = this.tableContext?.table) {
+    if (!table) return false;
     if (!Number.isInteger(count) || count < 0 || count > table.rows.length) throw new Error('Choose how many leading rows to repeat.');
     // Include whole vertical merges when defining an authored header region.
     for (const owner of new Set(verticalMerges(table).values())) if (owner.rowIndex < count) count = Math.max(count, owner.endRow + 1);
@@ -1202,6 +1385,16 @@ export class TextDocument {
     this.select(this.paragraphOffset(index)); return true;
   }
   /**
+   * Tab and Shift+Tab select the contents of the cell they go to, as in Word, so typing replaces them; an empty cell
+   * takes the caret. A cell holding a table keeps the caret at its start: typing there would replace that table.
+   */
+  selectCellContents(id) {
+    const first = this.paragraphs.findIndex(p => p.cellId === id), last = this.paragraphs.findLastIndex(p => p.cellId === id);
+    if (first < 0) return false;
+    if (this.tables.some(table => table.parentCellId === id)) return this.selectCell(id);
+    this.select(this.paragraphOffset(first), this.paragraphOffset(last) + paragraphLength(this.paragraphs[last])); return true;
+  }
+  /**
    * Where Tab (1) or Shift+Tab (-1) goes from the caret's cell: { cell } to select, { addRow } after the last
    * cell, or { before } the table, out of its first cell. Only adding a row changes the document.
    */
@@ -1213,7 +1406,7 @@ export class TextDocument {
   }
   moveCell(direction, move = this.cellMove(direction)) {
     if (!move) return false;
-    if (move.cell) { this.selectCell(move.cell); return false; }
+    if (move.cell) { this.selectCellContents(move.cell); return false; }
     if (move.addRow) return this.insertTableRow();
     const p = this.paragraphs.findIndex(p => p.cellId === move.before);
     this.select(Math.max(0, this.paragraphOffset(p) - 1)); return false;
@@ -1228,7 +1421,8 @@ export class TextDocument {
     const borderSize = 4; // Eighth-points; the generated table uses single borders.
     const page = this.sectionPageSettings;
     const borderSpace = parent || page.compatibilityMode >= 15 ? borderSize * 2.5 : 0;
-    const width = (parent ? Math.floor(availableWidth) : this.sectionWritingWidth - (page.gutterAtTop ? 0 : page.gutter)) - borderSpace;
+    // A table outside tables is as wide as the text column it stands in, as in Word.
+    const width = (parent ? Math.floor(availableWidth) : Math.floor(this.sectionColumnWidth)) - borderSpace;
     if (!Number.isFinite(width) || width <= 0) throw new Error('The containing cell must have a resolved writing width.');
     const grid = Array.from({ length: columns }, (_, i) => Math.floor(width * (i + 1) / columns) - Math.floor(width * i / columns));
     if (grid.some(w => w < 360)) throw new Error('These columns are too narrow for the available space. Use fewer columns.');
@@ -1240,7 +1434,7 @@ export class TextDocument {
     if (parent) table.parentCellId = parent.cell.id;
     const content = [];
     for (let r = 0; r < rows; r++) {
-      const row = { id: tableId('row'), cantSplit: true, minHeight: 0, cells: [] };
+      const row = { id: tableId('row'), minHeight: 0, cells: [] };
       grid.forEach(w => {
         const cell = { id: tableId('cell'), width: { type: 'dxa', value: w }, margins: { ...table.margins }, inheritedMargins: { ...table.margins }, directMargins: {}, vertical: 'top' };
         row.cells.push(cell);
@@ -1270,7 +1464,8 @@ export class TextDocument {
     next.cells.forEach((cell, i) => {
       const owner = owners.get(row.cells[i].id); clearMerge(cell);
       if (owner.endRow > rowIndex) cell.vMerge = 'continue';
-      else state.byCell.set(cell.id, [blankCellParagraph(state.byCell.get(owner.cell.id)[0], cell)]);
+      // Formatted like the cell's own first paragraph: not one of a table nested at its start (another table's style).
+      else { const content = state.byCell.get(owner.cell.id); state.byCell.set(cell.id, [blankCellParagraph(content.find(p => p.cellId === owner.cell.id) || content[0], cell)]); }
     });
     state.bookmarks.insertedRow = { tableId: table.id, after: row.id, id: next.id };
     this.checkpoint(); table.rows.splice(rowIndex + 1, 0, next); applyTableContent(this, table, state);
@@ -1307,6 +1502,8 @@ export class TextDocument {
       if (row === context.row) selected = cell.id;
     }
     table.grid = grid; table.gridChanged = true;
+    // A table sharing the window in percent (AutoFit to window) shares it among its columns again.
+    if (automatic && windowShared(table) && grid.every(w => w > 0)) windowShares(table, grid);
     if (!automatic) { setCellWidths(table, grid); table.width = { type: 'dxa', value: total }; table.widthChanged = true; }
     applyTableContent(this, table, state);
     this.selectCell(selected); this.didChange(); return true;
@@ -1349,6 +1546,40 @@ export class TextDocument {
     if (!this.paragraphs.length) this.paragraphs.push(paragraph());
     if (kind === 'table') { repairStructuralBookmarks(this.paragraphs, state.bookmarks, this.tables, table.id); normalizeBlockBookmarkScopes(this.paragraphs, this.tables); removeUnanchoredComments(this, state.comments); }
     this.select(this.paragraphOffset(Math.max(0, Math.min(first, this.paragraphs.length - 1)))); this.didChange(); return true;
+  }
+  /**
+   * Delete in an empty paragraph just before a table removes that paragraph, as in Word: the table moves up and the
+   * caret goes to its first cell. A paragraph holding a section break, a bookmark, a comment, a field or a content
+   * control stays, as does one after another table at its level (the two tables would join into one).
+   */
+  removeParagraphBeforeTable(index) {
+    const p = this.paragraphs[index], next = this.paragraphs[index + 1], before = this.paragraphs[index - 1], level = p.cellId || null;
+    if (!next?.cellId || next.cellId === p.cellId || p.sectionEnd || p.bookmarks?.length || p.fieldMarkers?.length || p.blockControls?.length || p.markRevision) return false;
+    if (this.trackChanges && !this.trackingInternal) return false;
+    // The tables a paragraph is in, from its own cell's outwards: the one at `level` is the table it belongs to there.
+    const tableAt = cellId => { for (let at = cellId && cellContext(this.tables, cellId); at; at = at.table.parentCellId && cellContext(this.tables, at.table.parentCellId)) if ((at.table.parentCellId || null) === level) return at.table; return null; };
+    const table = tableAt(next.cellId);
+    if (!table || before && (before.cellId || null) !== level && tableAt(before.cellId)) return false;
+    try { documentBlocks(this.paragraphs.filter(other => other !== p), this.tables); } catch { return false; }
+    this.checkpoint(); this.paragraphs.splice(index, 1);
+    this.select(this.paragraphOffset(index)); this.didChange(); return true;
+  }
+  /**
+   * Backspace in an empty paragraph just after a table removes that paragraph, as in Word, the caret going to the end
+   * of the table's last cell. The paragraph a table needs after it stays: the last one of the document or cell, one
+   * before another table at its level (the two would join), and one holding a section break, bookmark, comment, field
+   * or control. With Track Changes on nothing changes.
+   */
+  removeParagraphAfterTable(index) {
+    const p = this.paragraphs[index], next = this.paragraphs[index + 1], before = this.paragraphs[index - 1], level = p.cellId || null;
+    if (!before?.cellId || before.cellId === p.cellId || !next || (next.cellId || null) !== level) return false;
+    if (p.sectionEnd || p.bookmarks?.length || p.fieldMarkers?.length || p.blockControls?.length || p.markRevision || p.list) return false;
+    if (this.trackChanges && !this.trackingInternal) return false;
+    const tableAt = cellId => { for (let at = cellId && cellContext(this.tables, cellId); at; at = at.table.parentCellId && cellContext(this.tables, at.table.parentCellId)) if ((at.table.parentCellId || null) === level) return at.table; return null; };
+    if (!tableAt(before.cellId)) return false;
+    try { documentBlocks(this.paragraphs.filter(other => other !== p), this.tables); } catch { return false; }
+    this.checkpoint(); this.paragraphs.splice(index, 1);
+    this.select(this.paragraphOffset(index) - 1); this.didChange(); return true;
   }
   insertTableParagraph(after = true) {
     const context = this.tableContext; if (!context) return false;
@@ -1420,9 +1651,11 @@ export class TextDocument {
   }
   snapshot() { return { ...this.documentSnapshot(), ...this.typingSnapshot() }; }
   /** A copy of the document itself, which changes only with a new revision (didChange). */
-  documentSnapshot() { return copy({ comments: this.comments, tables: this.tables, styles: this.styles, stylesEnabled: this.stylesEnabled, numbering: this.numbering, pageSettings: this.pageSettings, paragraphs: this.paragraphs }); }
-  /** A copy of the selection and typing state, which change without one. */
-  typingSnapshot() { return copy({ selection: this.selection, typingFormat: this.typingFormat, typingStyle: this.typingStyle, typingDirectCleared: this.typingDirectCleared }); }
+  documentSnapshot() { return copy(this.documentState()); }
+  /** The document itself (not a copy), as documentSnapshot() copies it. */
+  documentState() { return { comments: this.comments, tables: this.tables, styles: this.styles, stylesEnabled: this.stylesEnabled, numbering: this.numbering, pageSettings: this.pageSettings, paragraphs: this.paragraphs }; }
+  /** A copy of the selection (with a block of cells selected) and typing state, which change without one. */
+  typingSnapshot() { return copy({ selection: this.selection, cellBlock: this.cellBlock || null, typingFormat: this.typingFormat, typingStyle: this.typingStyle, typingDirectCleared: this.typingDirectCleared }); }
   restore(state) {
     this.cellBlock = null;
     if (state.comments !== undefined) this.comments = copy(state.comments);
@@ -1433,6 +1666,9 @@ export class TextDocument {
     this.pageSettings = validatePageSettings(state.pageSettings);
     this.selection = { ...state.selection };
     this.typingFormat = { ...state.typingFormat }; this.typingStyle = copy(state.typingStyle || null); this.typingDirectCleared = !!state.typingDirectCleared;
+    // Undo and Redo keep a block of cells selected as it was; one the restored tables no longer have is dropped.
+    this.cellBlock = state.cellBlock ? copy(state.cellBlock) : null;
+    if (this.cellBlock && !this.activeCellBlock) this.cellBlock = null;
     this.findContentFeatures();
     this.didChange();
   }
@@ -1579,16 +1815,18 @@ export class TextDocument {
     while (b < text.length && word.test(after(b))) b += after(b).length;
     return [points.findLast(p => p <= a) ?? 0, points.find(p => p >= b) ?? text.length];
   }
-  addComment({ author = '', initials, text = '', date = new Date().toISOString().replace(/\.\d+Z$/, 'Z'), range } = {}) {
+  addComment({ author = '', initials, text = '', date, dateUtc, range } = {}) {
+    if (date === undefined) { const now = revisionTimes(); date = now.date; dateUtc ??= now.dateUtc; }
     this.comments ||= [];
     const body = checkedCommentText(text), id = nextCommentId(this.comments, this.commentIdFloor);
     const [start, end] = range || this.commentRange();
     this.checkpoint();
     addCommentMarkers(this.paragraphs, id, start, end);
-    this.comments.push({ id, author, initials: initials ?? initialsFor(author), date, text: body, done: false, parentId: null, paraId: null });
+    this.comments.push({ id, author, initials: initials ?? initialsFor(author), date, ...(dateUtc ? { dateUtc } : {}), text: body, done: false, parentId: null, paraId: null });
     this.didChange(); return id;
   }
-  replyToComment(parentId, { author = '', initials, text = '', date = new Date().toISOString().replace(/\.\d+Z$/, 'Z') } = {}) {
+  replyToComment(parentId, { author = '', initials, text = '', date, dateUtc } = {}) {
+    if (date === undefined) { const now = revisionTimes(); date = now.date; dateUtc ??= now.dateUtc; }
     const parent = this.comments?.find(c => c.id === parentId);
     if (!parent) throw new Error('That comment no longer exists.');
     const root = parent.parentId && this.comments.some(c => c.id === parent.parentId) ? parent.parentId : parent.id;
@@ -1597,7 +1835,7 @@ export class TextDocument {
     this.checkpoint();
     // Each reply is anchored on its parent's range.
     if (anchor) addCommentMarkers(this.paragraphs, id, anchor.start, anchor.end);
-    this.comments.push({ id, author, initials: initials ?? initialsFor(author), date, text: body, done: false, parentId: root, paraId: null });
+    this.comments.push({ id, author, initials: initials ?? initialsFor(author), date, ...(dateUtc ? { dateUtc } : {}), text: body, done: false, parentId: root, paraId: null });
     this.didChange(); return id;
   }
   editComment(id, text) {
@@ -1634,7 +1872,21 @@ export class TextDocument {
     this.comments = this.comments.filter(c => !ids.includes(c.id));
     this.didChange(); return true;
   }
-  addBookmark(name) {
+  /**
+   * Bookmark the selection as `name`. With `move`, a bookmark of that name (in any letter case) moves here instead of
+   * the name being refused, as Add does in the Bookmark dialog; it keeps its name, so links and fields still find it.
+   */
+  addBookmark(name, { move = false } = {}) {
+    const existing = move ? this.bookmarks.filter(e => typeof name === 'string' && e.name?.toLowerCase() === name.toLowerCase()) : [];
+    if (existing.length) {
+      checkedBookmarkName(name);
+      const ids = new Set(existing.map(e => e.id)), [start, end] = this.range;
+      this.checkpoint();
+      for (const p of this.paragraphs) if (p.bookmarks?.some(m => !m.comment && !m.perm && ids.has(m.id))) { p.bookmarks = p.bookmarks.filter(m => m.comment || m.perm || !ids.has(m.id)); if (!p.bookmarks.length) delete p.bookmarks; }
+      const markers = newBookmarkMarkers(this.paragraphs, existing[0].name);
+      for (const [i, position] of [start, end].entries()) { const at = locate(this.paragraphs, position); (this.paragraphs[at.index].bookmarks ||= []).push({ ...markers[i], offset: at.offset }); }
+      this.didChange(); return true;
+    }
     const markers = newBookmarkMarkers(this.paragraphs, name), [start, end] = this.range;
     this.checkpoint();
     for (const [i, position] of [start, end].entries()) { const at = locate(this.paragraphs, position); (this.paragraphs[at.index].bookmarks ||= []).push({ ...markers[i], offset: at.offset }); }
@@ -1645,7 +1897,7 @@ export class TextDocument {
     const entries = this.bookmarks, entry = entries.find(e => e.id === id);
     if (!entry) throw new Error('That bookmark no longer exists.');
     if (entry.name === name) return false;
-    if (entries.some(e => e.name === name)) throw new Error('A bookmark with that name already exists.');
+    if (entries.some(e => e !== entry && e.name?.toLowerCase() === name.toLowerCase())) throw new Error('A bookmark with that name already exists.');
     const active = entries.find(e => e.name === entry.name) === entry, old = entry.name;
     this.checkpoint(); entry.startMarker.name = name;
     if (active) for (const p of this.paragraphs) for (const run of p.runs) if (run.link && !run.link.target && run.link.anchor === old) run.link = { ...run.link, anchor: name };
@@ -1696,24 +1948,35 @@ export class TextDocument {
     if (start === end) { const link = this.hyperlink; if (!link) return false; start = link.start; end = link.end; }
     const changed = hyperlinkRanges(this.paragraphs).some(r => r.start < end && r.end > start);
     if (!changed) return false;
-    this.checkpoint(); this.changeHyperlink(start, end, null); this.didChange();
+    this.checkpoint(); this.changeHyperlink(start, end, null, true); this.didChange();
     return true;
   }
-  changeHyperlink(start, end, link) {
+  /** Link [start, end) to `link`, or unlink it; `plain` also takes the look of a link off text that stops being one. */
+  changeHyperlink(start, end, link, plain = false) {
     if(this.hasHyperlinkFields)unwrapEditedFieldHyperlinks(this.paragraphs,bodyFieldRanges(this.paragraphs),start,end);
+    const linkStyle = plain && !link && this.stylesEnabled ? linkStyleId(this.styles) : null;
     // Paragraphs before the one holding the start, and after the end, keep their links.
     const first = this.locate(start);
     let at = start - first.offset;
     for (let i = first.index; i < this.paragraphs.length && at <= end; i++) {
       const p = this.paragraphs[i], length = paragraphLength(p), a = Math.max(0, start - at), b = Math.min(length, end - at);
+      const links = plain && !link && b > a ? hyperlinkRanges([p], 0, 1, at) : [];
+      let position = at + a, restyled = false;
       if (b > a) p.runs = normalize([...sliceRuns(p.runs, 0, a), ...sliceRuns(p.runs, a, b).map(r => {
-        const next = { ...r };
+        const next = { ...r }, from = position;
+        position += r.text.length;
         if (r.image?.hyperlink || r.image?.hyperlinkChanged) {
           next.image = { ...r.image, hyperlink: link ? { ...link } : null, hyperlinkChanged: true };
           delete next.link;
-        } else if (link) next.link = { ...link }; else delete next.link;
+        } else if (link) next.link = { ...link };
+        else {
+          delete next.link;
+          const range = r.link && links.find(l => l.start <= from && from < l.end);
+          if (range) restyled = this.unlinkedLook(next, p, at, range, linkStyle) || restyled;
+        }
         return next;
       }), ...sliceRuns(p.runs, b)]);
+      if (restyled && this.stylesEnabled) resolveStyledParagraph(p, this.styles, this.numbering);
       if(b>a&&p.fieldMarkers)p.fieldMarkers=p.fieldMarkers.map(marker=>{
         const selected=marker.type==='start'?a<=marker.offset&&marker.offset<b:a<marker.offset&&marker.offset<=b;
         if(!selected)return marker;
@@ -1721,6 +1984,30 @@ export class TextDocument {
       });
       at += length + 1;
     }
+  }
+  /**
+   * Take the look of a link off `run`, a copy of a run of paragraph `p` (which starts at `at`) that was part of the
+   * link at `range` and no longer is: the Hyperlink character style, and the link color and underline stated on
+   * the run itself (showLink gives a new link one or the other). Its other formatting stays, and so does a color
+   * or an underline someone chose. In place of the direct look it takes the color and underline of the text
+   * beside the link, as text typed there does (typingRun); a link with no such text beside it goes back to what
+   * its own formatting and its styles say. Returns whether the paragraph's styles are to be resolved again.
+   */
+  unlinkedLook(run, p, at, range, linkStyle) {
+    let restyled = false;
+    if (linkStyle && run.styleId === linkStyle) { run.styleId = null; run.styleChanged = true; restyled = true; }
+    if (!hasLinkFormat(run)) return restyled;
+    const beside = range.start > at ? this.formatAt(range.start, 'backward') : range.end < at + paragraphLength(p) ? this.formatAt(range.end, 'forward') : null;
+    const state = look => { Object.assign(run, look); run.overrides = { ...withoutLinkLook(run.overrides), ...look }; };
+    if (beside && !beside.link && !beside.image && !hasLinkFormat(beside)) { state(linkLook(beside)); return restyled; }
+    if (!this.stylesEnabled) { state(linkLook(RUN_FORMAT)); return restyled; }
+    // The look given in this session lies over what the run declared before: without it, that shows again. A look
+    // read from the file is the declaration itself, and is stated over with what the styles give the run.
+    const inherited = paragraphRunStyle(p, this.styles);
+    const shown = resolveCharacterRun({ ...run, overrides: withoutLinkLook(run.overrides) }, this.styles, inherited);
+    if (!hasLinkFormat(shown)) { Object.assign(run, linkLook(shown)); run.overrides = withoutLinkLook(run.overrides); return true; }
+    state(linkLook(resolveCharacterRun({ ...shown, directFormat: withoutLinkLook(shown.directFormat) }, this.styles, inherited)));
+    return true;
   }
   get characterStyle() {
     const [start, end] = this.textFormattingRange;
@@ -1806,16 +2093,21 @@ export class TextDocument {
     const at = locate(this.paragraphs, start); let offset = 0;
     return this.paragraphs[at.index].runs.find(run => { const match = offset === at.offset && !!run.image; offset += run.text.length; return match; })?.image || null;
   }
-  moveImage(target) {
+  /** Move the selected inline image to `target`; `floating` also moves a floating drawing's anchor there. */
+  moveImage(target, { floating = false } = {}) {
     const image = this.selectedImage, [start, end] = this.range;
-    if (!image || image.anchor) throw new Error('Select an inline image to move through text.');
+    if (!image || image.anchor && !floating) throw new Error('Select an inline image to move through text.');
     if (!Number.isInteger(target) || target < 0 || target > documentLength(this.paragraphs) || !boundaries(this.text).includes(target)) throw new Error('Invalid image insertion position.');
     if (target >= start && target <= end) return false;
     this.checkpoint();
     this.replace('', { checkpoint: false });
+    // With Track Changes on, the picture stays where it was as a deletion: the inserted one needs an ID of its own.
+    const kept = this.paragraphs.some(p => p.runs.some(r => r.image?.id === image.id));
+    const id = kept ? nextDrawingId(this.paragraphs) : image.id;
+    if (id > 4294967295) throw new Error('This document has exhausted its drawing IDs.');
     const position = target > start ? target - 1 : target;
     this.select(position, position);
-    this.replace(OBJECT, { checkpoint: false, insertedImage: image });
+    this.replace(OBJECT, { checkpoint: false, insertedImage: kept ? { ...image, id } : image });
     this.select(this.selection.focus - 1, this.selection.focus);
     return true;
   }
@@ -1889,11 +2181,13 @@ export class TextDocument {
     for (const p of this.paragraphs) for (const run of p.runs) if (run.image === image) run.image = updated;
     this.didChange(); return true;
   }
-  replaceDrawingText(expected, assetId, shell) {
+  replaceDrawingText(expected, assetId, shell, alt = null) {
     const image = this.selectedImage;
     if (image !== expected || !image?.retainedDrawing || !this.assets[assetId]?.scene || typeof shell !== 'string' || !shell) throw new Error('The selected drawing changed before its text could be applied.');
     this.checkpoint();
-    for (const p of this.paragraphs) for (const run of p.runs) if (run.image === image) run.image = { ...image, assetId, shell };
+    // `alt`: a description that follows the text (a diagram's outline), written into the shell's wp:docPr too.
+    const next = typeof alt === 'string' ? { ...image, assetId, shell, alt } : { ...image, assetId, shell };
+    for (const p of this.paragraphs) for (const run of p.runs) if (run.image === image) run.image = next;
     this.didChange(); return true;
   }
   get bold() { return this.runFormatting.bold === true; }
@@ -1927,8 +2221,58 @@ export class TextDocument {
     this.didChange(); return true;
   }
   setFontSize(fontSize) { return this.setRunFormat({ fontSize, fontSizeCs: fontSize }); }
-  setRunFormat(patch) {
-    const pass = this.blockCellPass(() => this.setRunFormat(patch));
+  /**
+   * Increase or Decrease Font Size: `next(size)` is the size a step from `size`. A selection of several sizes steps
+   * each stretch from its own size, as Word does, keeping the differences between them; with no one size to step
+   * from, the command did nothing.
+   */
+  stepFontSize(next) {
+    const pass = this.blockCellPass(() => this.stepFontSize(next));
+    if (pass !== undefined) return pass;
+    const size = this.runCommandFormatting.fontSize, [start, end] = this.textFormattingRange;
+    if (size !== null && size !== undefined) return this.setFontSize(next(size));
+    if (start === end) return false;
+    // Stretches of one size within each paragraph.
+    const stretches = [], first = this.locate(start);
+    let at = start - first.offset;
+    for (let i = first.index; i < this.paragraphs.length && at <= end; i++) {
+      let last = null;
+      for (const run of this.paragraphs[i].runs) {
+        const a = Math.max(start, at), b = Math.min(end, at + run.text.length), runSize = commandRunFormat(run).fontSize;
+        if (a < b) {
+          if (last && last.size === runSize && last.end === a) last.end = b;
+          else stretches.push(last = { start: a, end: b, size: runSize });
+        }
+        at += run.text.length;
+      }
+      at++;
+    }
+    const selection = { ...this.selection }, cellBlock = this.cellBlock, own = Object.hasOwn(this, 'checkpoint') ? this.checkpoint : null;
+    let changed = false;
+    // One undo step for them all.
+    this.checkpoint();
+    this.checkpoint = () => {};
+    try {
+      // Only formatting changes: each stretch's paragraph is found from the paragraphs' starts (withFixedText).
+      this.withFixedText(() => {
+        for (const stretch of stretches) {
+          this.selection = { anchor: stretch.start, focus: stretch.end }; this.cellBlock = null;
+          if (this.setFontSize(next(stretch.size))) changed = true;
+        }
+      });
+    } finally {
+      if (own) this.checkpoint = own; else delete this.checkpoint;
+      this.selection = selection; this.cellBlock = cellBlock;
+    }
+    if (!changed) this.history.pop();
+    return changed;
+  }
+  /**
+   * `mark: false` formats the selected text alone. Formatting that belongs to the text itself (a link's look,
+   * a pasted run) must not reach the paragraph mark, which a list label and the next paragraph take their format from.
+   */
+  setRunFormat(patch, { mark = true } = {}) {
+    const pass = this.blockCellPass(() => this.setRunFormat(patch, { mark }));
     if (pass !== undefined) return pass;
     if (patch.cs || patch.rtl) throw new Error('Active complex-script and RTL editing is not supported yet.');
     const legacyUnderline = 'underline' in patch && !('underlineStyle' in patch);
@@ -1984,9 +2328,11 @@ export class TextDocument {
     }
     if (start === end && this.paragraphs[locate(this.paragraphs, start).index].runs.length) {
       this.typingFormat = { ...this.typingFormat, ...patch };
+      this.formatChanges?.push({ run: patch });
       return false;
     }
     this.checkpoint();
+    this.formatChanges?.push({ run: patch });
     // Paragraphs before the one holding the start, and after the end, are left as they are.
     const first = this.locate(start);
     let at = start - first.offset;
@@ -2000,8 +2346,10 @@ export class TextDocument {
       ]);
       // Direct formatting applies to the mark when all paragraph text is
       // selected, even when the selection stops immediately before that mark.
-      // A trailing partial selection must not change subsequent Enter typing.
-      if (at + length >= start && at + length < end || start === end && at === start && !length || length > 0 && a === 0 && b === length) {
+      // A trailing partial selection must not change subsequent Enter typing. A block of cells runs to the end of its
+      // last cell, so an empty paragraph there is selected as well (selectedParagraphs).
+      const blockEnd = !length && at === end && end > start && (this.cellBlock || this.inBlockCellPass);
+      if (mark && (at + length >= start && at + length < end || start === end && at === start && !length || length > 0 && a === 0 && b === length || blockEnd)) {
         p.markFormat = { ...runFormat(p.markFormat), ...patch };
         p.markOverrides = { ...p.markOverrides, ...patch };
       }
@@ -2014,6 +2362,9 @@ export class TextDocument {
   findMatches(query, options) {
     // With Track Changes on, deleted text is not found: replacing it would only insert the replacement again.
     if (this.trackChanges && !this.trackingInternal) options = { ...options, skipDeleted: true };
+    // A search a reader makes (Find, the Navigation pane) passes over what the view hides: a deletion in Simple
+    // Markup, hidden text. Found, it was selected unseen, and replacing it made visible text of a deletion.
+    if (options?.visibleOnly) options = { ...options, hidden: hiddenRun };
     // Advanced options (special characters, wildcards, formatting) use the advanced matcher.
     if (options?.advanced) return advancedFind(this.paragraphs, query, options, { styles: this.styles, numbering: this.numbering });
     return findText(this.paragraphs, query, options);
@@ -2022,7 +2373,7 @@ export class TextDocument {
     if (options.advanced) {
       const [start, end] = this.range;
       const matches = this.findMatches(query, options).filter(m => all || m.start === start && m.end === end);
-      return replaceAdvanced(this, matches, text, { wildcards: !!options.wildcards, format: options.replaceFormat || null });
+      return replaceAdvanced(this, matches, text, { wildcards: !!options.wildcards, format: options.replaceFormat || null, matchCase: !!options.matchCase });
     }
     checkedSearchText(text);
     const [start, end] = this.range;
@@ -2030,7 +2381,9 @@ export class TextDocument {
     let matches = this.findMatches(query, options).filter(m => {
       let range=promptFields?macroButtonSelection(promptFields,m.start,m.end):[m.start,m.end];
       if(this.hasNoteMarks)range=noteMarkSelection(this.paragraphs,...range);
-      return (all||range[0]===start&&range[1]===end)&&m.text!==text;
+      // Without Match case, each replacement takes the capitalization of the text it replaces (same length as typed).
+      if (!options.matchCase) m.replacement = matchedCase(m.text, text);
+      return (all||range[0]===start&&range[1]===end)&&m.text!==(m.replacement ?? text);
     });
     if(this.hasMacroButtons||this.hasNoteMarks){
       const fields=promptFields, expanded=[],documentText=this.text;
@@ -2040,6 +2393,7 @@ export class TextDocument {
         const [a,b]=range,previous=expanded.at(-1);
         if(previous&&a<previous.end){previous.end=Math.max(previous.end,b);previous.text=documentText.slice(previous.start,previous.end);continue;}
         expanded.push({...m,start:a,end:b,offset:m.offset+a-m.start,text:documentText.slice(a,b)});
+        if (!options.matchCase) expanded.at(-1).replacement = matchedCase(expanded.at(-1).text, text);
       }
       matches=expanded;
     }
@@ -2139,10 +2493,11 @@ export class TextDocument {
     const starts = this.paragraphsEditAlone ? this.paragraphStarts() : null;
     for (const m of [...matches].reverse()) {
       // Text put back after the author deleted it is found as a move anywhere in the document.
-      if (starts && (!text || !this.lastTrackedDeletion)) { if (this.replaceWithinParagraph(m.paragraph, starts[m.paragraph], m.start, m.end, text)) count++; continue; }
+      const replacement = m.replacement ?? text;
+      if (starts && (!text || !this.lastTrackedDeletion)) { if (this.replaceWithinParagraph(m.paragraph, starts[m.paragraph], m.start, m.end, replacement)) count++; continue; }
       this.selection = { anchor: m.start, focus: m.end };
       this.typingFormat = {}; this.typingStyle = null; this.typingDirectCleared = false;
-      if (this.replace(text, { checkpoint: false })) count++;
+      if (this.replace(replacement, { checkpoint: false })) count++;
     }
     if (!count) { this.selection = before.selection; return 0; }
     this.history.push(before);
@@ -2198,6 +2553,14 @@ export class TextDocument {
    */
   trackInsertion(previousText, previousFields = null) {
     const text = this.text, limit = previousText.length;
+    // Fields without text of their own (index entries, table of authorities citations) change no text: they are
+    // the insertion, code and all.
+    if (text === previousText && previousFields) {
+      const revision = this.newRevision('ins');
+      const added = this.paragraphs.some(p => p.fieldMarkers?.length) ? bodyFieldRanges(this.paragraphs).filter(f => !previousFields.has(f.field.id)) : [];
+      for (const f of added) setFieldRevision(this.paragraphs, f.field.id, revision);
+      return added.length > 0;
+    }
     if (text.length <= limit) return false;
     let start = 0, tail = 0;
     while (start < limit && text[start] === previousText[start]) start++;
@@ -2215,7 +2578,7 @@ export class TextDocument {
     }
     return true;
   }
-  newRevision(type) { return { type, author: this.revisionAuthor || 'Author', date: new Date().toISOString().replace(/\.\d+Z$/, 'Z') }; }
+  newRevision(type) { return { type, author: this.revisionAuthor || 'Author', ...revisionTimes() }; }
   trackedReplace(text, { checkpoint = true, ...rest } = {}) {
     const [start, end] = this.range, backward = this.selection.focus < this.selection.anchor;
     if (checkpoint) this.checkpoint();
@@ -2249,7 +2612,7 @@ export class TextDocument {
         // as typing extends an insertion, so it stays one change even when it crosses a clock second.
         const now = Date.now();
         const continued = nearbyRevisionRanges(this.paragraphs, start, end).find(r => r.type === 'del' && !r.move && r.author === me && (r.end === start || r.start === end) && now - Date.parse(r.date) < 60000);
-        if (continued) deletion.date = continued.date;
+        if (continued) { deletion.date = continued.date; if (continued.dateUtc) deletion.dateUtc = continued.dateUtc; else delete deletion.dateUtc; }
         // A paragraph mark that ends a table cell (or sits before or after a table) cannot be deleted.
         let boundaries;
         const boundary = paragraph => (boundaries ||= new Set(this.paragraphs.filter((p, i) => (p.cellId || '') !== (this.paragraphs[i + 1]?.cellId || '')).map(p => p.id))).has(paragraph.id);
@@ -2290,7 +2653,7 @@ export class TextDocument {
             Object.assign(insertion, { move: true, moveName: name });
           }
         }
-        if (continued && !insertion.move) insertion.date = continued.date;
+        if (continued && !insertion.move) { insertion.date = continued.date; if (continued.dateUtc) insertion.dateUtc = continued.dateUtc; else delete insertion.dateUtc; }
         eachRevisionTarget(this.paragraphs, insertAt, insertAt + inserted, ({ paragraph, run, mark }) => {
           if (mark) paragraph.markRevision = { ...insertion }; else { run.revision = { ...insertion }; delete run.formatRevision; }
         });
@@ -2334,16 +2697,42 @@ export class TextDocument {
     if (start !== end) { this.selection = { anchor: start, focus: end }; this.replace('', { checkpoint: false }); }
     const at = this.range[0], location = locate(this.paragraphs, at), p = this.paragraphs[location.index];
     const run = { text: OBJECT, math: { xml: math.xml, text: math.text }, styleId: null, directFormat: {}, hasDirectProperties: false, styleManaged: true, properties: '', overrides: {} };
+    // With Track Changes on the equation is an insertion like typed text: rejecting it removes it.
+    if (this.trackChanges && !this.trackingInternal) run.revision = this.newRevision('ins');
     p.runs = normalize([...sliceRuns(p.runs, 0, location.offset), run, ...sliceRuns(p.runs, location.offset)]);
     shiftMarkersPastObject(p, location.offset);
     this.selection = { anchor: at + 1, focus: at + 1 };
     this.didChange(); return true;
   }
+  /**
+   * The paragraph and character styles of a new `kind` note: the document's "footnote text" and
+   * "footnote reference" (or endnote) styles, found by name. A document without them gets Word's
+   * built-in definitions (10 pt text with no space after; a superscript reference), as part of the
+   * current command. Returns { textStyle, referenceStyle } ids.
+   */
+  addNoteStyles(kind = 'footnote') {
+    const named = (styles, type, name) => Object.values(styles.definitions).find(s => s.type === type && !s.error && s.name?.toLowerCase() === name)?.id || null;
+    const want = [['paragraph', `${kind} text`, `${kind[0].toUpperCase()}${kind.slice(1)}Text`], ['character', `${kind} reference`, `${kind[0].toUpperCase()}${kind.slice(1)}Reference`]];
+    if (want.every(([type, name]) => named(this.styles, type, name))) return { textStyle: named(this.styles, 'paragraph', want[0][1]), referenceStyle: named(this.styles, 'character', want[1][1]) };
+    const styles = copy(this.styles);
+    for (const [type, name, base] of want) {
+      if (named(styles, type, name)) continue;
+      let id = base; for (let i = 1; Object.hasOwn(styles.definitions, id); i++) id = `${base}${i}`;
+      const basedOn = type === 'paragraph' ? styles.defaultParagraph : styles.defaultCharacter;
+      styles.definitions[id] = { id, type, name, basedOn: basedOn && styles.definitions[basedOn]?.type === type ? basedOn : null, next: null, properties: {}, reference: {}, run: {}, generated: true, builtIn: true };
+      styles.definitions[id] = editedStyle(styles, id, type === 'paragraph'
+        ? { paragraph: { spaceAfter: 0, lineSpacing: 1, lineRule: 'auto' }, run: { fontSize: 10, fontSizeCs: 10 } }
+        : { run: { verticalAlign: 'superscript' } }, type);
+    }
+    this.styles = styles; this.didChange();
+    return { textStyle: named(styles, 'paragraph', want[0][1]), referenceStyle: named(styles, 'character', want[1][1]) };
+  }
   /** Insert a footnote (or endnote) reference mark for note `id` at the caret (after any selection); `custom` marks follow as text. */
-  insertFootnoteReference(id, kind = 'footnote', { custom = false } = {}) {
+  insertFootnoteReference(id, kind = 'footnote', { custom = false, style = null } = {}) {
     this.checkpoint();
     const at = this.range[1], location = locate(this.paragraphs, at), p = this.paragraphs[location.index];
     const run = footnoteReferenceRun(this.typingRun(at), id, kind);
+    if (style) { run.styleId = style; run.styleChanged = true; }
     if (custom) run.noteMark.custom = true;
     // With Track Changes on the reference is an insertion like typed text, so rejecting it removes the note.
     if (this.trackChanges && !this.trackingInternal) run.revision = this.newRevision('ins');
@@ -2428,8 +2817,60 @@ export class TextDocument {
       });
       if (restored.size) { for (const p of restored) p.runs = normalize(p.runs); targets = changes(); }
     }
+    // Text another reviewer deleted within an insertion is part of that insertion (a w:del inside the w:ins or the
+    // moved-to text, §17.13.5.18, .25): resolving the insertion next to it resolves it too. Rejecting the insertion removes that text
+    // with the rest; accepting it leaves only the deletion. Left as a deletion of a still pending insertion, the
+    // text came back as the rejected insertion when the deletion was rejected, and accepted text was removed.
+    if (targets.some(r => r.type === 'ins') && this.paragraphs.some(p => p.markRevision?.inserted || p.runs.some(run => run.revision?.inserted))) {
+      const byStart = new Map(), byEnd = new Map(); let at = 0;
+      for (const p of this.paragraphs) {
+        for (const run of p.runs) {
+          if (run.revision?.inserted && run.text) { const span = { start: at, end: at + run.text.length, target: run, paragraph: p }; byStart.set(span.start, span); byEnd.set(span.end, span); }
+          at += run.text.length;
+        }
+        if (p.markRevision?.inserted) { const span = { start: at, end: at + 1, target: p, mark: true, paragraph: p }; byStart.set(span.start, span); byEnd.set(span.end, span); }
+        at++;
+      }
+      const under = (span, r) => { const revision = span && (span.mark ? span.target.markRevision : span.target.revision); return revision?.type === 'del' && revision.inserted?.author === r.author && revision.inserted.date === r.date; };
+      const widened = [];
+      for (const r of targets) {
+        if (r.type !== 'ins') { widened.push(r); continue; }
+        const spans = [];
+        let from = r.start, to = r.end;
+        while (under(byStart.get(to), r)) { spans.push(byStart.get(to)); to = byStart.get(to).end; }
+        while (under(byEnd.get(from), r)) { spans.push(byEnd.get(from)); from = byEnd.get(from).start; }
+        if (accept) { for (const span of spans) { const key = span.mark ? 'markRevision' : 'revision', { inserted, ...own } = span.target[key]; span.target[key] = own; touched.add(span.paragraph); } widened.push(r); continue; }
+        // Joined with the same insertion's next piece when the deleted text lay between them.
+        const last = widened.findLast(t => t.type === 'ins' && sameRevision(t, r));
+        if (last && last.end >= from) last.end = Math.max(last.end, to);
+        else widened.push({ ...r, start: from, end: to });
+      }
+      targets = widened;
+    }
+    // A paragraph mark before a table, or ending a cell, cannot be removed: the paragraph cannot join a cell. Such a
+    // mark marked deleted (or inserted) loses only its mark of change, and the text on either side goes on its own.
+    // Removing it did nothing, so Accept All left the change in place however often it was used.
+    if (this.tables.length && targets.some(r => r.type !== 'format' && (r.type === 'ins' ? !accept : accept))) {
+      const split = []; let at = 0, index = 0;
+      const ends = this.paragraphs.map(p => (at += paragraphLength(p) + 1) - 1);
+      for (const r of targets) {
+        if (r.type === 'format' || (r.type === 'ins' ? accept : !accept)) { split.push(r); continue; }
+        while (index > 0 && ends[index - 1] >= r.start) index--;
+        while (index < ends.length && ends[index] < r.start) index++;
+        let from = r.start;
+        for (let i = index; i < ends.length - 1 && ends[i] < r.end; i++) {
+          const p = this.paragraphs[i];
+          if ((p.cellId || '') === (this.paragraphs[i + 1].cellId || '') || !p.markRevision || !sameRevision(p.markRevision, r)) continue;
+          delete p.markRevision; touched.add(p);
+          if (from < ends[i]) split.push({ ...r, start: from, end: ends[i] });
+          from = ends[i] + 1;
+        }
+        if (from < r.end) split.push({ ...r, start: from });
+      }
+      targets = split;
+    }
     this.trackingInternal = true;
-    const caret = (targets.find(r => !r.partner) || targets[0])?.start ?? fieldTargets[0].start;
+    const caret = (targets.find(r => !r.partner) || targets[0])?.start ?? fieldTargets[0]?.start ?? start;
     try {
       // Changes that keep their text (formatting, and the side of a change being kept) first, while every
       // range still holds; then the removals, from the last, so each earlier range stays where it was.
@@ -2453,8 +2894,11 @@ export class TextDocument {
             const p = this.paragraphs[i], at = starts[i], size = paragraphLength(p);
             touched.add(p);
             let resolved = false;
+            // A paragraph's formatting belongs to all of it: a selection in part of the paragraph resolves its change,
+            // as paragraph formatting applies to every paragraph a selection touches. Requiring the whole paragraph
+            // left Accept and Reject on a selection inside it doing nothing.
             const change = paragraphFormatChange(p);
-            if (change && only(change) && at >= r.start && at + size + 1 <= r.end + 1) { resolve(p, 'paragraph'); resolved = true; }
+            if (change && only(change)) { resolve(p, 'paragraph'); resolved = true; }
             eachRevisionTarget([p], Math.max(r.start, at) - at, Math.min(r.end, at + size) - at, ({ run, mark }) => { const runChange = !mark && runFormatChange(run); if (runChange && only(runChange)) { resolve(run, 'run'); resolved = true; } });
             if (resolved && !accept && this.stylesEnabled) resolveStyledParagraph(p, this.styles, this.numbering);
           }
@@ -2469,8 +2913,13 @@ export class TextDocument {
           if (next) target[key] = next; else delete target[key];
           // Deleted text hides a formatting change made to it before. Rejecting a selection or all changes brings
           // the text back and rejects that change too, instead of leaving it behind as a change of its own.
-          const hidden = !accept && r.type === 'del' && start !== end && !mark && !run.revision && runFormatChange(run);
-          if (hidden && only(hidden)) { if (rejectFormatChange(run)) acceptFormatChange(run, 'run'); else this.formatRejectSkipped = true; if (this.stylesEnabled) resolveStyledParagraph(paragraph, this.styles, this.numbering); }
+          // Inserted text likewise hides another reviewer's formatting of it (w:rPrChange inside w:ins): accepting a
+          // selection or all changes accepts that change too, instead of leaving it behind after Accept All.
+          const hidden = (accept ? r.type === 'ins' : r.type === 'del') && start !== end && !mark && !run.revision && runFormatChange(run);
+          if (hidden && only(hidden)) {
+            if (accept) acceptFormatChange(run, 'run');
+            else { if (rejectFormatChange(run)) acceptFormatChange(run, 'run'); else this.formatRejectSkipped = true; if (this.stylesEnabled) resolveStyledParagraph(paragraph, this.styles, this.numbering); }
+          }
         });
         else {
           const index = indexAt(r.start), p = this.paragraphs[index], from = r.start - starts[index], to = r.end - starts[index];
@@ -2484,7 +2933,21 @@ export class TextDocument {
             this.paragraphs[index] = next;
             continue;
           }
-          // A removed paragraph mark merges its paragraph with the next one.
+          // A removed paragraph mark merges its paragraph with the next one. When nothing in the paragraphs it
+          // joins reaches beyond them (fields, note marks, controls, cells or sections), they are joined in a
+          // view of the model holding only them, as replaceWithinParagraph does: removing each of thousands of
+          // paragraph marks within the whole document made Accept All and Reject All take minutes.
+          const lastIndex = indexAt(r.end), span = this.paragraphs.slice(index, lastIndex + 1);
+          if (plain && lastIndex > index && r.end - starts[lastIndex] <= paragraphLength(this.paragraphs[lastIndex])
+            && span.every(q => !q.fieldMarkers?.length && !q.runs.some(run => run.noteMark) && (q.cellId || '') === (p.cellId || ''))
+            && !span.slice(0, -1).some(q => q.sectionEnd)) {
+            const view = Object.create(this);
+            view.paragraphs = [...span];
+            view.selection = { anchor: from, focus: to };
+            view.replaceUntracked('', { checkpoint: false });
+            this.paragraphs.splice(index, span.length, ...view.paragraphs);
+            continue;
+          }
           const limit = documentLength(this.paragraphs), last = Math.min(r.end, limit);
           if (r.end > limit) for (const p of this.paragraphs.slice(-1)) delete p.markRevision;
           // A change can cross a field's start or end (deleting part of a field's result with Track Changes
@@ -2511,6 +2974,9 @@ export class TextDocument {
   replaceUntracked(text, { checkpoint = true, insertedImage, removedPictureControls, removedBodyFields, restoreEmptyControl = false, emptyInlineControl = false } = {}) {
     // Internal \v/\f/\u000e stand for manual line/page/column breaks; the DOCX codec writes elements, never XML control characters.
     text = String(text).replace(/\r\n?/g, '\n').replace(/[^\u0009-\u000C\u000e\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, '\ufffd');
+    // A header, footer or note (a story laid out on one page) takes no page or column break; it is refused before
+    // layout would fail on a second page with a message about its height.
+    if (this.refusesBreaks && /[\f\u000e]/.test(text)) throw new Error('Headers, footers and notes can’t hold page or column breaks.');
     let [start, end] = this.range;
     if (start === end && !text && !restoreEmptyControl) return false;
     if(this.hasMacroButtons)[start,end]=macroButtonSelection(bodyFieldRanges(this.paragraphs),start,end);
@@ -2622,6 +3088,12 @@ export class TextDocument {
         ...(line || emptyInlineControl ? insertedRuns || typedScriptRuns(line, format, i === 0 && format.cs ? paragraphText(first).slice(0, a.offset) : '') : []),
         ...(i === lines.length - 1 ? boundaryRuns?.after || sliceRuns(last.runs, b.offset) : []),
       ]) };
+      // Text edited in a right-to-left paragraph takes its run direction from the text (script-input.js).
+      // Splitting a paragraph inserts and removes no text in it: its runs stay as they are.
+      if (p.format?.bidi && !insertedRuns && (line || !text && start !== end)) {
+        const at = i === 0 ? a.offset : 0, directed = directedRuns(p.runs, at, at + line.length);
+        if (directed !== p.runs) p.runs = normalize(directed);
+      }
       if (coveredBlockIds?.size && p.blockControls) {
         p.blockControls = p.blockControls.filter(c => !coveredBlockIds.has(c.id));
         if (!p.blockControls.length) delete p.blockControls;
@@ -2746,7 +3218,16 @@ export class TextDocument {
     if (owned && (direction < 0 ? start === owned.start : start === owned.end)) return false;
     const location = locate(this.paragraphs, start), p = this.paragraphs[location.index];
     if (direction < 0 && location.offset === 0 && p.list) {
-      this.checkpoint(); p.list = null; p.listChanged = true; this.didChange(); return true;
+      // Backspace removes the number but, as in Word, leaves the text where it was: at the item's
+      // text position, with no hanging indent. Dropping the level's indents moved it to the margin.
+      const listed = paragraphFormat(p, this.numbering);
+      this.checkpoint(); p.list = null; p.listChanged = true;
+      const plain = paragraphFormat(p, this.numbering), kept = { indentLeft: listed.indentLeft, indentRight: listed.indentRight, firstLine: Math.max(0, listed.firstLine) };
+      if (Object.keys(kept).some(key => plain[key] !== kept[key])) {
+        p.format = { ...PARAGRAPH_FORMAT, ...p.format, ...kept };
+        p.formatOverrides = { ...p.formatOverrides, ...kept };
+      }
+      this.didChange(); return true;
     }
     const points = boundaries(this.text);
     const at = points.indexOf(start);
@@ -2774,6 +3255,7 @@ export class TextDocument {
         return changed;
       } catch (error) { this.selection = selection; throw error; }
     }
+    if (!paragraphLength(p) && (direction > 0 ? this.removeParagraphBeforeTable(location.index) : this.removeParagraphAfterTable(location.index))) return true;
     const sectionBeforeTable = direction > 0 && !p.cellId && p.sectionEnd && other.cellId;
     if ((p.cellId || '') !== (other.cellId || '') && !sectionBeforeTable) return false;
     if (this.hasPictureControls) checkPictureControlEdit(this.paragraphs, [Math.min(start, target), Math.max(start, target)]);

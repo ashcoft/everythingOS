@@ -1,5 +1,9 @@
 import { isDocumentId } from './ids';
+import { validLayerStyle } from './layer-style';
 import { allLayers, blends, type Blend, type Layer, type PhotoDocument } from './document';
+
+export const maxCompNameLength = 256;
+export const maxLayerComps = 500;
 
 // A layer comp records, per layer, the visibility, position and appearance
 // (opacity, fill opacity, blend mode and layer style) captured at one moment,
@@ -141,12 +145,12 @@ export function validateLayerComps(comps: unknown, lastComp: unknown) {
     return;
   }
   const bad = () => new Error('Invalid layer comps.');
-  if (!Array.isArray(comps) || comps.length > 500) throw bad();
+  if (!Array.isArray(comps) || comps.length > maxLayerComps) throw bad();
   const ids = new Set<string>();
   const num = (v: unknown) => v === undefined || (typeof v === 'number' && Number.isFinite(v));
   const unit = (v: unknown) => v === undefined || (typeof v === 'number' && v >= 0 && v <= 1);
   for (const c of comps as LayerComp[]) {
-    if (!c || !isDocumentId(c.id) || ids.has(c.id) || typeof c.name !== 'string' || c.name.length > 256) throw bad();
+    if (!c || !isDocumentId(c.id) || ids.has(c.id) || typeof c.name !== 'string' || c.name.length > maxCompNameLength) throw bad();
     ids.add(c.id);
     if (c.comment !== undefined && (typeof c.comment !== 'string' || c.comment.length > 4096)) throw bad();
     const k = c.capture;
@@ -162,7 +166,7 @@ export function validateLayerComps(comps: unknown, lastComp: unknown) {
         !unit(s.opacity) ||
         !unit(s.fillOpacity) ||
         (s.blend !== undefined && !(blends.includes(s.blend) || s.blend === 'pass through')) ||
-        (s.style !== undefined && s.style !== null && (typeof s.style !== 'object' || Array.isArray(s.style)))
+        (s.style !== undefined && s.style !== null && !validLayerStyle(s.style))
       )
         throw bad();
   }

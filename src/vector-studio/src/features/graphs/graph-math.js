@@ -108,6 +108,8 @@ export function trimCells(cells) {
   return rows.map((r) => Array.from({ length: width }, (_, j) => r[j] ?? ''));
 }
 
+const MAX_VALUE = 1e300;
+
 /**
  * Parse cells: { categories: [label], series: [{ name, values: [number|null], xs? }] }.
  * For scatter, each series also has `xs`.
@@ -132,19 +134,48 @@ export function parseGraphData(cellsIn, type = 'column') {
   }
   const body = cells.slice(headerRow ? 1 : 0);
   const c0 = headerCol ? 1 : 0;
+  // Values so large that sums and ranges overflow (1e308 - -1e308) are graphed at the largest size that does not.
+  const value = (s) => {
+    const v = cellNumber(s);
+    return v === null ? null : Math.max(-MAX_VALUE, Math.min(MAX_VALUE, v));
+  };
   if (type === 'scatter') {
     const series = [];
     for (let j = c0; j < width; j += 2) {
-      const ys = body.map((r) => cellNumber(r[j]));
-      const xs = body.map((r) => cellNumber(r[j + 1]));
+      const ys = body.map((r) => value(r[j]));
+      const xs = body.map((r) => value(r[j + 1]));
       series.push({ name: headerRow ? cellLabel(cells[0][j]) : '', values: ys, xs });
     }
     return { categories: [], series, headerRow, headerCol };
   }
   const categories = body.map((r) => (headerCol ? cellLabel(r[0]) : ''));
   const series = [];
-  for (let j = c0; j < width; j++) series.push({ name: headerRow ? cellLabel(cells[0][j]) : '', values: body.map((r) => cellNumber(r[j])) });
+  for (let j = c0; j < width; j++) series.push({ name: headerRow ? cellLabel(cells[0][j]) : '', values: body.map((r) => value(r[j])) });
   return { categories, series, headerRow, headerCol };
+}
+
+/**
+ * What a graph leaves out of its data, for telling the user: { text } cells in
+ * the value area that are not numbers, and { negative } values of a pie graph
+ * (pies show positive values only).
+ */
+export function dataNotes(cellsIn, type = 'column') {
+  const cells = trimCells(cellsIn || []);
+  const d = parseGraphData(cells, type);
+  let text = 0;
+  for (const r of cells.slice(d.headerRow ? 1 : 0)) {
+    for (let j = d.headerCol ? 1 : 0; j < r.length; j++) if (isText(r[j])) text++;
+  }
+  const negative = type === 'pie' ? d.series.reduce((n, s) => n + s.values.filter((v) => v < 0).length, 0) : 0;
+  return { text, negative };
+}
+
+/** A sentence about what dataNotes() found, or ''. */
+export function dataNotesText({ text, negative }) {
+  const parts = [];
+  if (text) parts.push(`${text} cell${text === 1 ? ' is' : 's are'} not a number`);
+  if (negative) parts.push(`${negative} negative value${negative === 1 ? '' : 's'} (pie graphs show positive values only)`);
+  return parts.length ? `Left out: ${parts.join('; ')}.` : '';
 }
 
 /** Swap rows and columns. */
@@ -254,7 +285,8 @@ export function niceScale(lo, hi, divs = 5, includeZero = true) {
   return { min: clean(min), max: clean(max), step: clean(step), divisions: Math.max(1, Math.round((max - min) / step)) };
 }
 
-const clean = (v) => Math.round(v * 1e10) / 1e10;
+// Round off float noise; values this large have no fraction to clean (and v * 1e10 would overflow).
+const clean = (v) => (Math.abs(v) < 1e15 ? Math.round(v * 1e10) / 1e10 : v);
 
 /** An axis label for a value: up to two decimals, with prefix and suffix. */
 export function formatValue(v, prefix = '', suffix = '') {
@@ -273,9 +305,24 @@ export function valueScale(values, opt, { includeZero = true } = {}) {
     const divisions = Math.max(1, Math.round(v.divisions) || 1);
     return { min, max, divisions, step: (max - min) / divisions };
   }
-  const nums = values.filter((x) => Number.isFinite(x));
-  if (!nums.length) return { min: 0, max: 1, divisions: 1, step: 1 };
-  return niceScale(Math.min(...nums), Math.max(...nums), 5, includeZero);
+  const [lo, hi] = extent(values);
+  if (lo > hi) return { min: 0, max: 1, divisions: 1, step: 1 };
+  return niceScale(lo, hi, 5, includeZero);
+}
+
+/**
+ * [min, max] of the finite numbers in a list ([Infinity, -Infinity] when there are none).
+ * A loop, not Math.min(...list): spreading a long data column overflows the call stack.
+ */
+export function extent(values) {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const x of values) {
+    if (!Number.isFinite(x)) continue;
+    if (x < lo) lo = x;
+    if (x > hi) hi = x;
+  }
+  return [lo, hi];
 }
 
 // ---- geometry helpers ----
@@ -579,7 +626,8 @@ export function layoutGraph(graph, measure = (t, s) => String(t).length * s * 0.
       });
     }
     const yScale = valueScale(ys, opt, { includeZero: false });
-    const xScale = niceScale(xsAll.length ? Math.min(...xsAll) : 0, xsAll.length ? Math.max(...xsAll) : 1, 5, false);
+    const [xlo, xhi] = xsAll.length ? extent(xsAll) : [0, 1];
+    const xScale = niceScale(xlo, xhi, 5, false);
     scene.scale = yScale;
     const toY = valueAxis(yScale, false);
     const toX = (x) => ((x - xScale.min) / (xScale.max - xScale.min)) * W;
@@ -711,7 +759,7 @@ function layoutPies(data, opt, W, H, scene, pushMark, label) {
   if (!nPies) return;
   const fs = opt.fontSize;
   const totals = data.categories.map((_, c) => data.series.reduce((acc, s) => acc + (s.values[c] > 0 ? s.values[c] : 0), 0));
-  const maxTotal = Math.max(...totals, 1e-9);
+  const maxTotal = Math.max(extent(totals)[1], 1e-9);
   // Slice order per pie.
   const orderFor = (c) => {
     const idx = data.series.map((_, i) => i);

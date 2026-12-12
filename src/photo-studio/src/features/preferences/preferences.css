@@ -41,13 +41,16 @@
 /* Panel animations (Interface → Enable panel animations). */
 @media (prefers-reduced-motion: no-preference) {
   #app.panel-animations .dock-drawer:not([hidden]) { animation: ps-slide-in 140ms ease-out; }
-  #app.panel-animations .menu-pop { animation: ps-fade-in 110ms ease-out; }
-  #app.panel-animations .tool-flyout, .panel-animations-root .context-menu { animation: ps-fade-in 110ms ease-out; }
+  /* Menus slide in by their margin: a transform would make an opening menu
+     the frame of the submenus placed on the window (app/menubar.ts). */
+  #app.panel-animations .menu-pop, .panel-animations-root .context-menu { animation: ps-menu-in 110ms ease-out; }
+  #app.panel-animations .tool-flyout { animation: ps-fade-in 110ms ease-out; }
   #app.panel-animations dialog[open] { animation: ps-pop-in 150ms ease-out; }
   #app.panel-animations .panel-body { transition: opacity 120ms; }
 }
 @keyframes ps-slide-in { from { opacity: 0; transform: translateX(10px); } }
 @keyframes ps-fade-in { from { opacity: 0; transform: translateY(-3px); } }
+@keyframes ps-menu-in { from { opacity: 0; margin-top: -3px; } }
 @keyframes ps-pop-in { from { opacity: 0; transform: scale(0.97); } }
 
 /* Rich tooltips (Interface → Rich tooltips). */
@@ -90,7 +93,7 @@ dialog.prefs-window { resize: both; min-width: min(560px, calc(100vw - 16px)); m
 .prefs-label { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .prefs-label > span { font-size: 12px; }
 .prefs-label small { color: var(--muted); font-size: 11px; line-height: 1.45; }
-.prefs-label .prefs-page-tag { font-size: 10px; color: var(--accent); text-transform: uppercase; letter-spacing: 0.05em; }
+.prefs-label .prefs-page-tag { font-size: 10px; color: var(--link); text-transform: uppercase; letter-spacing: 0.05em; }
 .prefs-control { display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
 .prefs-control select { min-width: 180px; min-height: 26px; }
 .prefs-control input[type='number'] { width: 80px; min-height: 26px; }
@@ -121,6 +124,10 @@ dialog.prefs-window { resize: both; min-width: min(560px, calc(100vw - 16px)); m
   .prefs-nav button span { white-space: nowrap; }
   .prefs-row { grid-template-columns: minmax(0, 1fr); }
   .prefs-control { justify-content: flex-start; }
+  /* Cancel and Done wrap onto their own row instead of leaving the window. */
+  .prefs-foot { flex-wrap: wrap; padding: 10px 12px; }
+  .prefs-foot .spacer { flex-basis: 100%; }
+  .prefs-foot [data-act='cancel'] { margin-left: auto; }
 }
 #app { --canvas-mode: var(--canvas-mode-0); }
 #app[data-screen-mode='1'] { --canvas-mode: var(--canvas-mode-1); }

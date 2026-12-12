@@ -179,11 +179,56 @@ describe('encoder delay', () => {
     expect(await encoderDelay('flac')).toBe(0);
   });
 
+  it.each([
+    ['encoder', 'configure', 8000], ['encoder', 'encode', 16000], ['encoder', 'flush', 22050],
+    ['decoder', 'configure', 24000], ['decoder', 'decode', 32000], ['decoder', 'flush', 44100],
+  ])('releases codec resources when delay measurement fails at %s.%s', async (stage, method, sampleRate) => {
+    fakeCodecs(0);
+    const closeEncoder = vi.spyOn(AudioEncoder.prototype, 'close');
+    const closeDecoder = vi.spyOn(AudioDecoder.prototype, 'close');
+    const closeInput = vi.spyOn(AudioData.prototype, 'close');
+    const codec = stage === 'encoder' ? AudioEncoder : AudioDecoder;
+    vi.spyOn(codec.prototype, method).mockImplementation(() => { throw new Error('Codec failed'); });
+    expect(await encoderDelay('aac', { sampleRate, numberOfChannels: 2 })).toBe(0);
+    expect(closeEncoder).toHaveBeenCalledTimes(1);
+    expect(closeDecoder).toHaveBeenCalledTimes(stage === 'decoder' ? 1 : 0);
+    expect(closeInput).toHaveBeenCalledTimes(stage === 'encoder' && method === 'configure' ? 0 : 1);
+  });
+
   it('falls back to no shift when the measurement fails', async () => {
     fakeCodecs(0);
     vi.stubGlobal('AudioEncoder', class {
       configure() { throw new Error('unsupported'); }
     });
     expect(await encoderDelay('aac', { sampleRate: 44100, numberOfChannels: 1 })).toBe(0);
+  });
+});
+
+describe('long WAV exports', () => {
+  it('refuses a WAV longer than its header can count, before mixing anything', async () => {
+    const { exportProject, WAV_MAX_US, WAV_TOO_LONG } = await import('../src/engine/exporter.js');
+    const { createProject, makeClip } = await import('../src/model/project.js');
+    const p = createProject();
+    p.assets.a = { id: 'a', kind: 'image', width: 100, height: 100 };
+    p.tracks[0].clips.push(makeClip('image', { assetId: 'a', duration: WAV_MAX_US + US }));
+    const library = { mediaBlob: vi.fn() };
+    await expect(exportProject(p, library, { audioFormat: 'wav' }, { kind: 'audio' })).rejects.toThrow(WAV_TOO_LONG);
+    expect(library.mediaBlob).not.toHaveBeenCalled();
+    // 6 h 12 min of 48 kHz 16-bit stereo still fits in 4 GB.
+    expect(WAV_MAX_US / US / 3600).toBeGreaterThan(6.2);
+    expect(44 + Math.round((WAV_MAX_US * 48000) / US) * 4).toBeLessThanOrEqual(0xffffffff + 8);
+  });
+});
+
+describe('audio export failures', () => {
+  it('reports an unreadable audio source instead of exporting silent sound', async () => {
+    const { exportProject } = await import('../src/engine/exporter.js');
+    const { fixture, clip, onMain } = await import('./helpers.js');
+    const p = fixture();
+    onMain(p, clip('video', 0, 0.1));
+    const error = new Error('Audio file is offline');
+    const library = { mediaBlob: vi.fn().mockRejectedValue(error) };
+    await expect(exportProject(p, library, { audioFormat: 'wav' }, { kind: 'audio' })).rejects.toThrow('Audio file is offline');
+    expect(library.mediaBlob).toHaveBeenCalledTimes(1);
   });
 });

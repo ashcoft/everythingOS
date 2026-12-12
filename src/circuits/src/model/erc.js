@@ -2,6 +2,7 @@
 // on a sheet so the Messages panel can zoom to it.
 
 import { placeSymbol } from './place.js';
+import { connectionPoints } from './sch.js';
 
 const key = (x, y) => `${x},${y}`;
 
@@ -78,7 +79,14 @@ export function runErc(sheets, lib, netlist, opts = {}) {
       add('warning', 'single-pin-net', `Net ${n.name} connects to only one pin`, l.sheetId, l.obj.x, l.obj.y, [l.obj.id]);
     }
     if (!pins.length && n.labels.length) {
-      for (const l of n.labels) if (l.obj && l.kind === 'label') add('warning', 'floating-label', `Net label ${l.name} is not connected to any pin`, l.sheetId, l.obj.x, l.obj.y, [l.obj.id]);
+      for (const l of n.labels) if (l.obj && l.kind === 'label' && l.attached) add('warning', 'floating-label', `Net label ${l.name} is not connected to any pin`, l.sheetId, l.obj.x, l.obj.y, [l.obj.id]);
+    }
+    // A name that touches nothing still joins its net by name, so the wire
+    // or pin it was meant for silently stays on another net.
+    for (const l of n.labels) {
+      if (!l.obj || l.attached) continue;
+      const what = l.kind === 'label' ? 'Net label' : l.kind === 'power' ? 'Power port' : 'Port';
+      add('warning', 'floating-label', `${what} ${l.name} is not attached to a wire or pin`, l.sheetId, l.obj.x, l.obj.y, [l.obj.id]);
     }
     if (n.aliases.length) {
       const l = n.labels.find((x) => x.obj) || n.nodes[0];
@@ -90,7 +98,7 @@ export function runErc(sheets, lib, netlist, opts = {}) {
   for (const s of sheets) {
     const si = netlist.sheets.get(s.id);
     if (!si) continue;
-    const named = namedPoints(s);
+    const named = namedPoints(s, lib);
     const junctionSet = new Set(si.junctions.map(([x, y]) => key(x, y)));
     for (const o of s.objects) {
       if (o.t !== 'wire') continue;
@@ -110,8 +118,11 @@ export function runErc(sheets, lib, netlist, opts = {}) {
 }
 
 /** Points occupied by labels, power ports, ports and junctions on a sheet. */
-function namedPoints(sheet) {
+function namedPoints(sheet, lib) {
   const out = new Set();
-  for (const o of sheet.objects) if (o.t === 'label' || o.t === 'power' || o.t === 'port' || o.t === 'junction') out.add(key(o.x, o.y));
+  for (const o of sheet.objects) {
+    if (o.t === 'port') for (const [x, y] of connectionPoints(o, lib)) out.add(key(x, y));
+    else if (o.t === 'label' || o.t === 'power' || o.t === 'junction') out.add(key(o.x, o.y));
+  }
   return out;
 }

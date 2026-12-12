@@ -32,6 +32,7 @@ import { transformPatches, nodeBounds, unionRect, visualBounds } from '../../mod
 import { STYLE_KEYS } from '../../model/nodes.js';
 import { apply, multiply, translate, IDENTITY, invert } from '../../lib/matrix.js';
 import { hexToRgb, rgbToHex } from '../../lib/color.js';
+import { remapIdRefs } from '../../model/document.js';
 
 export const STORE_ID = 'symbols';
 
@@ -498,12 +499,18 @@ export function generateInstance(doc, inst) {
 
   const extra = new Map();
   const chain = [...inside, def.id];
+  const ids = new Map();
   const build = (id, parent) => {
     const n = sdoc.get(id);
     if (!n) return null;
     const vid = virtualId(id);
-    const v = { ...n, ...patches.get(id), id: vid, parent };
-    if (n.children) v.children = n.children.map((c) => build(c, vid)).filter(Boolean);
+    ids.set(id, vid);
+    let v = { ...n, ...patches.get(id), id: vid, parent };
+    if (n.children) {
+      v.children = n.children.map((c) => build(c, vid)).filter(Boolean);
+      // Live parts that name their children (interlace zones, Objects on Path) name the copies.
+      v = remapIdRefs(v, ids);
+    }
     masterOf.set(v, id);
     if (v.type === 'instance') ancestry.set(v, chain);
     extra.set(vid, v);
@@ -620,14 +627,22 @@ export function redefineSymbol(doc, symbolId, ids) {
   if (!sorted.length) return null;
   let b = null;
   for (const id of sorted) b = unionRect(b, nodeBounds(doc, doc.get(id)));
+  // Copy first, next to the originals, while the old master still draws: an instance
+  // of this symbol (or of one containing it) cannot go into its own master, so it
+  // becomes the artwork it shows instead of drawing nothing.
+  const copies = sorted.map((id) => {
+    const parent = doc.get(doc.get(id).parent);
+    return doc.importSubtree(doc.exportSubtree(id), parent.id, parent.children.indexOf(id) + 1).id;
+  });
+  const out = copies.map((id) => expandInstancesOf(doc, id, symbolId));
   for (const c of [...def.children]) doc.remove(c);
   const reg = def.symbolDef.reg;
   const dx = b ? reg.x - (b.x + b.w / 2) : 0;
   const dy = b ? reg.y - (b.y + b.h / 2) : 0;
   const patches = new Map();
-  for (const id of sorted) {
-    const copy = doc.importSubtree(doc.exportSubtree(id), def.id);
-    if (dx || dy) transformPatches(doc, copy, translate(dx, dy), {}, patches);
+  for (const id of out) {
+    doc.move(id, def.id);
+    if (dx || dy) transformPatches(doc, doc.get(id), translate(dx, dy), {}, patches);
   }
   for (const [id, p] of patches) doc.update(id, p);
   const moved = b ? { ...b, x: b.x + dx, y: b.y + dy } : null;
@@ -635,6 +650,45 @@ export function redefineSymbol(doc, symbolId, ids) {
   // Overrides named parts of the old master.
   for (const inst of instancesOf(doc, symbolId)) if (inst.overrides) doc.update(inst.id, { overrides: undefined });
   return doc.get(def.id);
+}
+
+/**
+ * Break the link of every instance in a subtree whose artwork uses `symbolId`
+ * (inside a transaction). Returns the subtree root's id (a new one when the
+ * root itself was such an instance).
+ */
+function expandInstancesOf(doc, rootId, symbolId) {
+  const uses = (n) =>
+    n.symbol === symbolId || symbolDeps(doc, n.symbol).some((d) => d.id === symbolId);
+  let root = rootId;
+  // Each pass expands one level of nesting; a symbol nests at most once per level.
+  for (let pass = 0; pass < 64; pass++) {
+    const found = [];
+    const visit = (id) => {
+      const n = doc.get(id);
+      if (!n) return;
+      if (isInstance(n) && uses(n)) found.push(id);
+      else if (n.children) n.children.forEach(visit);
+    };
+    visit(root);
+    if (!found.length) break;
+    for (const id of found) {
+      const g = breakLink(doc, id);
+      if (id === root) root = g ? g.id : root;
+    }
+  }
+  return root;
+}
+
+/**
+ * Whether an instance of `symbolId` placed in `parentId` would sit inside its
+ * own master (directly or through a symbol that uses it), where it draws nothing.
+ */
+export function wouldNestItself(doc, symbolId, parentId) {
+  const inside = [doc.get(parentId), ...doc.ancestors(parentId)].filter(isSymbolDef);
+  if (!inside.length) return false;
+  const deps = new Set(symbolDeps(doc, symbolId).map((n) => n.id));
+  return inside.some((d) => d.id === symbolId || deps.has(d.id));
 }
 
 /** Copy a definition (Duplicate Symbol). */
@@ -697,19 +751,47 @@ function matchingSymbol(doc, src) {
 }
 
 /**
+ * Master parts of an incoming definition matched to the document's copy by
+ * position (instance overrides are keyed by part id, and a copied master's
+ * parts have other ids): incoming part id -> document part id.
+ */
+function matchParts(sub, doc, defId) {
+  const byId = new Map(sub.nodes.map((n) => [n.id, n]));
+  const out = new Map();
+  const walk = (sid, did) => {
+    const a = byId.get(sid);
+    const b = doc.get(did);
+    if (!a || !b || a.type !== b.type) return;
+    if (sid !== did) out.set(sid, did);
+    if (a.children && b.children) a.children.forEach((c, i) => b.children[i] && walk(c, b.children[i]));
+  };
+  walk(sub.root, defId);
+  return out;
+}
+
+/** An instance's overrides keyed by the part ids of the document's copy of its symbol. */
+function remapOverrides(overrides, parts) {
+  if (!overrides || !parts?.size) return overrides;
+  return Object.fromEntries(Object.entries(overrides).map(([k, v]) => [parts.get(k) || k, v]));
+}
+
+/**
  * Make sure a document has the definitions some pasted nodes refer to
  * (inside a transaction). Symbols the document already has are reused;
  * others are added, renamed when their name is taken. Returns a map from
- * the incoming symbol ids to the ids to use.
+ * the incoming symbol ids to the ids to use; its `parts` maps each incoming
+ * symbol's part ids to the document's (see remapInstances).
  */
 export function importSymbols(doc, subtrees = []) {
   const map = new Map();
+  map.parts = new Map();
   const added = [];
   for (const sub of subtrees) {
     const src = sub.nodes[0];
     const same = matchingSymbol(doc, src);
     if (same) {
       map.set(src.id, same.id);
+      map.parts.set(src.id, matchParts(sub, doc, same.id));
       continue;
     }
     ensureStore(doc);
@@ -718,19 +800,29 @@ export function importSymbols(doc, subtrees = []) {
     const node = doc.importSubtree({ root: sub.root, nodes: [{ ...src, name: uniqueSymbolName(doc, src.name), symbolDef: { ...src.symbolDef, origin } }, ...sub.nodes.slice(1)] }, STORE_ID);
     symbolNames.set(node.id, node.name);
     map.set(src.id, node.id);
+    map.parts.set(src.id, matchParts(sub, doc, node.id));
     added.push(node.id);
   }
-  // Nested instances inside the added masters point at the new ids too.
+  // Nested instances inside the added masters point at the new ids (and parts) too.
   for (const id of added) {
-    for (const n of doc.descendants(id)) if (n.type === 'instance' && map.has(n.symbol) && map.get(n.symbol) !== n.symbol) doc.update(n.id, { symbol: map.get(n.symbol) });
+    for (const n of doc.descendants(id)) {
+      if (n.type !== 'instance' || !map.has(n.symbol)) continue;
+      const parts = map.parts.get(n.symbol);
+      if (map.get(n.symbol) !== n.symbol || (n.overrides && parts.size)) doc.update(n.id, { symbol: map.get(n.symbol), overrides: remapOverrides(n.overrides, parts) });
+    }
   }
   return map;
 }
 
-/** Subtree nodes with their instances pointing through an id map. */
+/** Subtree nodes with their instances pointing through an id map (and their overrides through its parts). */
 export function remapInstances(nodes, map) {
   if (!map.size) return nodes;
-  return nodes.map((n) => (n.type === 'instance' && map.has(n.symbol) && map.get(n.symbol) !== n.symbol ? { ...n, symbol: map.get(n.symbol) } : n));
+  return nodes.map((n) => {
+    if (n.type !== 'instance' || !map.has(n.symbol)) return n;
+    const parts = map.parts?.get(n.symbol);
+    if (map.get(n.symbol) === n.symbol && !(n.overrides && parts?.size)) return n;
+    return { ...n, symbol: map.get(n.symbol), overrides: remapOverrides(n.overrides, parts) };
+  });
 }
 
 // ---- moving master artwork (editing in place) ----

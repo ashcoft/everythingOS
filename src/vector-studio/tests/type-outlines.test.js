@@ -1,11 +1,12 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import opentype from 'opentype.js';
 import { createText } from '../src/model/nodes.js';
 import { registerMeasureFont, layoutText, glyphPlacements } from '../src/model/text-layout.js';
 import { registerOutlineFont } from '../src/features/type/fonts.js';
-import { textToPathData, commandsToContours, outlineNodes } from '../src/features/type/outlines.js';
+import { textToPathData, commandsToContours, outlineNodes, createOutlines } from '../src/features/type/outlines.js';
+import { bootAppWithFeatures } from './helpers.js';
 import { areaToPointPatch } from '../src/features/type/commands.js';
 import { findMatches } from '../src/features/type/find.js';
 import { fillPlaceholder } from '../src/features/type/lorem.js';
@@ -49,6 +50,18 @@ describe('outline conversion', () => {
     expect(cs[0].anchors).toHaveLength(3);
     expect(cs[0].anchors[1]).toMatchObject({ x: 25, y: 5, ox: 25, oy: 5 + (2 / 3) * 20 });
     expect(cs[0].anchors[2].ix).toBeCloseTo(5 + 2 * ((2 / 3) * 10));
+  });
+
+  it('outlines numbered list markers in fonts whose contextual lookups the outline library cannot apply', async () => {
+    const n = createText('One\nTwo', 0, 50, { char: { fontFamily: 'Inter', fontWeight: 400, fontStyle: 'normal', fontSize: 40 }, para: { list: { kind: 'number' } } });
+    const lay = layoutText(n);
+    const markers = glyphPlacements(lay).filter((g) => g.extra);
+    expect(markers.map((g) => g.ch)).toEqual(['1.', '2.']);
+    const glyphs = await textToPathData(n);
+    // The six letters and the two markers, each marker with its digit's and its period's contours.
+    expect(glyphs.filter((g) => g.contours.length)).toHaveLength(8);
+    const one = glyphs.find((g) => g.index === 0 && g.contours.length === 2);
+    expect(one).toBeTruthy();
   });
 
   it('places glyph outlines where the layout puts the glyphs', async () => {
@@ -103,6 +116,15 @@ describe('outline conversion', () => {
     expect(comp.children).toHaveLength(2);
   });
 
+  it('gives underline bars the stroke of type with no fill, like its glyphs', async () => {
+    const red = { type: 'solid', color: '#ff0000' };
+    const char = { fontFamily: 'Inter', fontSize: 20, fontWeight: 400, fontStyle: 'normal', underline: true };
+    const n = createText('o_', 0, 0, { fill: null, stroke: red, strokeWidth: 2, char });
+    const bars = (await textToPathData(n)).filter((g) => g.contours.length === 1 && g.contours[0].anchors.length === 4);
+    expect(bars.length).toBeGreaterThan(0);
+    for (const b of bars) expect(b).toMatchObject({ fill: null, stroke: red, strokeWidth: 2 });
+  });
+
   it('keeps a gradient spanning the whole text on every outlined glyph', async () => {
     const { nodeBounds } = await import('../src/model/geometry.js');
     const fill = { type: 'linear', angle: 0, stops: [{ offset: 0, color: '#ff0000', opacity: 1 }, { offset: 1, color: '#0000ff', opacity: 1 }] };
@@ -142,5 +164,121 @@ describe('type commands helpers', () => {
     expect(t.length).toBeGreaterThan(20);
     expect(layoutText({ ...n, text: t }).overflow).toBe(false);
     expect(layoutText({ ...n, text: `${t} more words here to overflow the box` }).overflow).toBe(true);
+  });
+
+  it('reports characters the font has no glyphs for instead of outlining them as boxes', async () => {
+    const style = { char: { fontFamily: 'Inter', fontWeight: 400, fontStyle: 'normal', fontSize: 40 } };
+    const glyphs = await textToPathData(createText('a\u{1F600}b \u05E9', 0, 0, style));
+    expect(glyphs.missing).toEqual([
+      { ch: '\u{1F600}', family: 'Inter' },
+      { ch: '\u05E9', family: 'Inter' },
+    ]);
+    expect((await textToPathData(createText('ab c', 0, 0, style))).missing).toEqual([]);
+
+    const app = await bootAppWithFeatures();
+    app.newDocument();
+    const doc = app.editor.doc;
+    const ok = createText('Hello', 0, 0, style);
+    const bad = createText('Hi \u{1F600}', 0, 100, style);
+    doc.transact('Add', () => {
+      doc.insert(ok, app.editor.targetLayer().id);
+      doc.insert(bad, app.editor.targetLayer().id);
+    });
+    const notes = [];
+    app.notify = (msg) => notes.push(msg);
+    app.editor.select([ok.id, bad.id]);
+    await createOutlines(app);
+    expect(doc.has(ok.id)).toBe(false);
+    expect(doc.get(bad.id).text).toBe('Hi \u{1F600}');
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain('\u{1F600}');
+    expect(notes[0]).toContain('Inter');
+    expect(app.editor.selection.has(bad.id)).toBe(true);
+  });
+
+  it('exports characters the font lacks as images of what the canvas shows, not empty-glyph boxes', async () => {
+    const { collectTextOutlines } = await import('../src/features/io/outlines.js');
+    const { exportSVG } = await import('../src/features/io/svg-export.js');
+    const { writePDF } = await import('../src/features/io/pdf.js');
+    const app = await bootAppWithFeatures();
+    app.newDocument();
+    const doc = app.editor.doc;
+    const style = { char: { fontFamily: 'Inter', fontWeight: 400, fontStyle: 'normal', fontSize: 40 } };
+    const t = createText('a\u{1F600}b \u05E9\u05DC\u05D5\u05DD', 20, 100, style);
+    doc.transact('Add', () => doc.insert(t, app.editor.targetLayer().id));
+    const notes = [];
+    app.notify = (msg) => notes.push(msg);
+    // The test canvas draws nothing: give it pixels and a PNG to hand back.
+    const proto = HTMLCanvasElement.prototype;
+    const { getContext, toDataURL } = proto;
+    proto.getContext = function stubbed() {
+      const c = getContext.call(this);
+      c.getImageData = (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4).fill(200) });
+      return c;
+    };
+    proto.toDataURL = () => 'data:image/png;base64,AAAA';
+    let map;
+    try {
+      map = await collectTextOutlines(app, doc, doc.root.children, { images: true });
+    } finally {
+      proto.getContext = getContext;
+      proto.toDataURL = toDataURL;
+    }
+    const runs = map.get(t.id);
+    // Only 'a' and 'b' are outlined; the emoji and the Hebrew word (one run, so it keeps its order) are images.
+    const glyphs = await textToPathData(t);
+    const outlined = glyphs.filter((g) => !g.fallback).reduce((n, g) => n + g.contours.length, 0);
+    expect(runs.reduce((n, r) => n + r.subpaths.length, 0)).toBe(outlined);
+    expect(runs.fallback.map((g) => g.ch)).toEqual(['\u{1F600}', '\u05E9\u05DC\u05D5\u05DD']);
+    expect(runs.images).toHaveLength(2);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain('\u{1F600} \u05E9 \u05DC \u05D5 \u05DD');
+    const rect = { x: 0, y: 0, w: 400, h: 200 };
+    const svg = exportSVG(doc, { rect, textMode: 'outlines', outlines: map });
+    expect(svg.match(/<image /g)).toHaveLength(2);
+    expect(svg).toContain('xmlns:xlink=');
+    const { bytes } = await writePDF(doc, [rect], { outlines: map, outlinesWanted: true, compress: false });
+    const pdf = new TextDecoder('latin1').decode(bytes);
+    expect(pdf.match(/\/Subtype \/Image/g)?.length).toBeGreaterThanOrEqual(2);
+    // Without images (other uses of the outlines), nothing changes.
+    const plain = await collectTextOutlines(app, doc, doc.root.children);
+    expect(plain.get(t.id).images).toBeUndefined();
+  });
+});
+
+describe('bundled fonts that fail to download', () => {
+  it('are downloaded again later instead of staying unavailable until reload', async () => {
+    const { ensureStyleFont, isFontLoaded, otFontFor, otFontIfReady } = await import('../src/features/type/fonts.js');
+    const style = { fontFamily: 'Permanent Marker', fontWeight: 400, fontStyle: 'normal' };
+    const buf = readFileSync(resolve(process.cwd(), 'node_modules/@fontsource/permanent-marker/files/permanent-marker-latin-400-normal.woff'));
+    let online = false;
+    const fetchMock = vi.fn(async () => {
+      if (!online) throw new TypeError('Failed to fetch');
+      return { ok: true, arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      await ensureStyleFont(style);
+      expect(isFontLoaded('Permanent Marker')).toBe(false);
+      expect(await otFontFor(style)).toBeNull();
+      expect(otFontIfReady(style)).toBeUndefined();
+      // Right away, nothing is fetched again; once the connection is back and a little time has passed, it is.
+      await ensureStyleFont(style);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      online = true;
+      now += 60000;
+      await ensureStyleFont(style);
+      expect(isFontLoaded('Permanent Marker')).toBe(true);
+      const font = await otFontFor(style);
+      expect(font?.charToGlyph('A')).toBeTruthy();
+    } finally {
+      clock.mockRestore();
+      warn.mockRestore();
+      vi.unstubAllGlobals();
+      await new Promise((r) => setTimeout(r, 40));
+    }
   });
 });

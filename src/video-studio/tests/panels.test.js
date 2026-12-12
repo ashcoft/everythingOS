@@ -5,6 +5,7 @@ import { tabLayout, tileGrid, tile, categoryIds } from '../src/ui/panels/common.
 import { prefs, setPref } from '../src/ui/prefs.js';
 import { mediaTab, assetFacts } from '../src/ui/panels/media.js';
 import { filtersTab } from '../src/ui/panels/filters.js';
+import { stickersTab } from '../src/ui/panels/stickers.js';
 import { EditorStore } from '../src/model/store.js';
 import { createActions } from '../src/ui/actions.js';
 import { createBin, moveAssets } from '../src/model/bins.js';
@@ -94,6 +95,35 @@ describe('tab layout', () => {
     layout.dispose();
     toggleFavorite('demo', 'y');
     expect(layout.el.querySelector('.asset-content').textContent).toBe('favorites:x');
+  });
+
+  it('keeps keyboard focus in the Favorites list when an item is taken out of it', () => {
+    setFavorite('stickers', 'star', true);
+    setFavorite('stickers', 'heart', true);
+    const tab = stickersTab({ actions: {} });
+    document.body.append(tab.el);
+    [...tab.el.querySelectorAll('.asset-cat')].find((b) => b.textContent === 'Favorites').click();
+    const stars = () => [...tab.el.querySelectorAll('.fav-btn')];
+    expect(stars()).toHaveLength(2);
+    stars()[0].focus();
+    stars()[0].click();
+    expect(favoriteIds('stickers')).toEqual(['star']);
+    expect(stars()).toHaveLength(1);
+    // The star of the item that took its place.
+    expect(document.activeElement).toBe(stars()[0]);
+    stars()[0].click();
+    // Nothing left: the Favorites category.
+    expect(document.activeElement.textContent).toBe('Favorites');
+    tab.dispose();
+  });
+
+  it('keeps badge and sub text out of the tile text, so the name contains all of it', () => {
+    const t = tile({ label: 'Lower third', badge: 'Anim', sub: '3 layers', addLabel: 'Add Lower third template' });
+    // The only text in the button is the label, which its name contains (label in name).
+    expect(t.textContent).toBe('Lower third');
+    expect(t.getAttribute('aria-label')).toContain(t.textContent);
+    expect(t.querySelector('.tile-badge').dataset.text).toBe('Anim');
+    expect(t.querySelector('.tile-sub').dataset.text).toBe('3 layers');
   });
 
   it('collapses groups, remembers it per device, and reopens for a selected child', () => {
@@ -234,6 +264,40 @@ describe('media tab', () => {
     expect(allClips(store.project)).toHaveLength(0);
   });
 
+  it('keeps the selection to the items on show, so the bar never acts on hidden media', async () => {
+    mount();
+    setPref('mediaSort', { key: 'name', dir: 'asc' });
+    tab.el.querySelector('[data-cat="project"]').click();
+    const byName = (n) => [...tab.el.querySelectorAll('.tile')].find((t) => t.querySelector('.tile-label')?.textContent === n);
+    byName('aud').click();
+    byName('vid').dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }));
+    await flush();
+    expect(tab.el.querySelector('.media-selcount').textContent).toBe('4 selected');
+    tab.el.querySelector('[data-cat="video"]').click();
+    await flush();
+    expect(tab.el.querySelector('.media-selcount').textContent).toBe('2 selected');
+    expect([...tab.el.querySelectorAll('.media-selbar .btn')].some((b) => /Add 2 to timeline/.test(b.textContent))).toBe(true);
+    tab.el.querySelector('[data-cat="backdrops"]').click();
+    await flush();
+    expect(tab.el.querySelector('.media-selbar').hidden).toBe(true);
+    expect(tab.el.querySelector('.media-selbar [data-tip="Delete"]')).toBeNull();
+    tab.el.querySelector('[data-cat="project"]').click();
+    await flush();
+    expect(tab.el.querySelector('.media-selbar').hidden).toBe(true);
+  });
+
+  it('keeps keyboard focus on a media tile when adding it rebuilds the list', async () => {
+    mount();
+    tab.el.querySelector('[data-cat="project"]').click();
+    const vid = () => tab.el.querySelector('[data-asset="vid"]');
+    const first = vid();
+    first.focus();
+    actions.addAsset(store.project.assets.vid);
+    await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+    expect(first.isConnected).toBe(false);
+    expect(document.activeElement).toBe(vid());
+  });
+
   it('will not delete media from inside a compound clip when clips outside it use the media', async () => {
     const p = fixture();
     const [a, b] = [makeClip('video', { assetId: 'vid', start: 0, duration: 5e6 }), makeClip('video', { assetId: 'silent', start: 5e6, duration: 5e6 })];
@@ -263,7 +327,7 @@ describe('media tab', () => {
     media.emit('missing');
     await flush();
     await new Promise((r) => setTimeout(r, 120));
-    expect(vidTile().querySelector('.tile-sub.missing')?.textContent).toBe('File missing');
+    expect(vidTile().querySelector('.tile-sub.missing')?.dataset.text).toBe('File missing');
     expect(vidTile().getAttribute('aria-label')).toContain('file missing');
   });
 

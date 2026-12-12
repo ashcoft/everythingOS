@@ -12,7 +12,6 @@
  */
 import './styles.css';
 import { drawHooks, tracePath } from '../../render/draw.js';
-import { pathLength } from '../../model/bezier.js';
 import { applyStyle, commonStyle } from '../../ops/paint-ops.js';
 import { registerPaintIcons } from './icons.js';
 import { ColorPanel } from './color-panel.js';
@@ -27,12 +26,14 @@ import { AppearancePanel, GraphicStylesPanel, graphicStyleLibraryMenu } from './
 import { GradientTool } from './gradient-tool.js';
 import { registerEffectCommands } from './effects-ui.js';
 import { registerEditColorCommands } from './edit-colors-ui.js';
-import { nodeArrowheads, arrowTrim, trimAnchors, alignedDash } from './stroke-geometry.js';
+import { nodeArrowheads, arrowTrim, trimAnchors, cornerAlignedDash } from './stroke-geometry.js';
 import { setFocusedColor, displayColor } from './ui-common.js';
 import { isGradient } from '../../model/gradients.js';
 import { installRecentColors } from './recent-colors.js';
 import { installAppearanceHooks } from './appearance-ops.js';
 import { swatchLibraryMenu } from './swatch-libraries.js';
+import { resolveSwatchLinks, swatchClipboardHook } from './swatch-model.js';
+import { clipboardHooks } from '../../ops/clipboard.js';
 
 const arrowCache = new WeakMap();
 const trimCache = new WeakMap();
@@ -70,7 +71,7 @@ export function dashPattern(node) {
   if (node.dashAlign !== 'corners' || !node.dash || !node.dash.length || node.type !== 'path') return null;
   let hit = dashCache.get(node);
   if (hit === undefined) {
-    hit = alignedDash(node.dash, pathLength(strokeAnchors(node), node.closed), node.closed);
+    hit = cornerAlignedDash(node.dash, strokeAnchors(node), node.closed);
     dashCache.set(node, hit);
   }
   return hit;
@@ -95,12 +96,31 @@ export function install(app) {
   installFreeform();
   installStrokeGradients();
   registerTransparencyCommands(app);
+  // Pasting into another document brings the global and spot swatches along.
+  if (!clipboardHooks.includes(swatchClipboardHook)) clipboardHooks.push(swatchClipboardHook);
 
   // New Art Has Basic Appearance (on by default): new paths leave out the current effects.
   const syncBasic = () => {
     for (const ed of app.editors?.values?.() || [app.editor]) if (ed) ed.basicNewArt = app.prefs.get('newArtBasic') !== false;
   };
   app.on('active-editor', syncBasic);
+
+  // The current fill and stroke follow the global swatches they link to (edits, deletes, undo).
+  const linked = new WeakSet();
+  const syncLinkedStyle = (ed) => {
+    const patch = {};
+    for (const key of ['fill', 'stroke']) {
+      const next = resolveSwatchLinks(ed.doc, ed.style?.[key]);
+      if (next !== ed.style?.[key]) patch[key] = next;
+    }
+    if (Object.keys(patch).length) ed.setStyle(patch);
+  };
+  app.on('active-editor', (ed) => {
+    if (!ed || linked.has(ed)) return;
+    linked.add(ed);
+    ed.on('doc-change', (e) => e.commit && syncLinkedStyle(ed));
+    syncLinkedStyle(ed);
+  });
   app.prefs.on('change', ({ key }) => key === 'newArtBasic' && syncBasic());
 
   // Window > Graphic Style Libraries: open a library in the Graphic Styles panel.

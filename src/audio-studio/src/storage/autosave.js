@@ -6,6 +6,8 @@
 // Entries are removed when a document is saved, reverted or closed, and the
 // total size is capped.
 
+import { wavChunksOf } from '../audio/wav.js';
+
 export const DIR_NAME = 'audio-studio-autosave';
 export const LOCK_PREFIX = 'audio-studio-session-';
 const VERSION = 1;
@@ -29,12 +31,33 @@ export function buildManifest(doc, { session, key, now = Date.now() }) {
     bitDepth: doc.info?.bitDepth ?? 32,
     format: doc.info?.format || 'wav',
     exportOptions: doc.info?.exportOptions || null,
+    wavChunks: packChunks(wavChunksOf(doc)),
     source: doc.source?.type === 'puter' ? { type: 'puter', path: doc.source.path, uid: doc.source.uid } : { type: doc.source?.type || 'new' },
     markers: doc.state.markers.map(({ id, ...m }) => m),
     meta: doc.state.meta || {},
     savedAt: now,
     bytes: 44 + doc.length * doc.channelCount * 4,
   };
+}
+
+const toBase64 = (bytes) => {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(s);
+};
+
+/** doc.info.wavChunks (iXML... kept for the next WAV save) as JSON, and back. */
+export function packChunks(c) {
+  if (!c?.list?.length) return null;
+  return { ...c, list: c.list.map(({ id, bytes }) => ({ id, data: toBase64(bytes) })) };
+}
+
+export function unpackChunks(c) {
+  if (!c?.list?.length) return undefined;
+  const bytesOf = (data) => Uint8Array.from(atob(data), (ch) => ch.charCodeAt(0));
+  return { ...c, list: c.list.map(({ id, data }) => ({ id, bytes: bytesOf(data) })) };
 }
 
 /** Whether a manifest is well formed (recovery skips anything else). */
@@ -49,7 +72,7 @@ export function validManifest(m) {
  */
 export function planAutosave(docs, written, maxBytes) {
   const candidates = docs
-    .filter((d) => d.kind === 'audio' && d.dirty && written.get(d.id) !== d.state)
+    .filter((d) => d.kind === 'audio' && d.dirty && !d.practice && written.get(d.id) !== d.state)
     .map((d) => ({ doc: d, bytes: 44 + d.length * d.channelCount * 4 }))
     .sort((a, b) => a.bytes - b.bytes);
   const out = [];
@@ -102,14 +125,16 @@ export class AutosaveStore {
 
   /** Writes the document's audio and manifest. The manifest goes last, so a torn write is never offered. */
   async write(doc, manifest, { yieldEvery = 8 } = {}) {
+    // The audio of the state the manifest was built from: the document may change while
+    // the file opens, and a copy mixing two states would recover with the wrong length or markers.
+    const channels = doc.state.channels;
     const dir = await this.#dir();
     const file = await dir.getFileHandle(`${manifest.key}.wav`, { create: true });
     const out = await file.createWritable();
     try {
-      const channels = doc.state.channels;
       const nch = channels.length;
       const frames = manifest.frames;
-      await out.write(floatWavHeader(doc.sampleRate, nch, frames));
+      await out.write(floatWavHeader(manifest.sampleRate, nch, frames));
       const tmp = Array.from({ length: nch }, () => new Float32Array(BLOCK));
       let blocks = 0;
       for (let at = 0; at < frames; at += BLOCK) {
@@ -131,8 +156,13 @@ export class AutosaveStore {
     }
     const mf = await dir.getFileHandle(`${manifest.key}.json`, { create: true });
     const w = await mf.createWritable();
-    await w.write(JSON.stringify(manifest));
-    await w.close();
+    try {
+      await w.write(JSON.stringify(manifest));
+      await w.close();
+    } catch (err) {
+      await w.abort?.().catch(() => {});
+      throw err;
+    }
   }
 
   async remove(key) {

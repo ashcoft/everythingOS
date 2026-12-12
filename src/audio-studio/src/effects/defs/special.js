@@ -79,7 +79,12 @@ registerEffect({
     bool('filter', 'Post Filter', false, { section: 'Post Filter' }),
     choice('filterType', 'Filter Type', ['Low Pass', 'High Pass', 'Band Pass'], 0, { section: 'Post Filter' }),
     hz('filterFreq', 'Frequency', 20, 20000, 8000, { section: 'Post Filter' }),
-    num('filterQ', 'Q', 0.1, 10, 0.707, '', { step: 0.01, scale: 'log', section: 'Post Filter' }),
+    num('filterQ', 'Q', 0.1, 10, 0.707, '', {
+      step: 0.01,
+      sig: 4,
+      scale: 'log',
+      section: 'Post Filter',
+    }),
     pct('mix', 'Mix', 100),
     db('output', 'Output Gain', -24, 12, 0),
     drawnParam('posCurve', 'Positive Drawn Curve'),
@@ -243,11 +248,19 @@ registerEffect({
   ],
 });
 
+/** Listening position of channel c for the Doppler Shifter: -1 left, 0 centre, 1 right (5.1: L R C LFE Ls Rs). */
+function dopplerEar(c, count) {
+  if (count === 1) return 0;
+  if (count === 6) return [-1, 1, 0, 0, -1, 1][c];
+  return c === 0 ? -1 : c === 1 ? 1 : 0;
+}
+
 registerEffect({
   id: 'dopplerShifter',
   name: 'Doppler Shifter',
   group: SPECIAL,
   kind: null,
+  modal: true, // laid out for the selection it opened with
   params: [
     choice('path', 'Path Type', ['Straight Line', 'Circular'], 0),
     num('startDistance', 'Starting Distance Away', 1, 200, 30, 'm', { step: 0.1, section: 'Straight Line' }),
@@ -264,6 +277,7 @@ registerEffect({
     choice('quality', 'Quality', ['Low', 'Normal', 'High', 'Highest'], 2),
   ],
   presets: [
+    preset('Default', {}),
     preset('Passing Car', { path: 0, startDistance: 40, velocity: 25, comingFrom: -90, passFront: 6 }),
     preset('Fast Flyby', { path: 0, startDistance: 80, velocity: 90, comingFrom: -60, passFront: 15, passRight: 0 }),
     preset('Slow Walk Past', { path: 0, startDistance: 8, velocity: 1.5, comingFrom: 90, passFront: 1.5 }),
@@ -279,7 +293,7 @@ registerEffect({
     try {
       for (let c = 0; c < channels.length; c++) {
         checkAbort(signal);
-        const ear = channels.length === 1 ? 0 : c === 0 ? -1 : 1;
+        const ear = dopplerEar(c, channels.length);
         const src = dsp.copyIn(channels[c]);
         const dst = dsp.floats(len);
         dsp.x.special_doppler(src.ptr, len, rate, ear, p.ptr, params.length, dst.ptr);
@@ -319,7 +333,11 @@ registerEffect({
   name: 'Delete Silence',
   group: DIAG,
   kind: null,
-  params: [...detectionParams({ silenceThreshold: -40, silenceMin: 500, audioThreshold: -36, audioMin: 20 }), num('keep', 'Shorten Silence To', 0, 5000, 200, 'ms', { step: 1 })],
+  params: [
+    ...detectionParams({ silenceThreshold: -40, silenceMin: 500, audioThreshold: -36, audioMin: 20 }),
+    // Each silence is shortened, not removed, so speech keeps natural gaps (0 removes it).
+    num('keep', 'Shorten Silences To', 0, 5000, 300, 'ms', { step: 1 }),
+  ],
   presets: [
     preset('Default', {}),
     preset('Trim Long Pauses', { silenceThreshold: -45, silenceMin: 1000, keep: 300 }),

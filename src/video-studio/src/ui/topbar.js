@@ -1,12 +1,14 @@
 /**
  * Editor title bar: app menu, autosave status, project name, and the
- * account and Export buttons.
+ * account and Export buttons (or puter.js's <puter-user-menu> after Export,
+ * see user-menu.js).
  */
 import { h } from '../lib/dom.js';
 import { icon, appIcon } from '../lib/icons.js';
 import { menuButton } from './menu.js';
 import { getTheme, setTheme, prefs } from './prefs.js';
 import { promptDialog, toast } from './dialog.js';
+import { userMenu } from './user-menu.js';
 
 export function themeMenuItems() {
   const t = getTheme();
@@ -196,7 +198,14 @@ export function createTopbar(ctx) {
   };
   const menubar = h('nav.menubar', { 'aria-label': 'Menu bar' }, Object.entries(menus).map(([name, items]) => {
     const b = h('button.menubar-item', { type: 'button' }, name);
-    menuButton(b, items, { label: name });
+    // Left and right in an open menu move to the next menu, as in a desktop menu bar.
+    const onSibling = (dir) => {
+      const btns = [...menubar.children];
+      const next = btns[(btns.indexOf(b) + dir + btns.length) % btns.length];
+      next.focus();
+      next.click();
+    };
+    menuButton(b, items, { label: name, onSibling });
     // With one menu open, pointing at another menu bar item switches to it.
     b.addEventListener('pointerenter', () => {
       const other = [...menubar.children].find((x) => x !== b && x.getAttribute('aria-expanded') === 'true');
@@ -234,19 +243,25 @@ export function createTopbar(ctx) {
   aiBtn.addEventListener('click', () => commands.run('assistant'));
   shortcutsBtn.addEventListener('click', () => ctx.openShortcuts());
 
-  const account = accountButton(ctx.account);
+  // Where puter.js has <puter-user-menu> it ends the bar and holds the account; the theme, which the
+  // account menu also has, is in the View menu and the app menu.
+  const sdkMenu = userMenu(ctx.account);
+  const account = sdkMenu ? null : accountButton(ctx.account);
   const el = h('header.topbar', { role: 'banner' },
     h('div.topbar-left', menuBtn, menubar, status),
     h('div.topbar-center', nameBtn),
-    h('div.topbar-right', aiBtn, layoutBtn, shortcutsBtn, account, shareBtn, exportBtn),
+    h('div.topbar-right', aiBtn, layoutBtn, shortcutsBtn, account, shareBtn, exportBtn, sdkMenu),
   );
 
   const fmt = (ts) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  const setStatus = ({ status: s, at }) => {
+  // A full browser storage (QuotaExceededError) or Puter storage won't take the save however often it is retried.
+  const storageFull = (err) => err?.name === 'QuotaExceededError' || /storage_limit|quota|not enough (storage|space)|storage (is )?full|capacity/i.test(`${err?.code || ''} ${err?.message || ''}`);
+  const setStatus = ({ status: s, at, error }) => {
+    const full = s === 'error' && storageFull(error);
     const local = ctx.library.backend.kind === 'local';
     status.classList.toggle('error', s === 'error');
     if (s === 'saving') statusText = status.textContent = 'Saving...';
-    else if (s === 'error') statusText = status.textContent = "Couldn't save. Retrying...";
+    else if (s === 'error') statusText = status.textContent = full ? 'Storage is full. Free up space to save.' : "Couldn't save. Retrying...";
     else if (s === 'pending') statusText = status.textContent = 'Unsaved changes';
     else {
       const where = local ? 'Saved in this browser' : 'Auto saved';
@@ -255,7 +270,7 @@ export function createTopbar(ctx) {
     }
     fitStatus();
     // Where the status has no room (phones, narrow tablets), a failed save still has to be seen.
-    if (s === 'error' && !errorNote && status.clientWidth < 40) errorNote = toast("Couldn't save your changes. Retrying...", { kind: 'error', duration: 8000 });
+    if (s === 'error' && !errorNote && status.clientWidth < 40) errorNote = toast(full ? "Couldn't save your changes: your storage is full. Free up space to keep saving." : "Couldn't save your changes. Retrying...", { kind: 'error', duration: 8000 });
     else if (s === 'saved' && errorNote) {
       errorNote.remove();
       errorNote = null;

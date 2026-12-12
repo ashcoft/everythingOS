@@ -19,6 +19,7 @@ import {
 } from '../../model/preferences';
 import { colorSettings, saveColorSettings, type ColorSettings } from '../color/profiles';
 import { memorySection } from '../workspace/system-info';
+import { keepFocus } from '../../ui/keep-focus';
 
 let lastPage: PageId = 'general';
 const RESTART_NOTE = 'Reload Photo Studio for this change to take effect.';
@@ -31,6 +32,10 @@ const dependsOn: Partial<Record<string, (p: Preferences) => boolean>> = {
   checkerColors: (p) => p.checkerSize !== 'none',
   paintCrosshair: (p) => p.paintCursor === 'normal' || p.paintCursor === 'full',
   versionsPerDocument: (p) => p.versionsOnSave,
+  quickExportQuality: (p) => p.quickExportSettings === 'own',
+  quickExportTransparency: (p) => p.quickExportSettings === 'own',
+  quickExportMetadata: (p) => p.quickExportSettings === 'own',
+  quickExportConvertSrgb: (p) => p.quickExportSettings === 'own',
 };
 
 export function openPreferences(e: Editor, page?: PageId) {
@@ -59,7 +64,8 @@ export function openPreferences(e: Editor, page?: PageId) {
     (e.preferences as Record<string, unknown>)[key] = v;
     if (def.restart && v !== (before as Record<string, unknown>)[key]) restartNeeded = true;
     changed();
-    render();
+    // The page redraws; the control just changed from the keyboard keeps the focus.
+    keepFocus(content, render);
   };
 
   function control(s: SettingDef): string {
@@ -239,7 +245,7 @@ export function openPreferences(e: Editor, page?: PageId) {
       Object.assign(e.preferences, before);
       saveColorSettings(colorBefore);
       changed();
-    }
+    } else if (!e.savePreferences()) e.message('Preferences changed. This browser could not store them (its storage is full or turned off), so they last until the page is closed.');
     d.close();
     d.remove();
   }

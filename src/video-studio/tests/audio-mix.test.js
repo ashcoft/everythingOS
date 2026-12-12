@@ -1,10 +1,12 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { createCompound } from '../src/model/compound.js';
 import { US } from '../src/lib/time.js';
 import { createProject, makeTrack, makeClip } from '../src/model/project.js';
 import { loadDsp, dspReady } from '../src/media/dsp.js';
 import { mixChunks, renderAudio, wavHeader, encodeWav, pcm16, mixClipInto } from '../src/engine/audio-mix.js';
+import { integratedLoudness, clipLoudness } from '../src/media/audio-analysis.js';
 
 /** Synthetic decoded source: fn(i) gives sample i, delivered in blocks of 1000 frames. */
 function synth(rate, seconds, fn, nch = 1) {
@@ -139,6 +141,24 @@ describe('audio mix', () => {
     await expect(renderAudio(p, null, { sampleRate: SR, openSource, signal: ac.signal })).rejects.toThrow(/cancel/i);
   });
 
+  it('does not turn a canceled source read into a successful silent mix', async () => {
+    const { p } = project([makeClip('audio', { assetId: 'a', duration: US })], {});
+    const controller = new AbortController();
+    let finishRead;
+    const library = { mediaBlob: vi.fn(() => new Promise((resolve) => { finishRead = resolve; })) };
+    let outcome;
+    const pending = renderAudio(p, library, { sampleRate: SR, signal: controller.signal })
+      .then(() => { outcome = 'completed'; }, (err) => { outcome = err.name; });
+    try {
+      await vi.waitFor(() => expect(library.mediaBlob).toHaveBeenCalledTimes(1));
+      controller.abort();
+      await vi.waitFor(() => expect(outcome).toBe('AbortError'), { timeout: 200, interval: 5 });
+    } finally {
+      finishRead?.(new Blob(['late file']));
+      await pending;
+    }
+  });
+
   it('mixClipInto leaves samples outside the clip untouched', () => {
     const out = [new Float32Array(100)];
     const win = { started: true, start: 0, length: 1000, rate: 100, channels: [new Float32Array(1000).fill(1)] };
@@ -182,4 +202,122 @@ describe('WAV encoding', () => {
     expect(blob.size).toBe(44 + 40);
     expect(blob.type).toBe('audio/wav');
   });
+});
+
+describe('loudness normalization', () => {
+  it('brings a normalized mono clip to its target in the stereo mix', async () => {
+    const sr = 48000;
+    const amp = 0.1;
+    const tone = (i) => amp * Math.sin((2 * Math.PI * 997 * i) / sr);
+    const n = sr * 3;
+    const mono = Float32Array.from({ length: n }, (_, i) => tone(i));
+    for (const [nch, measured] of [[1, clipLoudness([mono], sr)], [2, clipLoudness([mono, mono], sr)]]) {
+      const clip = makeClip('audio', { assetId: 'a', start: 0, duration: 3 * US });
+      clip.audioFx = { normalize: { on: true, target: -14, loudness: measured } };
+      const { p, openSource } = project([clip], { a: synth(sr, 3, (i) => tone(i), nch) });
+      const out = await renderAudio(p, null, { sampleRate: sr, channels: 2, openSource });
+      expect(integratedLoudness(out.channels, sr), `${nch} channel source`).toBeCloseTo(-14, 0);
+    }
+  });
+});
+
+describe('voice effects in the mix', () => {
+  it('keeps pitch-shifted voices in sync with the picture on average', async () => {
+    const sr = 48000;
+    // Clicks at different points of the shifter's cycle; its delay wobbles around a mean.
+    const clicks = Array.from({ length: 9 }, (_, k) => Math.round((0.2 + k * 0.37) * sr));
+    const click = (i) => {
+      for (const c of clicks) if (i >= c && i < c + 48) return 0.8 * Math.sin((Math.PI * (i - c)) / 48);
+      return 0;
+    };
+    for (const id of ['low', 'high', 'giant', 'squeaky']) {
+      const clip = makeClip('audio', { assetId: 'a', start: 1 * US, duration: 4 * US });
+      clip.audioFx = { voice: { id, params: {} } };
+      const { p, openSource } = project([clip], { a: synth(sr, 5, click, 2) });
+      const { channels } = await renderAudio(p, null, { sampleRate: sr, channels: 2, openSource });
+      let off = 0;
+      for (const c of clicks) {
+        // Energy centroid of the click's echo in the mix, against where it belongs.
+        const at = sr + c + 24;
+        let sum = 0;
+        let weighted = 0;
+        for (let i = at - 0.05 * sr; i < at + 0.12 * sr; i++) {
+          const v = channels[0][i] ** 2;
+          sum += v;
+          weighted += v * (i - at);
+        }
+        off += weighted / sum / sr / clicks.length;
+      }
+      expect(Math.abs(off), id).toBeLessThan(0.008);
+    }
+  });
+});
+
+describe('limiting a loud mix', () => {
+  it('turns loud overlapping sound down instead of clipping it', async () => {
+    const sr = 48000;
+    const n = sr * 4;
+    const tone = (f) => (i) => 0.6 * Math.sin((2 * Math.PI * f * i) / sr);
+    const a = makeClip('audio', { assetId: 'a', start: 0, duration: 4 * US });
+    const b = makeClip('audio', { assetId: 'b', start: 0, duration: 4 * US });
+    const { p, openSource } = project([a], { a: synth(sr, 4, tone(440)), b: synth(sr, 4, tone(660)) });
+    p.tracks.push({ ...makeTrack('audio'), clips: [b] });
+    p.assets.b = { id: 'b', kind: 'audio', name: 'b', hasAudio: true, duration: 60 * US };
+    const { channels } = await renderAudio(p, null, { sampleRate: sr, channels: 2, openSource });
+    const out = channels[0];
+    expect(out.length).toBe(n);
+    for (const v of out) expect(Math.abs(v)).toBeLessThanOrEqual(0.9 + 1e-6);
+    // The two tones come out clean: clipping them made distortion only 26 dB down.
+    const goertzel = (f) => {
+      const c = 2 * Math.cos((2 * Math.PI * f) / sr);
+      let s1 = 0;
+      let s2 = 0;
+      for (let i = sr; i < 3 * sr; i++) {
+        const s = out[i] + c * s1 - s2;
+        s2 = s1;
+        s1 = s;
+      }
+      return s1 * s1 + s2 * s2 - c * s1 * s2;
+    };
+    const tones = goertzel(440) + goertzel(660);
+    const products = [220, 880, 1100, 1320, 1540, 1760, 1980, 2200].reduce((sum, f) => sum + goertzel(f), 0);
+    expect(10 * Math.log10(products / tones)).toBeLessThan(-40);
+  });
+});
+
+describe('surround sound', () => {
+  it('keeps the center and the surrounds when mixed down to two channels', async () => {
+    const { stereoDown } = await import('../src/engine/audio-mix.js');
+    const ch = (v) => new Float32Array(4).fill(v);
+    const stereo = [ch(0.1), ch(0.2)];
+    expect(stereoDown(stereo)).toBe(stereo);
+    // 5.1: speech only in the center used to vanish.
+    const [L, R] = stereoDown([ch(0), ch(0), ch(0.5), ch(0.9), ch(0), ch(0)]);
+    expect(L[0]).toBeCloseTo(0.5 * Math.SQRT1_2);
+    expect(R[0]).toBeCloseTo(0.5 * Math.SQRT1_2);
+    const [l2, r2] = stereoDown([ch(0.1), ch(0.2), ch(0), ch(0), ch(0.4), ch(0.6)]);
+    expect(l2[0]).toBeCloseTo(0.1 + 0.4 * Math.SQRT1_2);
+    expect(r2[0]).toBeCloseTo(0.2 + 0.6 * Math.SQRT1_2);
+    // Quad: front and back of each side averaged.
+    const [l4, r4] = stereoDown([ch(0.2), ch(0.4), ch(0.6), ch(0.8)]);
+    expect(l4[0]).toBeCloseTo(0.4);
+    expect(r4[0]).toBeCloseTo(0.6);
+  });
+});
+
+
+
+it('exports a compound window with the original child fades and silence outside it', async () => {
+  const clip = makeClip('audio', { assetId: 'a', duration: 4 * US, fadeIn: 2 * US, fadeOut: 2 * US });
+  const { p, openSource } = project([clip], { a: synth(SR, 5, () => 0.25) });
+  const c = createCompound(p, [clip.id], { ripple: false });
+  c.in = US; c.duration = 2 * US; c.start = US / 2;
+  const { channels: [ch] } = await renderAudio(p, null, { sampleRate: SR, channels: 1, openSource, end: 3 * US });
+  expect(ch[SR / 4]).toBe(0);
+  expect(ch[Math.round(2.75 * SR)]).toBe(0);
+  for (const time of [0.75, 1, 1.25, 1.75, 2, 2.25]) {
+    const original = time + 0.5;
+    const gain = original < 2 ? original / 2 : (4 - original) / 2;
+    expect(ch[Math.round(time * SR)]).toBeCloseTo(0.25 * gain, 3);
+  }
 });

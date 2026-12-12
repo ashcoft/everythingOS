@@ -132,7 +132,16 @@ export function tabLayout({
   refresh();
 
   const offFav = favorites ? onFavoritesChange((e) => {
-    if (e.tab === favorites && cat === 'favorites') refresh();
+    if (e.tab !== favorites || cat !== 'favorites') return;
+    // An item taken out of the list had focus: focus moves to the same control of the item
+    // that takes its place (or the one before it), else to the Favorites category.
+    const had = content.contains(document.activeElement) ? document.activeElement : null;
+    const kind = had?.classList.contains('fav-btn') ? '.fav-btn' : '.tile';
+    const at = had ? [...content.querySelectorAll(kind)].indexOf(had) : -1;
+    refresh();
+    if (!had || had.isConnected) return;
+    const list = content.querySelectorAll(kind);
+    (list[Math.min(at, list.length - 1)] || catButtons.get('favorites'))?.focus();
   }) : null;
 
   return {
@@ -194,6 +203,16 @@ export function favoriteButton(tab, id, label, { className = '' } = {}) {
 }
 
 /**
+ * A badge or sub line on a tile (a duration, "Added", "3 layers"). Its text
+ * is drawn by CSS from data-text: the tile's name already says it, and as
+ * text in the button it would sit in the middle of the visible label that
+ * the name has to contain (WCAG 2.5.3, label in name).
+ */
+export function tileNote(kind, text) {
+  return h(`span.tile-${kind}`, { 'aria-hidden': 'true', 'data-text': String(text) });
+}
+
+/**
  * One asset tile: a preview area plus a label. onAdd runs on click, Enter
  * and the + button; drag data lets it drop onto the timeline.
  *
@@ -211,9 +230,9 @@ export function tile({ label, preview, onAdd, onSelect, drag, badge, sub, active
     'aria-pressed': active || onSelect ? String(Boolean(active || selected)) : null,
     draggable: drag ? 'true' : null,
   },
-  h('span.tile-preview', preview, badge ? h('span.tile-badge', { 'aria-hidden': 'true' }, badge) : null, add),
+  h('span.tile-preview', preview, badge ? tileNote('badge', badge) : null, add),
   h('span.tile-label', label),
-  sub ? h('span.tile-sub', { 'aria-hidden': 'true' }, sub) : null,
+  sub ? tileNote('sub', sub) : null,
   );
   btn.addEventListener('click', (e) => {
     e.preventDefault();
@@ -314,3 +333,21 @@ export function hoverPlay(tileEl, canvas, draw, { rest = 0 } = {}) {
   tileEl.addEventListener('focus', on);
   tileEl.addEventListener('blur', off);
 }
+
+/**
+ * Run fn (a rebuild of the list in root) and keep keyboard focus on the item
+ * that had it: the rebuilt item for the same media, else the one with the
+ * same name. Without this, adding by keyboard drops focus to the page and
+ * the next key lands on an editor shortcut.
+ */
+export function keepItemFocus(root, fn) {
+  const had = root.contains(document.activeElement) ? document.activeElement : null;
+  fn();
+  if (!had || had.isConnected) return;
+  const asset = had.closest?.('[data-asset]')?.dataset.asset;
+  const label = had.getAttribute('aria-label');
+  const again = (asset && root.querySelector(`[data-asset="${CSS.escape(asset)}"]`))
+    || (label && root.querySelector(`button[aria-label="${CSS.escape(label)}"]`));
+  again?.focus({ preventScroll: true });
+}
+

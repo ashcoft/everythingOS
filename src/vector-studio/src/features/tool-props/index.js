@@ -1,8 +1,8 @@
 /**
  * Tool settings in the Properties panel: with nothing selected and a
  * drawing tool active, the panel shows the appearance new artwork gets and
- * a section with that tool's settings (Pencil and Paintbrush fidelity, the
- * brush, Merge Brush and Eraser size, shape tool defaults, the options of
+ * a section with that tool's settings (Pencil and Paintbrush fidelity,
+ * smoothing and corners, the brush, Merge Brush size, fidelity, smoothing and corners, Eraser size, shape tool defaults, the options of
  * the line, arc, spiral and grid tools), edited in place instead of
  * through the tool's options dialog.
  */
@@ -11,6 +11,7 @@ import { numberField, segmented } from '../../ui/widgets.js';
 import { PropertiesPanel } from '../../ui/panels/properties.js';
 import { docBrushes, BRUSH_TYPES } from '../brushes/brush-model.js';
 import { brushState } from '../brushes/brush-actions.js';
+import { SMOOTHING_STYLES } from '../../tools/stabilizer.js';
 
 let seq = 0;
 const nextId = () => `tp-${++seq}`;
@@ -27,17 +28,41 @@ function freehandSettings(tool) {
   };
   const fields = [
     { key: 'fidelity', label: 'Fidelity', type: 'range', min: 0, max: 100, value: tool.fidelity ?? 50, hint: 'Accurate to Smooth' },
+    { key: 'smoothing', label: 'Smoothing', type: 'range', min: 0, max: 100, value: tool.smoothing ?? 0, hint: 'Steadies the line while drawing' },
+    { key: 'corners', label: 'Corners', type: 'range', min: 0, max: 100, value: tool.corners ?? 0, hint: 'Keeps sharp turns sharp' },
+    { key: 'smoothingStyle', label: 'Style', type: 'radio', options: SMOOTHING_STYLES, value: tool.smoothingStyle },
     { key: 'keepSelected', label: 'Keep selected', type: 'checkbox', value: Boolean(tool.keepSelected) },
+    { key: 'editSelected', label: 'Edit selected paths', type: 'checkbox', value: Boolean(tool.editSelected) },
+    { key: 'within', label: 'Within', type: 'range', min: 2, max: 20, value: tool.within ?? 12, hint: 'How near a selected path a stroke starts to redraw it (pixels)' },
   ];
-  if (opts) fields.push({ key: 'fill', label: 'Fill new brush strokes', type: 'checkbox', value: Boolean(opts.fill) }, { key: 'editSelected', label: 'Edit selected paths', type: 'checkbox', value: Boolean(opts.editSelected) });
-  return { fields, set: (k, v) => write({ [k]: v }) };
+  if (opts) fields.push({ key: 'fill', label: 'Fill new brush strokes', type: 'checkbox', value: Boolean(opts.fill) }, { key: 'pressure', label: 'Pen pressure varies the width', type: 'checkbox', value: opts.pressure !== false });
+  // The smoothing style is one preference shared by the freehand tools, not a Paintbrush option.
+  return { fields, set: (k, v) => (k === 'smoothingStyle' ? (tool.smoothingStyle = v) : write({ [k]: v })) };
 }
 
 /** Settings adapters by tool id: tool -> { fields, set(key, value) }. Fields use the dialog field format. */
 const ADAPTERS = {
   pencil: freehandSettings,
   paintbrush: freehandSettings,
-  'blob-brush': (t) => ({ fields: [{ key: 'size', label: 'Size', type: 'length', value: t.size, min: 0.5, max: 1000 }], set: (k, v) => (t.size = v) }),
+  knife: (t) => ({ fields: [{ key: 'fidelity', label: 'Fidelity', type: 'range', min: 0, max: 100, value: t.fidelity, hint: 'Accurate to Smooth' }], set: (k, v) => (t.fidelity = v) }),
+  'blob-brush': (t) => ({
+    fields: [
+      { key: 'size', label: 'Size', type: 'length', value: t.size, min: 0.5, max: 1000 },
+      { key: 'fidelity', label: 'Fidelity', type: 'range', min: 0, max: 100, value: t.fidelity, hint: 'Accurate to Smooth' },
+      { key: 'smoothing', label: 'Smoothing', type: 'range', min: 0, max: 100, value: t.smoothing, hint: 'Steadies the line while drawing' },
+      { key: 'corners', label: 'Corners', type: 'range', min: 0, max: 100, value: t.corners, hint: 'Keeps sharp turns sharp' },
+      { key: 'smoothingStyle', label: 'Style', type: 'radio', options: SMOOTHING_STYLES, value: t.smoothingStyle },
+      { key: 'pressure', label: 'Pen pressure varies the size', type: 'checkbox', value: t.pressureSize },
+    ],
+    set: (k, v) => {
+      if (k === 'pressure') t.pressureSize = v;
+      else if (k === 'fidelity') t.fidelity = v;
+      else if (k === 'smoothing') t.smoothing = v;
+      else if (k === 'smoothingStyle') t.smoothingStyle = v;
+      else if (k === 'corners') t.corners = v;
+      else t.size = v;
+    },
+  }),
   eraser: (t) => ({ fields: [{ key: 'size', label: 'Size', type: 'length', value: t.size, min: 0.5, max: 1000 }], set: (k, v) => (t.size = v) }),
   rectangle: (t) => clickSize(t, 'lastRect'),
   ellipse: (t) => clickSize(t, 'lastEllipse'),

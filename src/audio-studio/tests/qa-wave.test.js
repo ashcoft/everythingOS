@@ -126,7 +126,7 @@ describe('Effects > Diagnostics', () => {
     const { Dock } = await import('../src/ui/dock.js');
     const { AudioFile } = await import('../src/model/audio-file.js');
     const { Channel } = await import('../src/audio/channel.js');
-    HTMLCanvasElement.prototype.getContext = () => null;
+    HTMLCanvasElement.prototype.getContext = (type) => (type === '2d' ? fakeContext() : null);
     localStorage.clear();
     const app = new App();
     for (const install of FEATURES) install(app);
@@ -224,7 +224,7 @@ describe('command labels with menu context', () => {
     const L = (id) => contextLabel(id, app.commands.label(id), paths);
     expect(L('file.import')).toBe('Import > File');
     expect(L('file.exportFile')).toBe('Export > File');
-    expect(L('file.exportMarkers')).toBe('Export > Markers');
+    expect(L('file.exportMarkers')).toBe('Export > Selected Markers to CSV');
     expect(L('file.newAudio')).toBe('New > Audio File');
     expect(L('gen.tones')).toBe('Generate > Tones');
     expect(L('theme.dark')).toBe('Theme > Dark');

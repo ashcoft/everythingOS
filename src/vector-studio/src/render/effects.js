@@ -41,12 +41,26 @@ export function registerContentEffect(type, fn, opts = {}) {
   RASTER_EFFECTS.add(type);
 }
 
+/**
+ * How far (document units) the built-in effects read past what they cover:
+ * a shadow drawn on screen comes from artwork its offset away, and blurs and
+ * glows reach three sigma (canvas shadowBlur b is a sigma of b / 2).
+ */
+function builtinReach(e) {
+  const n = (v, d = 0) => (Number.isFinite(v) ? Math.abs(v) : d);
+  if (e.type === 'dropShadow') return Math.hypot(n(e.x), n(e.y)) + n(e.blur) * 1.5;
+  if (e.type === 'blur' || e.type === 'feather') return n(e.radius) * 3;
+  if (e.type === 'outerGlow' || e.type === 'innerGlow') return n(e.blur, 5) * 3;
+  return 0;
+}
+
 /** Device-pixel margin to keep around a layer for these effects (at least `min`, at most `max`). */
 export function effectsMargin(effects, scale, min = 96, max = 1536) {
   let d = min;
   for (const e of effects || []) {
     const f = contentMargins.get(e.type);
-    if (f) d = Math.max(d, (f(e) || 0) * scale + 8);
+    const reach = f ? f(e) || 0 : builtinReach(e);
+    if (reach) d = Math.max(d, reach * scale + 8);
   }
   return Math.min(max, d);
 }
@@ -281,10 +295,11 @@ export function compositeWithEffects(ctx, layer, effects, scale, pool, x = 0, y 
  * shadow cost grows with the area they process.
  */
 export class RegionPool {
-  constructor(limit = 24) {
+  constructor(limit = 24, contextOptions = undefined) {
     this.free = new Map();
     this.count = 0;
     this.limit = limit;
+    this.contextOptions = contextOptions;
   }
 
   acquire(w, h) {
@@ -305,7 +320,7 @@ export class RegionPool {
       c.clearRect(0, 0, W, H);
     } else {
       const canvas = makeCanvas(W, H);
-      layer = { canvas, ctx: canvas.getContext('2d'), key };
+      layer = { canvas, ctx: canvas.getContext('2d', this.contextOptions), key };
     }
     return layer;
   }
@@ -320,6 +335,13 @@ export class RegionPool {
 }
 
 export const regionPool = new RegionPool();
+
+/**
+ * Small layers kept in memory instead of on the GPU: copying a GPU layer
+ * onto the canvas costs a fixed ~50 µs, several times what drawing (and
+ * blurring) a small object and uploading its pixels costs.
+ */
+export const smallRegionPool = new RegionPool(24, { willReadFrequently: true });
 
 /**
  * Integer device-pixel region covering document rect `r` under ctx's

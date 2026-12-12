@@ -3,7 +3,7 @@
  * links are invisible rectangles, as most editors make them; readers show the pointer over them.
  */
 import { PDFDict, PDFName, PDFRef, PDFString } from 'pdf-lib';
-import { annotationForEdit, annotationList, annotationsOf } from './structure.js';
+import { annotationForEdit, annotationKey, annotationList, annotationsOf } from './structure.js';
 
 const name = PDFName.of;
 export const MAX_URL_LENGTH = 2048;
@@ -11,9 +11,17 @@ function requireEditableLink(dict) {
   const flags = dict.lookup(name('F'))?.asNumber?.() || 0;
   if (flags & (64 | 128)) throw new Error('This link is read-only or locked.');
 }
-/** PDF.js names annotations by object number and, when not zero, generation: "12R", "12R1". */
-export const annotationId = (ref) =>
-  ref instanceof PDFRef ? `${ref.objectNumber}R${ref.generationNumber || ''}` : String(ref);
+/**
+ * PDF.js names annotations by object number and, when not zero, generation: "12R", "12R1". A
+ * link written into Annots directly is named by its `position` there, as the editor pairs it
+ * with PDF.js's own ID for it (see directAnnotationIds).
+ */
+export const annotationId = (ref, position) =>
+  ref instanceof PDFRef
+    ? `${ref.objectNumber}R${ref.generationNumber || ''}`
+    : position === undefined
+      ? String(ref)
+      : annotationKey(ref, position);
 
 /** The address schemes a link in a PDF may open. PDF.js allows the same set, plus ftp. */
 const OPEN_PROTOCOLS = ['http:', 'https:', 'ftp:', 'mailto:', 'tel:'];
@@ -40,14 +48,20 @@ export function normalizeUrl(value) {
   // A domain followed by a port also matches URI-scheme syntax ("example.com:"). Treat it
   // as a web host, leaving the URL parser to validate the port and the address itself.
   const hostWithPort = /^(?:[^/:?#\s]+\.[^/:?#\s]+|localhost):\d+(?:[/?#]|$)/i.test(text);
-  // A bare email address is a mail link. Given https, it would read as a sign-in name for
-  // the domain instead ("https://name@example.com/") and open that site.
-  const email = /^[^\s/:?#@]+@[^\s/:?#@]+\.[^\s/:?#@]+$/.test(text);
+  // A bare email address is a mail link, also with a subject or other fields after it. Given
+  // https, it would read as a sign-in name for the domain instead ("https://name@example.com/")
+  // and open that site.
+  const email = /^[^\s/:?#@]+@[^\s/:?#@]+\.[^\s/:?#@]+(?:\?.*)?$/.test(text);
+  // A bare phone number, such as "+1 (555) 123-4567", is a phone link. Phone links leave out
+  // the spaces, which their syntax does not allow.
+  const phone = /^\+?[\d\s()-]+$/.test(text) && (text.match(/\d/g) || []).length >= 3;
   const withScheme = email
     ? `mailto:${text}`
-    : /^[a-z][a-z0-9+.-]*:/i.test(text) && !hostWithPort
-      ? text
-      : `https://${text}`;
+    : phone
+      ? `tel:${text.replace(/\s+/g, '')}`
+      : /^[a-z][a-z0-9+.-]*:/i.test(text) && !hostWithPort
+        ? text
+        : `https://${text}`;
   let url;
   try {
     url = new URL(withScheme);
@@ -56,12 +70,20 @@ export function normalizeUrl(value) {
   }
   if (!['http:', 'https:', 'mailto:', 'tel:'].includes(url.protocol))
     throw new Error('Links can open web pages, email addresses, or phone numbers.');
+  if (url.protocol === 'mailto:' && !url.pathname.trim())
+    throw new Error('Enter the email address to link to.');
+  if (url.protocol === 'tel:' && !/\d/.test(url.pathname))
+    throw new Error('Enter the phone number to link to.');
   if (
     (url.protocol === 'http:' || url.protocol === 'https:') &&
     !url.hostname.includes('.') &&
     url.hostname !== 'localhost' &&
     !url.hostname.startsWith('[') // The URL parser accepts bracketed hosts only for valid IPv6.
   )
+    throw new Error('Enter a valid web address, like example.com/page.');
+  // The URL parser reads a bare number as an IPv4 address ("12" as 0.0.0.12); only an
+  // address typed out in full is meant as one.
+  if (/^[\d.]+$/.test(url.hostname) && !withScheme.toLowerCase().includes(url.hostname))
     throw new Error('Enter a valid web address, like example.com/page.');
   // Encoding Unicode and adding https can expand a short input. Validate the stored value
   // here too, so the dialog can keep it open for correction before add/update normalizes again.
@@ -104,10 +126,10 @@ export function addLink(doc, index, { rect, url, page } = {}) {
 /** Change this page's link destination, preserving its appearance and bounds. */
 export function updateLink(doc, index, id, destination) {
   const annots = annotationsOf(doc.getPage(index));
-  for (const ref of annots?.asArray() ?? []) {
+  for (const [position, ref] of (annots?.asArray() ?? []).entries()) {
     const dict = doc.context.lookup(ref);
     if (
-      annotationId(ref) !== id ||
+      annotationId(ref, position) !== id ||
       !(dict instanceof PDFDict) ||
       dict.lookup(name('Subtype')) !== name('Link')
     )
@@ -128,7 +150,7 @@ export function listLinks(doc, index) {
   const annots = annotationsOf(doc.getPage(index));
   if (!annots) return [];
   const links = [];
-  for (const ref of annots.asArray()) {
+  for (const [position, ref] of annots.asArray().entries()) {
     const dict = doc.context.lookup(ref);
     if (!(dict instanceof PDFDict) || dict.lookup(name('Subtype')) !== name('Link')) continue;
     const action = dict.lookup(name('A'));
@@ -137,7 +159,7 @@ export function listLinks(doc, index) {
         ? action.lookup(name('URI'))
         : null;
     links.push({
-      id: annotationId(ref),
+      id: annotationId(ref, position),
       rect:
         dict
           .lookup(name('Rect'))
@@ -157,7 +179,7 @@ export function removeLink(doc, index, id) {
     const ref = annots.get(i);
     const dict = doc.context.lookup(ref);
     if (
-      annotationId(ref) === id &&
+      annotationId(ref, i) === id &&
       dict instanceof PDFDict &&
       dict.lookup(name('Subtype')) === name('Link')
     ) {

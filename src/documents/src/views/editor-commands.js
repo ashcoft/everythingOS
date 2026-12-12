@@ -1,4 +1,5 @@
 import { el, isComposing } from '../ui/dom.js';
+import { countWords } from '../core/text.js';
 import { openModal } from '../ui/modal.js';
 import { openSymbolPicker } from '../ui/symbols.js';
 import { styleRun } from '../engine/styles.js';
@@ -54,7 +55,8 @@ export function dateFormats(now = new Date(), locale = undefined) {
 /** Document statistics for a text: words, characters with and without spaces, paragraphs. */
 export function documentStatistics(text) {
   const plain = String(text).replace(/[￼]/g, '');
-  const words = plain.trim() ? plain.trim().split(/\s+/u).filter(Boolean).length : 0;
+  // The status bar's and the Word Count dialog's rule (core/text.js), so File > Info agrees with them.
+  const words = countWords(plain);
   const characters = [...plain.replace(/[\n\f\v]/g, '')].length;
   const noSpaces = [...plain.replace(/\s/gu, '')].length;
   const paragraphs = plain.split('\n').filter(p => p.replace(/[\f\v\t ]/g, '').length).length;
@@ -93,10 +95,8 @@ export function createWordCommands({ editor, pkg, error, zoomControl, fitWidth, 
   const commands = {
     growFont(direction, step = null) {
       const engine = ready(); if (!engine) return;
-      const size = engine.model.runCommandFormatting.fontSize;
-      if (size === null || size === undefined) return;
-      const next = step ? size + direction * step : stepFontSize(size, direction);
-      engine.setFontSize(Math.max(1, Math.min(MAX_FONT_SIZE, next)));
+      // Each size in a selection of several steps from its own.
+      engine.stepFontSize(size => Math.max(1, Math.min(MAX_FONT_SIZE, step ? size + direction * step : stepFontSize(size, direction))));
     },
     // Replace goes to its own field once there is something to find; with Find empty it starts there.
     openReplace() { openFind(); queueMicrotask(() => { if (document.querySelector('.canvas-find input[aria-label="Find text"]')?.value) document.querySelector('.canvas-find input[aria-label="Replace with"]')?.focus(); }); },
@@ -232,25 +232,22 @@ export function createWordCommands({ editor, pkg, error, zoomControl, fitWidth, 
       openModal({ title: 'Word Count', onClose: () => queueMicrotask(() => editor()?.focus()), content: el('div.ed-dialog-body', {},
         el('p.field-hint', {}, selected ? 'Statistics for the selected text:' : 'Statistics:'),
         el('table.ed-stats', {}, el('tbody', {},
-          ...(selected ? [] : [row('Pages', engine.layout.pageCount)]),
+          // The printed pages, as in Print Layout, whatever view is showing.
+          ...(selected ? [] : [row('Pages', engine.printedPages().count)]),
           row('Words', stats.words), row('Characters (no spaces)', stats.noSpaces), row('Characters (with spaces)', stats.characters), row('Paragraphs', stats.paragraphs))),
         el('div.modal-actions', {}, el('button.btn.btn-primary', { type: 'button', onclick: e => e.target.closest('.modal-panel')?.querySelector('.modal-head .icon-btn')?.click() }, 'Close'))) });
     },
-    setZoom(value, at) { const engine = editor(); if (!engine) return; zoomControl.set(value, at); engine.focus(); },
+    setZoom(value, at, { focus = true } = {}) { const engine = editor(); if (!engine) return; zoomControl.set(value, at); if (focus) engine.focus(); },
     zoomSetting() { return zoomControl.value; },
     zoomTo(kind) {
       const engine = editor(); if (!engine) return;
-      if (kind === 'width') { zoomControl.set('fit'); fitWidth(); }
-      else {
-        const host = engine.host, widest = Math.max(...engine.layout.pages.map(p => p.width)), tallest = Math.max(...engine.layout.pages.map(p => p.height));
-        const scale = Math.min((host.clientWidth - 48) / widest, (host.clientHeight - 48) / tallest);
-        zoomControl.set(Math.max(0.1, Math.min(2, Math.floor(scale * 100) / 100)));
-      }
+      // Whole page goes on fitting the page as the window changes size, as Fit width does.
+      zoomControl.set(kind === 'width' ? 'fit' : 'page'); fitWidth();
       engine.focus();
     },
     zoomDialog() {
       const engine = editor(); if (!engine) return;
-      const percent = el('input.input', { type: 'number', min: 10, max: 200, step: 1, value: Math.round(engine.zoom * 100), 'aria-label': 'Percent' });
+      const percent = el('input.input', { type: 'number', min: 10, max: 200, step: 1, required: true, value: Math.round(engine.zoom * 100), 'aria-label': 'Percent' });
       let modal;
       const apply = value => { modal.close(); if (value === 'fit' || value === 'page') commands.zoomTo(value === 'fit' ? 'width' : 'page'); else commands.setZoom(value); };
       const preset = (label, value) => el('button.btn.btn-outline', { type: 'button', onclick: () => apply(value) }, label);

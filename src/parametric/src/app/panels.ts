@@ -4,20 +4,23 @@ import type { Vec3 } from '../math/vec';
 import { dot, sub, toLocal } from '../math/vec';
 import {
   defaultName, newChamfer, newCircularPattern, newDraft, newExtrude, newFillet, newHole, newLinearPattern, newLoft,
-  newMirror, newPlane, newRevolve, newShell, newSketch, newSweep, FEATURE_LABELS, featureIcon,
+  newMirror, newPlane, newRevolve, newShell, newSketch, newSweep, FEATURE_LABELS, consumedSketches, featureIcon,
 } from '../model/features';
 import { BASE_PLANE_NAMES } from '../model/planes';
+import { changeFeatureUnits } from '../model/document';
+import { evaluateVariables, variableReferenceChanges } from '../model/expr';
 import type {
-  AxisRef, ChamferFeature, CircularPatternFeature, DraftFeature, EdgeRef, ExtrudeFeature, FaceRef, Feature, FilletFeature,
+  AxisRef, ChamferFeature, CircularPatternFeature, DraftFeature, EdgeRef, ExtrudeDir2, ExtrudeFeature, FaceRef, Feature, FilletFeature,
   HoleFeature, Id, LinearPatternFeature, LoftFeature, MirrorFeature, PatternDir, PlaneFeature, PlaneRef, RevolveFeature,
-  ShellFeature, SketchFeature, SweepFeature,
+  ShellFeature, SketchFeature, SweepFeature, UnitSystem, Variable,
 } from '../model/types';
+import { sketchPoints } from '../sketch/profiles';
 import { h } from '../ui/dom';
 import type { App } from './app';
 import {
-  PropertyPanel, SelectionBox, type SelBoxItem, checkbox, flipButton, numberField, section, selectField,
+  PropertyPanel, SelectionBox, type SelBoxItem, checkbox, flipButton, numberField, section, selectField, settleNumberFields,
 } from './pm';
-import { type SelItem, edgeRef, faceRef } from './selection';
+import { type SelItem, edgeRef, facePlaneRef, faceRef } from './selection';
 
 // ---------- conversions from picks ----------
 
@@ -55,7 +58,7 @@ export const toPlane = (app: App) => (it: SelItem): SelBoxItem | null => {
   if (it.kind === 'face') {
     const f = app.faces[it.index];
     if (f?.type !== 'plane') return null;
-    return { item: it, data: { kind: 'face', face: faceRef(f) } as PlaneRef, label: faceLabel(app, it.index) };
+    return { item: it, data: facePlaneRef(f), label: faceLabel(app, it.index) };
   }
   return null;
 };
@@ -101,36 +104,83 @@ function axisLabel(app: App, ref: AxisRef | null): string {
   if (!ref) return '';
   switch (ref.kind) {
     case 'base': return `${ref.axis.toUpperCase()} axis`;
-    case 'edge': return `Edge (${ref.edge.sig.type})`;
+    case 'edge': return ref.edge.sig.type ? `Edge (${ref.edge.sig.type})` : 'Edge';
     case 'face': return `Face of ${app.store.feature(app.faces.find((f) => f.name === ref.face.name)?.feature ?? '')?.name ?? 'part'}`;
     case 'sketchLine': return `${app.store.feature(ref.sketch)?.name ?? 'Sketch'} line`;
   }
 }
 
-/** Index of a face/edge reference in the current model, for highlighting. */
-function faceItem(app: App, r: FaceRef): SelItem | null {
-  const i = app.faces.findIndex((f) => f.name === r.name);
-  return i >= 0 ? { kind: 'face', index: i, name: r.name } : null;
+/**
+ * A face/edge reference as a pick, for highlighting and for telling a second
+ * pick of it apart. A panel editing a feature opens on the finished part,
+ * where the referenced face or edge may not exist (a fillet removed its edge):
+ * the index (-1 then) is found again by name on each rebuild.
+ */
+function faceItem(app: App, r: FaceRef): SelItem {
+  return { kind: 'face', index: app.faces.findIndex((f) => f.name === r.name), name: r.name };
 }
 
-function edgeItem(app: App, r: EdgeRef): SelItem | null {
-  const i = app.edges.findIndex((e) => e.name === r.name);
-  return i >= 0 ? { kind: 'edge', index: i, name: r.name } : null;
+function edgeItem(app: App, r: EdgeRef): SelItem {
+  return { kind: 'edge', index: app.edges.findIndex((e) => e.name === r.name), name: r.name };
+}
+
+function planeItem(app: App, r: PlaneRef): SelItem {
+  return r.kind === 'face' ? faceItem(app, r.face) : { kind: 'plane', ref: r };
+}
+
+function axisItem(app: App, r: AxisRef): SelItem | null {
+  return r.kind === 'edge' ? edgeItem(app, r.edge) : r.kind === 'face' ? faceItem(app, r.face) : null;
 }
 
 // ---------- base ----------
 
-abstract class FeaturePanel<T extends Feature> extends PropertyPanel {
+export abstract class FeaturePanel<T extends Feature> extends PropertyPanel {
   f: T;
+  private units: UnitSystem;
+  private variables: Variable[];
   constructor(protected app: App, f: T, editing: boolean) {
     super();
     this.f = structuredClone(f);
+    this.units = app.store.doc.units;
+    this.variables = structuredClone(app.store.doc.variables);
     this.editingId = editing ? f.id : null;
     this.icon = featureIcon(f);
   }
 
   get title() {
     return this.editingId ? this.f.name : FEATURE_LABELS[this.f.type];
+  }
+
+  /** The feature as the panel first showed it, to tell whether it was changed. */
+  private initial: string | null = null;
+
+  mount(): HTMLElement {
+    const el = super.mount();
+    this.initial ??= JSON.stringify(this.f);
+    return el;
+  }
+
+  get edited(): boolean {
+    return this.initial !== null && JSON.stringify(this.f) !== this.initial;
+  }
+
+  syncExpressions(): string[] | null {
+    const doc = this.app.store.doc;
+    const references = variableReferenceChanges(this.variables, doc.variables);
+    let unlinked: string[] | null = null;
+    if (doc.units !== this.units || references.size) {
+      const variables = evaluateVariables(this.variables).values;
+      settleNumberFields(this.el, { units: this.units, decimals: doc.decimals, variables: () => variables });
+      unlinked = changeFeatureUnits(this.f, this.units, doc.units, this.variables, doc.variables, references);
+      if (this.initial !== null) {
+        const initial = JSON.parse(this.initial) as T;
+        changeFeatureUnits(initial, this.units, doc.units, this.variables, doc.variables, references);
+        this.initial = JSON.stringify(initial);
+      }
+      this.units = doc.units;
+    }
+    this.variables = structuredClone(doc.variables);
+    return unlinked;
   }
 
   preview(): Feature | null {
@@ -149,8 +199,12 @@ abstract class FeaturePanel<T extends Feature> extends PropertyPanel {
   ok(): boolean {
     const err = this.validate();
     if (err) { this.setMessage('error', err); return false; }
-    if (this.editingId) this.app.replaceFeature(this.f);
-    else this.app.insertFeature(this.f);
+    if (this.editingId) {
+      // The name, suppression and visibility belong to the design tree, which
+      // stays usable (in the flyout) while the panel is open: keep its changes.
+      const cur = this.app.store.feature(this.editingId);
+      this.app.replaceFeature(cur ? { ...this.f, name: cur.name, suppressed: cur.suppressed, hidden: cur.hidden } : this.f);
+    } else this.app.insertFeature(this.f);
     return true;
   }
 
@@ -178,10 +232,14 @@ export class ExtrudePanel extends FeaturePanel<ExtrudeFeature> {
     const endOpts = [{ value: 'blind' as const, label: 'Blind' }, { value: 'throughAll' as const, label: 'Through All' }, { value: 'midPlane' as const, label: 'Mid Plane' }];
     const depth = numberField({ label: 'Depth', icon: 'ruler', value: f.depth, kind: 'length', ctx, min: 1e-6, onChange: (v) => { f.depth = v; this.changed(); } });
     depth.hidden = f.end === 'throughAll';
-    const draftAngle = numberField({ label: 'Draft angle', icon: 'draft', value: f.draft || 3, kind: 'angle', ctx, min: 0, onChange: (v) => { f.draft = v; this.changed(); } });
-    draftAngle.hidden = !Number(f.draft);
+    // A draft linked to an equation ("=Angle") is on too.
+    const hasDraft = String(f.draft).trim().startsWith('=') || Number(f.draft) > 0;
+    // What the angle field shows, which turning the draft on again uses (it went back to 3 under a field showing another angle).
+    let draft = f.draft || 3;
+    const draftAngle = numberField({ label: 'Draft angle', icon: 'draft', value: draft, kind: 'angle', ctx, min: 0, onChange: (v) => { draft = v; f.draft = v; this.changed(); } });
+    draftAngle.hidden = !hasDraft;
     const outward = checkbox('Draft outward', f.draftOutward, (v) => { f.draftOutward = v; this.changed(); });
-    outward.hidden = !Number(f.draft);
+    outward.hidden = !hasDraft;
     const dir1 = section('Direction 1', [
       h('div', { class: 'row' }, flipButton('Reverse direction', f.flip, (v) => { f.flip = v; this.changed(); }), h('div', { class: 'grow' },
         selectField('End condition', f.end, endOpts, (v) => {
@@ -191,21 +249,28 @@ export class ExtrudePanel extends FeaturePanel<ExtrudeFeature> {
           this.changed();
         }))),
       depth,
-      checkbox('Draft', !!Number(f.draft), (v) => {
-        f.draft = v ? 3 : 0;
+      checkbox('Draft', hasDraft, (v) => {
+        f.draft = v ? draft : 0;
         draftAngle.hidden = !v;
         outward.hidden = !v;
         this.changed();
       }),
       draftAngle, outward,
     ]);
-    const d2depth = numberField({ label: 'Depth', icon: 'ruler', value: f.dir2?.depth ?? f.depth, kind: 'length', ctx, min: 1e-6, onChange: (v) => { if (f.dir2) { f.dir2.depth = v; this.changed(); } } });
+    // The controls show and edit this one, so turning Direction 2 on uses what
+    // they show (a new one made then took the depth typed for Direction 1
+    // since, and Blind after Through All was picked, under controls showing otherwise).
+    const dir2: ExtrudeDir2 = f.dir2 ?? { end: 'blind', depth: f.depth };
+    const d2depth = numberField({ label: 'Depth', icon: 'ruler', value: dir2.depth, kind: 'length', ctx, min: 1e-6, onChange: (v) => { dir2.depth = v; if (f.dir2) this.changed(); } });
+    d2depth.hidden = dir2.end === 'throughAll';
     const dir2sec = section('Direction 2', [
-      selectField('End condition', f.dir2?.end ?? 'blind', [{ value: 'blind' as const, label: 'Blind' }, { value: 'throughAll' as const, label: 'Through All' }], (v) => {
-        if (f.dir2) { f.dir2.end = v; d2depth.hidden = v === 'throughAll'; this.changed(); }
+      selectField('End condition', dir2.end, [{ value: 'blind' as const, label: 'Blind' }, { value: 'throughAll' as const, label: 'Through All' }], (v) => {
+        dir2.end = v;
+        d2depth.hidden = v === 'throughAll';
+        if (f.dir2) this.changed();
       }),
       d2depth,
-    ], { collapsed: !f.dir2, checkbox: { checked: !!f.dir2, onChange: (v) => { f.dir2 = v ? { end: 'blind', depth: f.depth } : null; this.changed(); } } });
+    ], { collapsed: !f.dir2, checkbox: { checked: !!f.dir2, onChange: (v) => { f.dir2 = v ? dir2 : null; this.changed(); } } });
     dir2sec.hidden = f.end === 'midPlane';
     return [section('Profile', [sketch.el]), dir1, dir2sec];
   }
@@ -223,8 +288,8 @@ export class RevolvePanel extends FeaturePanel<RevolveFeature> {
     const ctx = this.ctx();
     const sketch = this.sketchBox('Profile sketch', () => f.sketch, (id) => { f.sketch = id ?? ''; });
     const axis = new SelectionBox(this, 'Axis of revolution', { edge: true, face: true }, toAxis(this.app), (items) => { f.axis = (items[0]?.data as AxisRef) ?? null; this.changed(); }, { single: true, placeholder: 'Uses the sketch centerline (or pick an edge)', icon: 'axis' });
-    if (f.axis) axis.setItems([{ item: null, data: f.axis, label: axisLabel(this.app, f.axis) }]);
-    const angle = numberField({ label: 'Angle', icon: 'revolve', value: f.angle, kind: 'angle', ctx, min: 1e-6, onChange: (v) => { f.angle = v; this.changed(); } });
+    if (f.axis) axis.setItems([{ item: axisItem(this.app, f.axis), data: f.axis, label: axisLabel(this.app, f.axis) }]);
+    const angle = numberField({ label: 'Angle', icon: 'revolve', value: f.angle, kind: 'angle', ctx, min: 1e-6, max: 360, onChange: (v) => { f.angle = v; this.changed(); } });
     return [
       section('Profile', [sketch.el]),
       section('Axis', [axis.el]),
@@ -250,7 +315,7 @@ function edgeFaceBox(panel: PropertyPanel, app: App, label: string, f: { edges: 
     onChange();
   }, { placeholder: 'Select edges or faces', icon: 'fillet' });
   box.setItems([
-    ...f.edges.map((e) => ({ item: edgeItem(app, e), data: e, label: `Edge (${e.sig.type})` })),
+    ...f.edges.map((e) => ({ item: edgeItem(app, e), data: e, label: e.sig.type ? `Edge (${e.sig.type})` : 'Edge' })),
     ...f.faces.map((r) => ({ item: faceItem(app, r), data: r, label: 'Face' })),
   ]);
   return box;
@@ -327,7 +392,7 @@ export class DraftPanel extends FeaturePanel<DraftFeature> {
   render(): HTMLElement[] {
     const f = this.f;
     const neutral = new SelectionBox(this, 'Neutral plane', { plane: true, planarOnly: true }, toPlane(this.app), (items) => { f.neutral = (items[0]?.data as PlaneRef) ?? null; this.changed(); }, { single: true, icon: 'plane' });
-    if (f.neutral) neutral.setItems([{ item: null, data: f.neutral, label: planeLabel(this.app, f.neutral) }]);
+    if (f.neutral) neutral.setItems([{ item: planeItem(this.app, f.neutral), data: f.neutral, label: planeLabel(this.app, f.neutral) }]);
     const faces = new SelectionBox(this, 'Faces to draft', { face: true }, toFace(this.app), (items) => { f.faces = items.map((i) => i.data as FaceRef); this.changed(); }, { icon: 'draft' });
     faces.setItems(f.faces.map((r) => ({ item: faceItem(this.app, r), data: r, label: 'Face' })));
     return [section('Draft', [
@@ -348,6 +413,16 @@ export class DraftPanel extends FeaturePanel<DraftFeature> {
 }
 
 // ---------- hole ----------
+
+/**
+ * A positions sketch with the number of holes it places: its points that are
+ * not construction or curve ends, as the hole is built (every point or every
+ * entity was counted, so a dimensioned sketch claimed holes it did not make).
+ */
+function holeCount(sk: SketchFeature): string {
+  const n = sketchPoints(sk.entities).length;
+  return `${sk.name} (${n} ${n === 1 ? 'hole' : 'holes'})`;
+}
 
 export class HolePanel extends FeaturePanel<HoleFeature> {
   /** Sketch created by this panel to hold hole positions. */
@@ -378,8 +453,10 @@ export class HolePanel extends FeaturePanel<HoleFeature> {
     };
     sync();
     const positions = new SelectionBox(this, 'Positions', { face: true, planarOnly: true, feature: true }, (it) => this.pickPosition(it), () => this.changed(), { placeholder: 'Click a planar face to place a hole', icon: 'point', single: true });
-    const sk = f.sketch ? this.app.store.feature<SketchFeature>(f.sketch) : null;
-    if (sk) positions.setItems([{ item: null, data: sk.id, label: `${sk.name} (${sk.entities.filter((e) => e.t === 'point').length} points)` }]);
+    // A damaged or hand-edited file can point the hole at a feature that is not a sketch.
+    const ref = f.sketch ? this.app.store.feature(f.sketch) : null;
+    const sk = ref?.type === 'sketch' ? ref : null;
+    if (sk) positions.setItems([{ item: null, data: sk.id, label: holeCount(sk) }]);
     return [
       section('Hole Type', [
         selectField('Type', f.kind, kinds, (v) => { f.kind = v; sync(); this.changed(); }, 'hole'),
@@ -402,7 +479,7 @@ export class HolePanel extends FeaturePanel<HoleFeature> {
       const sk = this.app.store.feature(it.id);
       if (sk?.type !== 'sketch') return null;
       f.sketch = sk.id;
-      return { item: it, data: sk.id, label: sk.name };
+      return { item: it, data: sk.id, label: holeCount(sk) };
     }
     if (it.kind !== 'face') return null;
     const face = this.app.faces[it.index];
@@ -414,7 +491,7 @@ export class HolePanel extends FeaturePanel<HoleFeature> {
     if (!f.sketch || !this.createdSketch) {
       const id = app.store.nextId('s');
       const name = defaultName(app.store.doc, 'sketch');
-      const sk = newSketch(id, name, { kind: 'face', face: faceRef(face) });
+      const sk = newSketch(id, name, facePlaneRef(face));
       sk.frame = frame;
       sk.entities.push({ id: 'p1', t: 'point', x: local[0], y: local[1] });
       app.insertFeature(sk);
@@ -433,7 +510,7 @@ export class HolePanel extends FeaturePanel<HoleFeature> {
     }
     const sk = app.store.feature<SketchFeature>(f.sketch)!;
     void dot; void sub;
-    return { item: null, data: sk.id, label: `${sk.name} (${sk.entities.length} points)` };
+    return { item: null, data: sk.id, label: holeCount(sk) };
   }
 
   cancel() {
@@ -463,7 +540,7 @@ function seedBox(panel: PropertyPanel, app: App, ids: Id[], onChange: (ids: Id[]
 function directionSection(panel: FeaturePanel<Feature>, app: App, title: string, d: PatternDir, onChange: () => void, extra?: { checkbox: { checked: boolean; onChange: (v: boolean) => void } }): HTMLElement {
   const ctx = app.unitContext();
   const dir = new SelectionBox(panel, 'Direction', { edge: true, face: true, plane: true }, toAxis(app), (items) => { d.ref = (items[0]?.data as AxisRef) ?? null; onChange(); }, { single: true, placeholder: 'Select an edge, face or plane', icon: 'axis' });
-  if (d.ref) dir.setItems([{ item: null, data: d.ref, label: axisLabel(app, d.ref) }]);
+  if (d.ref) dir.setItems([{ item: axisItem(app, d.ref), data: d.ref, label: axisLabel(app, d.ref) }]);
   return section(title, [
     h('div', { class: 'row' }, flipButton('Reverse direction', d.flip, (v) => { d.flip = v; onChange(); }), h('div', { class: 'grow' }, dir.el)),
     numberField({ label: 'Spacing', icon: 'ruler', value: d.spacing, kind: 'length', ctx, onChange: (v) => { d.spacing = v; onChange(); } }),
@@ -485,6 +562,7 @@ export class LinearPatternPanel extends FeaturePanel<LinearPatternFeature> {
 
   protected validate() {
     if (!this.f.dir1.ref) return 'Select a direction';
+    if (this.f.dir2 && !this.f.dir2.ref) return 'Select a direction for Direction 2, or turn Direction 2 off';
     return this.f.seeds.length ? null : 'Select features to pattern';
   }
 
@@ -498,7 +576,7 @@ export class CircularPatternPanel extends FeaturePanel<CircularPatternFeature> {
     const f = this.f;
     const ctx = this.ctx();
     const axis = new SelectionBox(this, 'Pattern axis', { edge: true, face: true, plane: true }, toAxis(this.app), (items) => { f.axis = (items[0]?.data as AxisRef) ?? null; this.changed(); }, { single: true, placeholder: 'Select a circular edge, cylindrical face or axis', icon: 'axis' });
-    if (f.axis) axis.setItems([{ item: null, data: f.axis, label: axisLabel(this.app, f.axis) }]);
+    if (f.axis) axis.setItems([{ item: axisItem(this.app, f.axis), data: f.axis, label: axisLabel(this.app, f.axis) }]);
     const seeds = seedBox(this, this.app, f.seeds, (ids) => { f.seeds = ids; this.changed(); });
     return [
       section('Parameters', [
@@ -525,7 +603,7 @@ export class MirrorPanel extends FeaturePanel<MirrorFeature> {
   render(): HTMLElement[] {
     const f = this.f;
     const plane = new SelectionBox(this, 'Mirror plane', { plane: true, planarOnly: true }, toPlane(this.app), (items) => { f.plane = (items[0]?.data as PlaneRef) ?? null; this.changed(); }, { single: true, icon: 'plane' });
-    if (f.plane) plane.setItems([{ item: null, data: f.plane, label: planeLabel(this.app, f.plane) }]);
+    if (f.plane) plane.setItems([{ item: planeItem(this.app, f.plane), data: f.plane, label: planeLabel(this.app, f.plane) }]);
     const seeds = seedBox(this, this.app, f.seeds, (ids) => { f.seeds = ids; this.changed(); }, 'Features to mirror');
     return [section('Mirror Face/Plane', [plane.el]), section('Features to Mirror', [seeds.el, h('p', { class: 'field-label' }, 'Leave empty to mirror the whole body.')])];
   }
@@ -545,7 +623,7 @@ export class PlanePanel extends FeaturePanel<PlaneFeature> {
   render(): HTMLElement[] {
     const f = this.f;
     const ref = new SelectionBox(this, 'First reference', { plane: true, planarOnly: true }, toPlane(this.app), (items) => { f.ref = (items[0]?.data as PlaneRef) ?? null; this.changed(); }, { single: true, icon: 'plane' });
-    if (f.ref) ref.setItems([{ item: null, data: f.ref, label: planeLabel(this.app, f.ref) }]);
+    if (f.ref) ref.setItems([{ item: planeItem(this.app, f.ref), data: f.ref, label: planeLabel(this.app, f.ref) }]);
     return [section('First Reference', [
       ref.el,
       numberField({ label: 'Offset distance', icon: 'ruler', value: f.offset, kind: 'length', ctx: this.ctx(), onChange: (v) => { f.offset = v; this.changed(); } }),
@@ -602,6 +680,9 @@ export class SweepPanel extends FeaturePanel<SweepFeature> {
 
 // ---------- factory ----------
 
+/** Panels of feature types defined in other modules (sheet metal), which register them here. */
+export const featurePanelFactories: ((app: App, f: Feature, editing: boolean) => PropertyPanel | null)[] = [];
+
 export function panelFor(app: App, f: Feature, editing: boolean): PropertyPanel | null {
   switch (f.type) {
     case 'extrude': return new ExtrudePanel(app, f, editing);
@@ -617,7 +698,9 @@ export function panelFor(app: App, f: Feature, editing: boolean): PropertyPanel 
     case 'loft': return new LoftPanel(app, f, editing);
     case 'sweep': return new SweepPanel(app, f, editing);
     case 'draft': return new DraftPanel(app, f, editing);
-    default: return null;
+    default:
+      for (const make of featurePanelFactories) { const p = make(app, f, editing); if (p) return p; }
+      return null;
   }
 }
 
@@ -625,12 +708,15 @@ export function panelFor(app: App, f: Feature, editing: boolean): PropertyPanel 
 export function startFeature(app: App, type: Feature['type'], opts: { cut?: boolean } = {}): PropertyPanel | null {
   const doc = app.store.doc;
   const id = app.store.nextId('f');
+  // Defaults are at least 1 mm (2 mm for a hole), not one display unit: an
+  // inch part got a 1 in fillet and a 2 in hole, a metre part 1 m.
   const size = app.typicalSize();
   const sel = app.selection.items;
   const selSketch = (() => {
     for (const it of sel) if (it.kind === 'feature' && app.store.feature(it.id)?.type === 'sketch') return it.id;
     // Default to the most recent unconsumed sketch.
-    const used = new Set(doc.features.flatMap((f) => (f.type === 'extrude' || f.type === 'revolve' || f.type === 'hole' ? [f.sketch] : f.type === 'loft' ? f.profiles : f.type === 'sweep' ? [f.profile, f.path] : [])));
+    // (Surface features, base flanges and sketched bends consume their sketches too.)
+    const used = new Set(doc.features.flatMap((f) => consumedSketches(f)));
     const built = doc.features.slice(0, app.store.builtCount);
     for (let i = built.length - 1; i >= 0; i--) if (built[i].type === 'sketch' && !used.has(built[i].id)) return built[i].id;
     return null;
@@ -648,10 +734,10 @@ export function startFeature(app: App, type: Feature['type'], opts: { cut?: bool
       break;
     }
     case 'revolve': f = newRevolve(id, name, selSketch ?? '', !!opts.cut); break;
-    case 'fillet': { const x = newFillet(id, name, Math.max(size / 10, app.store.unitScale)); x.edges = edges; x.faces = faces; f = x; break; }
-    case 'chamfer': { const x = newChamfer(id, name, Math.max(size / 10, app.store.unitScale)); x.edges = edges; x.faces = faces; f = x; break; }
-    case 'shell': { const x = newShell(id, name, Math.max(size / 20, app.store.unitScale)); x.faces = faces; f = x; break; }
-    case 'hole': f = newHole(id, name, '', Math.max(size / 5, app.store.unitScale * 2)); break;
+    case 'fillet': { const x = newFillet(id, name, Math.max(size / 10, 1)); x.edges = edges; x.faces = faces; f = x; break; }
+    case 'chamfer': { const x = newChamfer(id, name, Math.max(size / 10, 1)); x.edges = edges; x.faces = faces; f = x; break; }
+    case 'shell': { const x = newShell(id, name, shellThickness(app, Math.max(size / 20, 1))); x.faces = faces; f = x; break; }
+    case 'hole': f = newHole(id, name, '', Math.max(size / 5, 2)); break;
     case 'linearPattern': {
       const x = newLinearPattern(id, name, seeds, size);
       const e = app.selection.ofKind('edge')[0];
@@ -673,6 +759,22 @@ export function startFeature(app: App, type: Feature['type'], opts: { cut?: bool
   return panelFor(app, f, false);
 }
 
+/**
+ * A default shell thickness below the radius of every fillet built so far:
+ * a wall as thick as a fillet's radius cannot be offset (the default fillet
+ * and shell sizes are equal on small parts).
+ */
+function shellThickness(app: App, size: number): number {
+  let t = size;
+  for (const f of app.store.doc.features.slice(0, app.store.builtCount)) {
+    if (f.type !== 'fillet' || f.suppressed) continue;
+    let r: number;
+    try { r = app.store.evalParam(f.radius, 'length'); } catch { continue; }
+    if (r > 0 && r <= t) t = r / 2;
+  }
+  return t;
+}
+
 /** Whether a new cut should be flipped so that it goes into the material. */
 function cutFlip(app: App, sketchId: Id | null): boolean {
   if (!sketchId || !app.bbox) return false;
@@ -683,3 +785,6 @@ function cutFlip(app: App, sketchId: Id | null): boolean {
   // Cuts go against the normal by default; flip when the material is in front.
   return dot(sub(c, fr.o), fr.n) > 1e-6;
 }
+
+// For the surface feature panels (surface-panels.ts).
+export { axisItem, axisLabel, edgeItem, faceItem, isSketch, planeItem, planeLabel };

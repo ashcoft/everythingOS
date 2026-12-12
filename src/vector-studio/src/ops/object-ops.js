@@ -9,6 +9,7 @@ import { createGroup, createCompound, createPath } from '../model/nodes.js';
 import { nodeBounds, selectionBounds, transformNodes, visualBounds } from '../model/geometry.js';
 import { reverseAnchors, signedArea } from '../model/bezier.js';
 import { translate } from '../lib/matrix.js';
+import { duplicateNodes } from './layer-ops.js';
 
 /** Selected ids grouped by parent, each list back-to-front. */
 function byParent(doc, ids) {
@@ -164,11 +165,25 @@ function deleteAnchors(doc, path, indices) {
   });
 }
 
+/**
+ * Selected objects for commands that build or move containers: a subpath of
+ * a compound path (Direct Selection) stands for its compound path, since
+ * only paths can go inside one. Back to front, without repeats.
+ */
+function wholeObjects(doc, ids) {
+  const out = new Set();
+  for (const id of ids) {
+    let n = doc.get(id);
+    while (n && doc.get(n.parent)?.type === 'compound') n = doc.get(n.parent);
+    if (n) out.add(n.id);
+  }
+  return doc.sortByPaintOrder(out);
+}
+
 export function group(editor) {
   const { doc } = editor;
-  const ids = editor.topSelection();
+  const ids = wholeObjects(doc, editor.topSelection());
   if (!ids.length) return;
-  let gid;
   doc.transact('Group', () => {
     // The group goes where the topmost selected object was.
     const top = doc.get(ids[ids.length - 1]);
@@ -176,10 +191,10 @@ export function group(editor) {
     const index = parent.children.indexOf(top.id) + 1;
     const g = createGroup([]);
     doc.insert(g, parent.id, index);
-    gid = g.id;
     for (const id of ids) doc.move(id, g.id);
+    // Selected inside the transaction so Redo selects the group again.
+    editor.select([g.id]);
   });
-  editor.select([gid]);
 }
 
 export function ungroup(editor) {
@@ -200,8 +215,10 @@ export function ungroup(editor) {
       }
       doc.remove(id);
     }
+    // Hidden or locked contents come out of the group but stay unselected.
+    const pickable = (id) => !doc.get(id).hidden && !doc.get(id).locked;
+    editor.select([...released.filter(pickable), ...editor.topSelection().filter((id) => doc.has(id))]);
   });
-  editor.select([...released, ...editor.topSelection().filter((id) => doc.has(id))]);
 }
 
 /** Arrange within each parent: 'front' | 'forward' | 'backward' | 'back'. */
@@ -211,9 +228,12 @@ export function arrange(editor, how) {
   if (!ids.length) return;
   const labels = { front: 'Bring to Front', forward: 'Bring Forward', backward: 'Send Backward', back: 'Send to Back' };
   doc.transact(labels[how], () => {
-    for (const [parentId, list] of byParent(doc, ids)) {
+    for (let [parentId, list] of byParent(doc, ids)) {
       const parent = doc.get(parentId);
-      const children = parent.children.slice();
+      // In a clip group the clipping path (the last child) stays last, so it keeps clipping.
+      const mask = parent.clip && parent.children.length ? parent.children[parent.children.length - 1] : null;
+      const children = mask ? parent.children.slice(0, -1) : parent.children.slice();
+      if (mask) list = list.filter((id) => id !== mask);
       const sel = new Set(list);
       let next;
       if (how === 'front') next = [...children.filter((c) => !sel.has(c)), ...list];
@@ -230,7 +250,9 @@ export function arrange(editor, how) {
           if (sel.has(next[i]) && !sel.has(next[i - 1])) [next[i], next[i - 1]] = [next[i - 1], next[i]];
         }
       }
-      doc.update(parentId, { children: next });
+      if (mask) children.push(mask), next.push(mask);
+      // Already in place (Bring to Front on the frontmost object): no undo step, document stays saved.
+      if (next.some((c, i) => c !== children[i])) doc.update(parentId, { children: next });
     }
   });
 }
@@ -238,7 +260,15 @@ export function arrange(editor, how) {
 /** Move the selection to another layer (Object > Arrange > Send to Current Layer). */
 export function sendToLayer(editor, layerId) {
   const { doc } = editor;
-  const ids = editor.topSelection();
+  if (doc.isLocked(layerId) || doc.isHidden(layerId))
+    throw new UserError(
+      'The current layer is locked or hidden: unlock and show it, or pick another layer.',
+    );
+  // Objects already on the layer keep their place in its stacking order.
+  const ids = wholeObjects(doc, editor.topSelection()).filter(
+    (id) => doc.get(id)?.parent !== layerId,
+  );
+  if (!ids.length) return;
   doc.transact('Send to Current Layer', () => {
     for (const id of ids) doc.move(id, layerId);
   });
@@ -248,11 +278,42 @@ export function lockSelection(editor) {
   const { doc } = editor;
   const ids = editor.topSelection();
   if (!ids.length) return;
-  doc.transact('Lock', () => ids.forEach((id) => doc.update(id, { locked: true })));
-  editor.clearSelection();
+  doc.transact('Lock', () => {
+    ids.forEach((id) => doc.update(id, { locked: true }));
+    editor.clearSelection();
+  });
 }
 
 /** Unlock everything below the layer level and select what was unlocked. */
+const concealed = new WeakMap();
+
+/**
+ * Whether Unlock All and Show All would find anything: a locked object
+ * outside locked layers, a hidden object outside hidden layers. Worked out
+ * once per document state (menus ask on every open).
+ */
+export function concealedState(doc) {
+  const c = concealed.get(doc);
+  if (c && c.version === doc.nodes.version) return c;
+  const out = { version: doc.nodes.version, locked: false, hidden: false };
+  const visit = (id, lockedLayer, hiddenLayer) => {
+    const n = doc.get(id);
+    if (!n || (out.locked && out.hidden)) return;
+    if (n.type === 'layer') {
+      lockedLayer ||= Boolean(n.locked);
+      hiddenLayer ||= Boolean(n.hidden);
+      if (lockedLayer && hiddenLayer) return;
+    } else {
+      if (n.locked && !lockedLayer) out.locked = true;
+      if (n.hidden && !hiddenLayer) out.hidden = true;
+    }
+    if (n.children) for (const k of n.children) visit(k, lockedLayer, hiddenLayer);
+  };
+  for (const id of doc.root.children) visit(id, false, false);
+  concealed.set(doc, out);
+  return out;
+}
+
 export function unlockAll(editor) {
   const { doc } = editor;
   const out = [];
@@ -265,13 +326,16 @@ export function unlockAll(editor) {
       }
       return true;
     });
+    // What is still hidden is unlocked but not selected.
+    editor.select(out.filter((id) => !doc.isHidden(id)));
   });
-  editor.select(out);
 }
 
 /**
- * Lock Others / Hide Others: everything on unlocked, visible layers that is
- * not part of the selection (top-level objects only).
+ * Lock Others / Hide Others: everything on unlocked, visible layers and
+ * sublayers that is not part of the selection (top-level objects only;
+ * sublayers themselves stay as they are, so Unlock All and Show All bring
+ * their contents back).
  */
 export function lockOrHideOthers(editor, key) {
   const { doc } = editor;
@@ -281,11 +345,16 @@ export function lockOrHideOthers(editor, key) {
   for (const id of sel) for (const a of doc.ancestors(id)) holders.add(a.id);
   const keep = (id) => sel.has(id) || holders.has(id);
   const targets = [];
-  for (const lid of doc.root.children) {
+  const visit = (lid) => {
     const layer = doc.get(lid);
-    if (!layer || layer.locked || layer.hidden) continue;
-    for (const id of layer.children) if (!keep(id) && !doc.get(id)[key]) targets.push(id);
-  }
+    if (!layer || layer.locked || layer.hidden) return;
+    for (const id of layer.children) {
+      const n = doc.get(id);
+      if (n?.type === 'layer') visit(id);
+      else if (n && !keep(id) && !n[key]) targets.push(id);
+    }
+  };
+  for (const lid of doc.root.children) visit(lid);
   if (!targets.length) return;
   doc.transact(key === 'locked' ? 'Lock Others' : 'Hide Others', () => targets.forEach((id) => doc.update(id, { [key]: true })));
 }
@@ -294,8 +363,10 @@ export function hideSelection(editor) {
   const { doc } = editor;
   const ids = editor.topSelection();
   if (!ids.length) return;
-  doc.transact('Hide', () => ids.forEach((id) => doc.update(id, { hidden: true })));
-  editor.clearSelection();
+  doc.transact('Hide', () => {
+    ids.forEach((id) => doc.update(id, { hidden: true }));
+    editor.clearSelection();
+  });
 }
 
 export function showAll(editor) {
@@ -310,30 +381,29 @@ export function showAll(editor) {
       }
       return true;
     });
+    // What is still locked is shown but not selected.
+    editor.select(out.filter((id) => !doc.isLocked(id)));
   });
-  editor.select(out);
 }
 
 /** Make Clipping Mask: the topmost selected object clips the others. */
 export function makeClipMask(editor) {
   const { doc } = editor;
-  const ids = editor.topSelection();
+  const ids = wholeObjects(doc, editor.topSelection());
   if (ids.length < 2) throw new UserError('Select at least two objects: the topmost one becomes the clipping path.');
   const mask = doc.get(ids[ids.length - 1]);
   if (!['path', 'compound', 'text', 'group'].includes(mask.type)) throw new UserError('The clipping path must be a path, compound path, group or text.');
-  let gid;
   doc.transact('Make Clipping Mask', () => {
     const top = doc.get(ids[ids.length - 1]);
     const parent = doc.get(top.parent);
     const index = parent.children.indexOf(top.id) + 1;
     const g = createGroup([], { clip: true });
     doc.insert(g, parent.id, index);
-    gid = g.id;
     for (const id of ids) doc.move(id, g.id);
     // The clipping path loses its paint: it only defines the clip.
     if (mask.type === 'path' || mask.type === 'compound') doc.update(mask.id, { fill: null, stroke: null });
+    editor.select([g.id]);
   });
-  editor.select([gid]);
 }
 
 export function releaseClipMask(editor) {
@@ -345,49 +415,129 @@ export function releaseClipMask(editor) {
   });
   const groups = [...new Set(ids.filter(Boolean))];
   if (!groups.length) return;
+  // One undo step: the Ungroup transaction joins this one.
   doc.transact('Release Clipping Mask', () => {
     for (const id of groups) doc.update(id, { clip: false });
+    editor.select(groups);
+    ungroup(editor);
   });
-  editor.select(groups);
-  ungroup(editor);
 }
 
-/** Make Compound Path from the selected paths (and paths inside selected groups). */
+/**
+ * Make Compound Path from the selected paths (and paths inside selected
+ * groups). The clipping path of a clipping group is not made a subpath (its
+ * area never shows); a clipping group left with nothing to clip goes away.
+ */
 export function makeCompound(editor) {
   const { doc } = editor;
   const paths = [];
+  const clipGroups = [];
   const collect = (n) => {
     if (!n) return;
     if (n.type === 'path') paths.push(n);
     else if (n.type === 'compound') for (const c of n.children) paths.push(doc.get(c));
-    else if (n.type === 'group') for (const c of n.children) collect(doc.get(c));
+    else if (n.type === 'group' && n.clip && n.children.length) {
+      clipGroups.push(n.id);
+      for (const c of n.children.slice(0, -1)) collect(doc.get(c));
+    } else if (n.type === 'group') for (const c of n.children) collect(doc.get(c));
   };
-  for (const id of editor.topSelection()) collect(doc.get(id));
+  const sel = wholeObjects(doc, editor.topSelection());
+  for (const id of sel) collect(doc.get(id));
   if (paths.length < 1) return;
-  const topPaint = doc.get(editor.topSelection()[editor.topSelection().length - 1]);
-  let cid;
+  const topPaint = doc.get(sel[sel.length - 1]);
   doc.transact('Make Compound Path', () => {
     const style = { ...pickPaint(paths[0]) };
     if (topPaint && (topPaint.type === 'path' || topPaint.type === 'compound')) Object.assign(style, pickPaint(topPaint));
-    const top = doc.get(editor.topSelection()[editor.topSelection().length - 1]);
+    const top = doc.get(sel[sel.length - 1]);
     const parent = doc.get(top.parent);
     const index = parent.children.indexOf(top.id) + 1;
     const c = createCompound([], style, { fillRule: 'nonzero' });
     doc.insert(c, parent.id, index);
-    cid = c.id;
     // Compound paths reverse inner subpaths so holes appear under the non-zero rule.
     const outerSign = Math.sign(signedArea(paths.reduce((a, b) => (Math.abs(signedArea(b.anchors)) > Math.abs(signedArea(a.anchors)) ? b : a)).anchors)) || 1;
-    for (const p of paths) {
+    const bounds = paths.map((p) => nodeBounds(doc, p));
+    const containedByOther = containedFlags(bounds);
+    paths.forEach((p, i) => {
       const cur = doc.get(p.id);
       const area = signedArea(cur.anchors);
-      const containedByOther = paths.some((o) => o.id !== p.id && contains(nodeBounds(doc, o), nodeBounds(doc, cur)));
-      if (containedByOther && Math.sign(area) === outerSign) doc.update(p.id, { anchors: reverseAnchors(cur.anchors) });
+      if (containedByOther[i] && Math.sign(area) === outerSign)
+        doc.update(p.id, { anchors: reverseAnchors(cur.anchors) });
       doc.move(p.id, c.id);
       doc.update(p.id, { shape: undefined });
+    });
+    // Groups (nested ones too) and compound paths the paths came from go once emptied.
+    removeEmptyContainers(doc, new Set(paths.map((p) => p.parent)), editor.isolation);
+    for (const id of clipGroups.reverse()) {
+      const g = doc.get(id);
+      if (!g || g.children.length !== 1 || id === editor.isolation) continue;
+      const up = g.parent;
+      doc.remove(id);
+      removeEmptyContainers(doc, [up], editor.isolation);
     }
-    for (const id of editor.topSelection()) if (doc.has(id) && doc.get(id).type !== 'path' && doc.get(id).children?.length === 0) doc.remove(id);
+    editor.select([c.id]);
   });
-  editor.select([cid]);
+}
+
+/**
+ * For each box, whether another box contains it. A box that contains b
+ * covers b's center, so each box is compared only with the boxes listed in
+ * the grid cell holding its center (instead of with every other box).
+ */
+export function containedFlags(bounds) {
+  const n = bounds.length;
+  const flags = new Array(n).fill(false);
+  const all = unionBounds(bounds);
+  if (!all) return flags;
+  const side = Math.max(1, Math.ceil(Math.sqrt(n)));
+  const cw = all.w / side || 1;
+  const ch = all.h / side || 1;
+  const col = (x) => Math.max(0, Math.min(side - 1, Math.floor((x - all.x) / cw)));
+  const row = (y) => Math.max(0, Math.min(side - 1, Math.floor((y - all.y) / ch)));
+  const cells = new Map();
+  // Boxes spanning many cells are compared with every box instead (no grid blow-up for nested outlines).
+  const big = [];
+  bounds.forEach((b, j) => {
+    if (!b) return;
+    // (Widened by the containment tolerance, so a box touching a cell edge is listed there.)
+    const r0 = row(b.y - 1e-6);
+    const r1 = row(b.y + b.h + 1e-6);
+    const c0 = col(b.x - 1e-6);
+    const c1 = col(b.x + b.w + 1e-6);
+    if ((r1 - r0 + 1) * (c1 - c0 + 1) > 16) {
+      big.push(j);
+      return;
+    }
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const k = r * side + c;
+        const list = cells.get(k);
+        if (list) list.push(j);
+        else cells.set(k, [j]);
+      }
+    }
+  });
+  bounds.forEach((b, i) => {
+    if (!b) return;
+    const list = cells.get(row(b.y + b.h / 2) * side + col(b.x + b.w / 2)) || [];
+    const inside = (j) => j !== i && contains(bounds[j], b);
+    flags[i] = list.some(inside) || big.some(inside);
+  });
+  return flags;
+}
+
+function unionBounds(list) {
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const b of list) {
+    if (!b || !Number.isFinite(b.x + b.y + b.w + b.h)) continue;
+    x0 = Math.min(x0, b.x);
+    y0 = Math.min(y0, b.y);
+    x1 = Math.max(x1, b.x + b.w);
+    y1 = Math.max(y1, b.y + b.h);
+  }
+  return x0 <= x1 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : null;
 }
 
 function contains(a, b) {
@@ -418,8 +568,9 @@ export function releaseCompound(editor) {
       }
       doc.remove(id);
     }
+    // Hidden or locked subpaths come out but stay unselected.
+    editor.select(out.filter((k) => !doc.get(k).hidden && !doc.get(k).locked));
   });
-  editor.select(out);
 }
 
 /**
@@ -502,7 +653,7 @@ export function average(editor, axis = 'both') {
         if (!sel.has(i)) return a;
         const dx = axis === 'v' ? 0 : ax - a.x;
         const dy = axis === 'h' ? 0 : ay - a.y;
-        return { x: a.x + dx, y: a.y + dy, ix: a.ix + dx, iy: a.iy + dy, ox: a.ox + dx, oy: a.oy + dy };
+        return { ...a, x: a.x + dx, y: a.y + dy, ix: a.ix + dx, iy: a.iy + dy, ox: a.ox + dx, oy: a.oy + dy };
       });
       doc.update(n.id, { anchors, shape: undefined });
     }
@@ -511,11 +662,17 @@ export function average(editor, axis = 'both') {
 
 export function reversePaths(editor) {
   const { doc } = editor;
+  // Each path once, even when both it and its compound path are selected.
+  const paths = new Set();
+  for (const id of editor.selection) {
+    const n = doc.get(id);
+    if (n?.type === 'path') paths.add(id);
+    if (n?.type === 'compound') for (const c of n.children) paths.add(c);
+  }
   doc.transact('Reverse Path Direction', () => {
-    for (const id of editor.selection) {
+    for (const id of paths) {
       const n = doc.get(id);
       if (n?.type === 'path') doc.update(id, { anchors: reverseAnchors(n.anchors) });
-      if (n?.type === 'compound') for (const c of n.children) doc.update(c, { anchors: reverseAnchors(doc.get(c).anchors) });
     }
   });
 }
@@ -524,13 +681,25 @@ export function reversePaths(editor) {
 export function nudge(editor, dx, dy, { copy = false } = {}) {
   const { doc } = editor;
   if (!editor.selection.size) return;
-  const partial = [...editor.anchors].filter(([id, set]) => doc.get(id) && set.size < doc.get(id).anchors.length);
+  // Segments a Direct Selection marquee crossed move with their end points (as when dragged).
+  const hits = selectedSegmentHits(editor);
+  const partial = [...editor.anchors]
+    .filter(([id, set]) => doc.get(id) && set.size < doc.get(id).anchors.length)
+    .map(([id, set]) => {
+      const idx = new Set(set);
+      const count = doc.get(id).anchors.length;
+      for (const i of hits.get(id) || []) idx.add(i).add((i + 1) % count);
+      return [id, idx];
+    });
   doc.transact(copy ? 'Duplicate' : 'Move', () => {
     if (partial.length && !copy) {
       for (const [id, set] of partial) {
+        // A path the marquee touched without selecting any of it stays as it is.
+        if (!set.size) continue;
         const n = doc.get(id);
         doc.update(id, {
-          anchors: n.anchors.map((a, i) => (set.has(i) ? { x: a.x + dx, y: a.y + dy, ix: a.ix + dx, iy: a.iy + dy, ox: a.ox + dx, oy: a.oy + dy } : a)),
+          // Moved anchors keep their other properties (a live corner, ...).
+          anchors: n.anchors.map((a, i) => (set.has(i) ? { ...a, x: a.x + dx, y: a.y + dy, ix: a.ix + dx, iy: a.iy + dy, ox: a.ox + dx, oy: a.oy + dy } : a)),
           shape: undefined,
         });
       }
@@ -543,16 +712,8 @@ export function nudge(editor, dx, dy, { copy = false } = {}) {
     }
     let ids = editor.topSelection();
     if (copy) {
-      const copies = [];
-      for (const id of ids) {
-        const n = doc.get(id);
-        const parent = doc.get(n.parent);
-        const { node, descendants } = doc.cloneSubtree(id);
-        doc.insert(node, parent.id, parent.children.indexOf(id) + 1, descendants);
-        copies.push(node.id);
-      }
-      ids = copies;
-      editor.select(copies);
+      ids = duplicateNodes(doc, ids);
+      editor.select(ids);
     }
     transformNodes(doc, ids, translate(dx, dy));
     // A nudge is a move, so Transform Again repeats it (as a copy after Alt+arrow).
@@ -603,6 +764,8 @@ export function distribute(editor, edge, { spacing = null, key = null, previewBo
   const ids = editor.topSelection();
   if (ids.length < (spacing != null ? 2 : 3)) return;
   const items = ids.map((id) => ({ id, b: previewBounds ? visualBounds(doc, doc.get(id)) : nodeBounds(doc, doc.get(id)) })).filter((i) => i.b);
+  // Objects without bounds (empty groups) take no part.
+  if (items.length < (spacing != null ? 2 : 3)) return;
   const horizontal = ['left', 'hcenter', 'right', 'hspace'].includes(edge);
   const pos = (b) => {
     if (edge === 'left' || edge === 'hspace') return b.x;
@@ -622,9 +785,9 @@ export function distribute(editor, edge, { spacing = null, key = null, previewBo
       const total = items.reduce((s, i) => s + size(i.b), 0);
       const gap = spacing != null ? spacing : (end - start - total) / (items.length - 1);
       let cursor = start;
-      if (spacing != null && key) {
+      const ki = key ? items.findIndex((i) => i.id === key) : -1;
+      if (spacing != null && ki >= 0) {
         // Lay out around the key object, which stays put.
-        const ki = items.findIndex((i) => i.id === key);
         cursor = (horizontal ? items[ki].b.x : items[ki].b.y) - items.slice(0, ki).reduce((s, i) => s + size(i.b) + gap, 0);
       }
       for (const it of items) {

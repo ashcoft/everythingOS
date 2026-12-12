@@ -111,6 +111,102 @@ describe('home screen', () => {
     expect(root.textContent).toContain('The Trash is empty.');
   });
 
+  it('does not call the Trash empty when it failed to load, or emptied when emptying failed', async () => {
+    const lib = new Library(memoryBackend());
+    const p = await lib.createProject({ name: 'Doomed' });
+    await lib.trashProject(p.id);
+    const list = vi.spyOn(lib, 'listProjects').mockRejectedValueOnce(new Error('offline'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const h = mount(lib);
+    await settle();
+    h.show('trash');
+    expect(root.textContent).toContain("Couldn't load the Trash.");
+    expect(root.textContent).not.toContain('The Trash is empty.');
+    list.mockRestore();
+    [...root.querySelectorAll('.trash-grid .btn')].find((b) => b.textContent === 'Try again').click();
+    await settle();
+    expect(titles()).toEqual(['Doomed']);
+
+    vi.spyOn(lib, 'emptyTrash').mockRejectedValueOnce(new Error('offline'));
+    const live = document.getElementById('live-region') || document.body.appendChild(Object.assign(document.createElement('div'), { id: 'live-region' }));
+    live.textContent = '';
+    const done = h.emptyTrash();
+    await settle();
+    [...document.querySelectorAll('dialog .btn')].find((b) => b.textContent === 'Empty Trash').click();
+    await done;
+    await settle(80);
+    expect(live.textContent).not.toContain('Trash emptied');
+    expect(titles()).toEqual(['Doomed']);
+  });
+
+  it('keeps the search box and keyboard focus when a project action refreshes the list', async () => {
+    const lib = new Library(memoryBackend());
+    const a = await lib.createProject({ name: 'Beach' });
+    await new Promise((r) => setTimeout(r, 3));
+    await lib.createProject({ name: 'Berlin' });
+    const h = mount(lib);
+    await settle();
+    const search = root.querySelector('.home-search');
+    search.value = 'Be ';
+    search.dispatchEvent(new Event('input'));
+    expect(titles().sort()).toEqual(['Beach', 'Berlin']);
+    // A refresh while typing leaves the box, and what was typed, alone.
+    search.focus();
+    await h.refreshLists();
+    expect(root.querySelector('.home-search')).toBe(search);
+    expect(search.value).toBe('Be ');
+    expect(document.activeElement).toBe(search);
+    // Moving a project to the Trash from its menu button leaves focus on the next card's button.
+    const more = [...root.querySelectorAll('.project-more')].find((b) => b.getAttribute('aria-label').includes('Beach'));
+    more.focus();
+    await h.remove({ id: a.id, name: 'Beach' });
+    await settle();
+    expect(titles()).toEqual(['Berlin']);
+    expect(document.activeElement?.classList.contains('project-more')).toBe(true);
+    expect(document.activeElement.getAttribute('aria-label')).toContain('Berlin');
+  });
+
+  it('does not trash, delete or rename a project that is open in another tab', async () => {
+    const lib = new Library(memoryBackend());
+    const p = await lib.createProject({ name: 'Busy' });
+    vi.stubGlobal('navigator', { ...navigator, locks: { query: async () => ({ held: [{ name: `video-studio:project:${p.id}` }], pending: [] }) } });
+    try {
+      const h = mount(lib);
+      await settle();
+      await h.remove({ id: p.id, name: 'Busy' });
+      expect(titles()).toEqual(['Busy']);
+      expect([...document.querySelectorAll('.toast')].at(-1).textContent).toContain('Busy is open in another tab');
+      vi.spyOn(lib, 'renameProject');
+      const renaming = h.rename({ id: p.id, name: 'Busy' });
+      await settle();
+      expect(document.querySelector('dialog[open]')).toBeNull();
+      await renaming;
+      expect(lib.renameProject).not.toHaveBeenCalled();
+      // Trashed in a tab that had it closed, then opened again elsewhere from a stale page: Delete forever waits too.
+      await lib.trashProject(p.id);
+      await h.deleteForever({ id: p.id, name: 'Busy' });
+      expect(document.querySelector('dialog[open]')).toBeNull();
+      expect(lib.backend.files.has(`projects/${p.id}.json`)).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('adds dropped project files and opens dropped media together', async () => {
+    const lib = new Library(memoryBackend());
+    const h = mount(lib);
+    await settle();
+    const bundles = vi.spyOn(h, 'importBundles').mockResolvedValue();
+    const zip = new File(['zip'], 'Trip.video-studio.zip', { type: 'application/zip' });
+    const clipFile = new File(['v'], 'clip.mp4', { type: 'video/mp4' });
+    const drop = new Event('drop', { bubbles: true, cancelable: true });
+    drop.dataTransfer = { types: ['Files'], files: [zip, clipFile] };
+    root.querySelector('.home').dispatchEvent(drop);
+    await settle();
+    expect(bundles).toHaveBeenCalledWith([zip]);
+    expect(h.onImportFiles).toHaveBeenCalledWith([clipFile]);
+  });
+
   it('purges projects that have been in the Trash too long when it opens', async () => {
     const lib = new Library(memoryBackend());
     const old = await lib.createProject({ name: 'Old' });
@@ -187,5 +283,198 @@ describe('home project list', () => {
     }
     expect(reads).toHaveBeenCalledTimes(1);
   });
+
+  it('shares pending cover reads across redraws and releases their only URL', async () => {
+    const lib = new Library(memoryBackend());
+    await lib.createProject({ name: 'Cover' });
+    let finish;
+    const pending = new Promise((resolve) => { finish = resolve; });
+    const reads = vi.spyOn(lib, 'coverBlob').mockReturnValue(pending);
+    const create = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:cover-${create.mock.calls.length}`);
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const h = mount(lib);
+    await settle();
+    h.renderGrid();
+    h.renderGrid();
+    finish(new Blob(['jpg'], { type: 'image/jpeg' }));
+    await settle();
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(root.querySelector('.project-cover img').getAttribute('src')).toBe('blob:cover-1');
+    h.dispose();
+    expect(revoke.mock.calls).toEqual([['blob:cover-1']]);
+  });
+
+  it('reads covers as their cards come near the screen, not all at once', async () => {
+    const watched = [];
+    globalThis.IntersectionObserver = class {
+      constructor(cb) {
+        this.cb = cb;
+        this.els = new Set();
+        watched.push(this);
+      }
+      observe(el) {
+        this.els.add(el);
+      }
+      unobserve(el) {
+        this.els.delete(el);
+      }
+      disconnect() {
+        this.els.clear();
+      }
+      show(els) {
+        this.cb(els.map((target) => ({ target, isIntersecting: true })));
+      }
+    };
+    try {
+      const lib = new Library(memoryBackend());
+      for (let i = 0; i < 30; i++) {
+        const p = await lib.createProject({ name: `P${i}` });
+        await lib.saveCover(p.id, new Blob(['jpg'], { type: 'image/jpeg' }));
+      }
+      const reads = vi.spyOn(lib, 'coverBlob');
+      mount(lib);
+      await settle();
+      expect(reads).not.toHaveBeenCalled();
+      const io = watched.at(-1);
+      expect(io.els.size).toBe(30);
+      io.show([...root.querySelectorAll('.project-cover')].slice(0, 6));
+      await settle();
+      expect(reads).toHaveBeenCalledTimes(6);
+      expect(root.querySelectorAll('.project-cover img')).toHaveLength(6);
+      // A search draws new cards: the ones read already come from memory, the others wait again.
+      const search = root.querySelector('.home-search');
+      search.value = 'p1';
+      search.dispatchEvent(new Event('input'));
+      await settle();
+      expect(root.querySelectorAll('.project-card')).toHaveLength(11);
+      expect(io.els.size).toBe(11 - root.querySelectorAll('.project-cover img').length);
+    } finally {
+      delete globalThis.IntersectionObserver;
+    }
+  });
 });
 
+
+describe('leaving the home screen', () => {
+  it.each(['purgeTrash', 'listProjects', 'listTrash'])('does not resume rendering when %s finishes after leaving', async (method) => {
+    const lib = new Library(memoryBackend());
+    let finish;
+    const blocked = vi.spyOn(lib, method).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const usage = vi.spyOn(lib, 'storageUsage');
+    const h = mount(lib);
+    await vi.waitFor(() => expect(blocked).toHaveBeenCalled());
+    const render = vi.spyOn(h, 'renderView');
+    h.dispose();
+    document.title = 'Editor - Current project';
+    root.replaceChildren(document.createElement('canvas'));
+    finish([]);
+    await settle();
+    expect(render).not.toHaveBeenCalled();
+    expect(document.title).toBe('Editor - Current project');
+    expect(usage).not.toHaveBeenCalled();
+  });
+
+  it('does not render an old load error after leaving', async () => {
+    const lib = new Library(memoryBackend());
+    let fail;
+    vi.spyOn(lib, 'listProjects').mockImplementationOnce(() => new Promise((resolve, reject) => { fail = reject; }));
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const h = mount(lib);
+    await vi.waitFor(() => expect(fail).toBeTypeOf('function'));
+    const render = vi.spyOn(h, 'renderView');
+    h.dispose();
+    fail(new Error('Offline'));
+    await settle();
+    expect(render).not.toHaveBeenCalled();
+    expect(errors).not.toHaveBeenCalled();
+  });
+
+  it('does not allocate cover URLs or start reads after leaving', async () => {
+    const lib = new Library(memoryBackend());
+    const h = mount(lib);
+    await settle();
+    let finish;
+    const reads = vi.spyOn(lib, 'coverBlob').mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    const create = vi.spyOn(URL, 'createObjectURL');
+    const cover = document.createElement('div');
+    const first = h.loadCover('p', cover);
+    h.dispose();
+    const second = h.loadCover('other', cover);
+    finish(new Blob(['jpg']));
+    await Promise.all([first, second]);
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(create).not.toHaveBeenCalled();
+    expect(cover.children).toHaveLength(0);
+    expect(h.coverUrls.size).toBe(0);
+  });
+
+  it('does not update detached storage usage after leaving', async () => {
+    const lib = new Library(memoryBackend());
+    const h = mount(lib);
+    await settle();
+    let finish;
+    vi.spyOn(lib, 'storageUsage').mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    const before = h.usageEl.textContent;
+    const pending = h.refreshUsage();
+    h.dispose();
+    finish({ projects: 99, mediaBytes: 0, trashed: 0 });
+    await pending;
+    expect(h.usageEl.textContent).toBe(before);
+  });
+});
+
+describe('home refresh ordering', () => {
+  it('keeps the newest project list when an older refresh finishes last', async () => {
+    const lib = new Library(memoryBackend());
+    await lib.createProject({ name: 'Before' });
+    const h = mount(lib);
+    await settle();
+    const old = h.projects.map((p) => ({ ...p }));
+    const latest = old.map((p) => ({ ...p, name: 'Latest' }));
+    let finish;
+    vi.spyOn(lib, 'listProjects').mockReturnValueOnce(new Promise((resolve) => { finish = resolve; })).mockResolvedValueOnce(latest);
+    const first = h.refreshLists();
+    await h.refreshLists();
+    expect(titles()).toEqual(['Latest']);
+    finish(old);
+    await first;
+    expect(titles()).toEqual(['Latest']);
+  });
+
+  it('keeps a successful refresh visible when an older load fails afterwards', async () => {
+    const lib = new Library(memoryBackend());
+    await lib.createProject({ name: 'Latest' });
+    const h = mount(lib);
+    await settle();
+    let fail;
+    vi.spyOn(lib, 'listProjects').mockImplementationOnce(() => new Promise((resolve, reject) => { fail = reject; }));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const old = h.load();
+    await vi.waitFor(() => expect(fail).toBeTypeOf('function'));
+    await h.refreshLists();
+    fail(new Error('Old read failed'));
+    await old;
+    expect(titles()).toEqual(['Latest']);
+    expect(h.loaded).toBe(true);
+    expect(h.loadError).toBe(false);
+  });
+
+  it.each([false, true])('keeps newer storage usage when an older request settles (failure: %s)', async (failure) => {
+    const lib = new Library(memoryBackend());
+    const h = mount(lib);
+    await settle();
+    let finish;
+    let fail;
+    vi.spyOn(lib, 'storageUsage').mockReturnValueOnce(new Promise((resolve, reject) => { finish = resolve; fail = reject; })).mockResolvedValueOnce({ projects: 2, mediaBytes: 1024, trashed: 0 });
+    const old = h.refreshUsage();
+    await h.refreshUsage();
+    const latest = h.usageEl.textContent;
+    expect(latest).toContain('2 projects');
+    if (failure) fail(new Error('Old read failed'));
+    else finish({ projects: 1, mediaBytes: 0, trashed: 0 });
+    await old;
+    expect(h.usageEl.textContent).toBe(latest);
+    expect(h.mobileStorage.querySelector('.storage-usage').textContent).toBe(latest);
+  });
+});

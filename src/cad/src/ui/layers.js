@@ -5,10 +5,10 @@
 import { h, clear } from './dom.js';
 import { icon } from './icons.js';
 import { colorLabel, colorCss } from '../core/colors.js';
-import { defaultLayer, LINEWEIGHTS, LW_DEFAULT } from '../core/schema.js';
+import { defaultLayer, freeTableName, LINEWEIGHTS, LW_DEFAULT } from '../core/schema.js';
 import { lwLabel } from './combos.js';
 import { confirmDialog } from './dialog.js';
-import { preserveFocus } from './focus.js';
+import { preserveFocus, keepScroll } from './focus.js';
 
 export class LayerManager {
   constructor(app) {
@@ -63,10 +63,16 @@ export class LayerManager {
       this.live,
     );
     this.el.addEventListener('keydown', (e) => {
-      if (e.altKey && e.key.toLowerCase() === 'n') {
+      if (!e.altKey) return;
+      // On macOS, Option changes the key (Option+N is a dead key, Option+C
+      // types ç), so use the physical key, except in text fields where those
+      // characters are being typed.
+      const typing = e.target instanceof HTMLElement && e.target.matches('input, textarea');
+      const k = /^[a-z]$/i.test(e.key) || typing ? e.key.toLowerCase() : e.code.replace(/^Key/, '').toLowerCase();
+      if (k === 'n') {
         e.preventDefault();
         this.newLayer();
-      } else if (e.altKey && e.key.toLowerCase() === 'c') {
+      } else if (k === 'c') {
         e.preventDefault();
         this.makeCurrent();
       }
@@ -94,6 +100,7 @@ export class LayerManager {
     const d = this.drawing;
     const counts = this.usage();
     const names = [...d.layers.keys()].sort((a, b) => (a === '0' ? -1 : b === '0' ? 1 : a.localeCompare(b, undefined, { numeric: true })));
+    const restoreScroll = keepScroll(this.table.parentElement);
     clear(this.tbody);
     let shown = 0;
     for (const name of names) {
@@ -134,6 +141,8 @@ export class LayerManager {
           'data-key': `layer:${name}:name`,
           'aria-pressed': String(this.selected === name),
           'aria-label': `Layer ${name}${cur ? ', current' : ''}. Press F2 to rename.`,
+          // A long name is cut short in its column.
+          title: name.length > 24 ? name : null,
           onDblclick: () => this.rename(name, nameCell),
           onKeydown: (e) => {
             if (e.key === 'F2') {
@@ -151,7 +160,12 @@ export class LayerManager {
       const lw = h('select.input.sm', { 'aria-label': `Lineweight for layer ${name}` }, [LW_DEFAULT, ...LINEWEIGHTS].map((w) => h('option', { value: w, selected: w === l.lineweight }, lwLabel(w))));
       lw.addEventListener('change', () => this.app.setLayerProp(name, { lineweight: Number(lw.value) }));
       const tr = h('input.input.sm', { type: 'number', min: 0, max: 90, step: 5, value: l.transparency || 0, 'aria-label': `Transparency for layer ${name}` });
-      tr.addEventListener('change', () => this.app.setLayerProp(name, { transparency: Math.max(0, Math.min(90, Number(tr.value) || 0)) }));
+      tr.addEventListener('change', () => {
+        const v = Math.max(0, Math.min(90, Number(tr.value) || 0));
+        // Show the value actually stored (the field keeps focus, so no re-render updates it).
+        tr.value = v;
+        this.app.setLayerProp(name, { transparency: v });
+      });
       const desc = h('input.input.sm', { type: 'text', value: l.description || '', 'aria-label': `Description for layer ${name}` });
       desc.addEventListener('change', () => this.app.setLayerProp(name, { description: desc.value }));
       for (const el of [tr, desc]) el.addEventListener('keydown', (e) => e.stopPropagation());
@@ -195,6 +209,7 @@ export class LayerManager {
       );
       this.tbody.append(row);
     }
+    restoreScroll();
     this.status.textContent = `${shown} of ${names.length} layers shown. Current layer: ${d.header.clayer}.`;
   }
 
@@ -215,10 +230,7 @@ export class LayerManager {
   }
 
   uniqueName(base = 'Layer') {
-    const d = this.drawing;
-    let i = 1;
-    while (d.layers.has(`${base}${i}`)) i++;
-    return `${base}${i}`;
+    return freeTableName(this.drawing.layers, base);
   }
 
   newLayer() {
@@ -228,6 +240,11 @@ export class LayerManager {
     const l = src ? { ...src, name, on: true, frozen: false, locked: false, description: '' } : defaultLayer(name);
     d.transaction('New layer', () => d.setTable('layers', name, l));
     this.selected = name;
+    // A search that does not match the new layer would hide it and its name field.
+    if (this.query && !name.toLowerCase().includes(this.query)) {
+      this.query = '';
+      this.search.value = '';
+    }
     this.render();
     const cell = [...this.tbody.querySelectorAll('.lm-name')].find((b) => b.textContent === name)?.parentElement;
     if (cell) this.rename(name, cell);
@@ -254,12 +271,14 @@ export class LayerManager {
       }
       this.render();
       // Focus the (possibly renamed) layer again, and show any error after the re-render.
-      const shown = err || !v ? name : v;
+      const shown = ok && !err && v ? v : name;
       [...this.tbody.querySelectorAll('.lm-name')].find((b) => b.textContent === shown)?.focus();
       if (err) this.say(err);
     };
     inp.addEventListener('keydown', (e) => {
       e.stopPropagation();
+      // Enter and Escape belong to the input method while it composes a name.
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') finish(true);
       else if (e.key === 'Escape') finish(false);
     });

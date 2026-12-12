@@ -1,5 +1,14 @@
 import { test, expect } from '@playwright/test';
-import { PDFDocument, PDFName, PDFString, StandardFonts } from 'pdf-lib';
+import {
+  PDFDocument,
+  PDFName,
+  PDFString,
+  StandardFonts,
+  concatTransformationMatrix,
+  drawObject,
+  popGraphicsState,
+  pushGraphicsState,
+} from 'pdf-lib';
 
 const PUTER_MOCK = `window.puter = { env: 'web', auth: { isSignedIn: () => true, getUser: async () => ({username:'test-user'}), signIn: async () => {}, signOut: async () => {} }, fs: { readdir: async () => [], write: async () => ({}) }, ui: { onLaunchedWithItems: () => {}, onItemsOpened: () => {} } };`;
 async function mockPuter(page) {
@@ -334,3 +343,140 @@ for (const kind of ['annotation flags', 'layer usage']) {
     await expect.poll(screenColors).toEqual([0, 0, 255, 255]);
   });
 }
+
+test('pages saved as pictures let go of their decoded pictures afterwards', async ({ page }) => {
+  await mockPuter(page);
+  await page.goto('/#library');
+  // Each page shows a picture of its own, as a scan's pages do.
+  const doc = await PDFDocument.create();
+  for (let i = 0; i < 4; i++) {
+    const sheet = doc.addPage([400, 500]);
+    const picture = doc.context.flateStream(new Uint8Array(400 * 400 * 3).fill(40 + i * 40), {
+      Type: 'XObject',
+      Subtype: 'Image',
+      Width: 400,
+      Height: 400,
+      ColorSpace: 'DeviceRGB',
+      BitsPerComponent: 8,
+    });
+    const name = sheet.node.newXObject('Im', doc.context.register(picture));
+    sheet.pushOperators(
+      pushGraphicsState(),
+      concatTransformationMatrix(300, 0, 0, 300, 50, 100),
+      drawObject(name),
+      popGraphicsState(),
+    );
+  }
+  await openPdf(page, doc);
+  await expect(page.locator('.editor')).toHaveAttribute('aria-busy', 'false');
+  // Watch every page PDF.js draws, through the same PDF.js module the editor loaded.
+  await page.evaluate(async () => {
+    const url = performance
+      .getEntriesByType('resource')
+      .map((entry) => entry.name)
+      .find((name) => name.includes('/deps/pdfjs-dist.js'));
+    const pdfjs = await import(url);
+    const text =
+      '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]>>endobj\ntrailer<</Root 1 0 R>>';
+    const task = pdfjs.getDocument({ data: Uint8Array.from(text, (c) => c.charCodeAt(0)) });
+    const proto = Object.getPrototypeOf(await (await task.promise).getPage(1));
+    const render = proto.render;
+    window.drawnPages = new Set();
+    proto.render = function (...args) {
+      window.drawnPages.add(this);
+      return render.apply(this, args);
+    };
+  });
+  const pending = page.waitForEvent('download');
+  const bar = page.getByRole('menubar', { name: 'PDF menus' });
+  if (await bar.isVisible()) await bar.getByRole('menuitem', { name: 'File', exact: true }).click();
+  else await page.getByRole('button', { name: 'Menu', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Download pages as images…', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Download pages as images', exact: true });
+  await dialog.getByLabel('Page range', { exact: true }).fill('2-4');
+  await dialog.getByRole('button', { name: 'Download', exact: true }).click();
+  expect((await pending).suggestedFilename()).toBe('test pages.zip');
+  const held = await page.evaluate(() =>
+    [...window.drawnPages]
+      .filter((pdfPage) => pdfPage.pageNumber > 1)
+      .map((pdfPage) => [pdfPage.pageNumber, [...pdfPage.objs].length]),
+  );
+  expect(held.map(([number]) => number).sort()).toEqual([2, 3, 4]);
+  expect(held.filter(([, count]) => count)).toEqual([]);
+});
+
+test('the Print button keeps the keyboard focus once the pages are printed', async ({ page }) => {
+  await mockPuter(page);
+  // A print dialog that closes a moment after it opens, as the browser's does.
+  await page.addInitScript(() => {
+    window.printed = [];
+    window.print = () => {
+      window.printed.push(true);
+      setTimeout(() => window.dispatchEvent(new Event('afterprint')), 50);
+    };
+  });
+  await page.goto('/#library');
+  await openPdf(page, await mixedPdf());
+  // The toolbar's Print button; phones reach Print through the menu instead.
+  const printButton = page.locator('.print-btn');
+  test.skip(!(await printButton.isVisible()), 'no Print button in the toolbar');
+  await printButton.focus();
+  await page.keyboard.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Print' });
+  await dialog.getByRole('button', { name: 'Print', exact: true }).press('Enter');
+  await expect.poll(() => page.evaluate(() => window.printed.length)).toBe(1);
+  await expect(page.locator('.editor')).toHaveAttribute('aria-busy', 'false');
+  // Disabled while the pages were prepared, the button had dropped the focus on the page.
+  await expect(printButton).toBeFocused();
+});
+
+test('a layer hidden in the Layers panel is not printed', async ({ page }) => {
+  await mockPuter(page);
+  await page.addInitScript(() => {
+    window.printedColors = null;
+    window.print = () => {
+      const image = document.querySelector('.print-sheet img');
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 200;
+      const context = canvas.getContext('2d');
+      context.drawImage(image, 0, 0, 200, 200);
+      window.printedColors = [40, 140].map((x) => context.getImageData(x, 100, 1, 1).data[1]);
+      window.dispatchEvent(new Event('afterprint'));
+    };
+  });
+  await page.goto('/#library');
+  const doc = await PDFDocument.create();
+  const sheet = doc.addPage([200, 200]);
+  const ctx = doc.context;
+  const groups = ['Draft', 'Final'].map((name) =>
+    ctx.register(ctx.obj({ Type: 'OCG', Name: PDFString.of(name) })),
+  );
+  doc.catalog.set(PDFName.of('OCProperties'), ctx.obj({ OCGs: groups, D: { BaseState: 'ON' } }));
+  sheet.node.set(
+    PDFName.of('Resources'),
+    ctx.obj({ Properties: { Draft: groups[0], Final: groups[1] } }),
+  );
+  sheet.node.set(
+    PDFName.of('Contents'),
+    ctx.register(
+      ctx.flateStream(
+        '/OC /Draft BDC 1 0 0 rg 20 60 40 80 re f EMC /OC /Final BDC 1 0 0 rg 120 60 40 80 re f EMC',
+      ),
+    ),
+  );
+  await openPdf(page, doc);
+  const tabs = page.getByRole('tablist', { name: 'Side panel' });
+  if (!(await tabs.isVisible()))
+    await page.getByRole('button', { name: 'Toggle pages panel', exact: true }).click();
+  await tabs.getByRole('tab', { name: 'Layers' }).click();
+  await page.getByRole('checkbox', { name: 'Draft', exact: true }).uncheck();
+  await page.keyboard.press('ControlOrMeta+p');
+  await page
+    .getByRole('dialog', { name: 'Print', exact: true })
+    .getByRole('button', { name: 'Print', exact: true })
+    .click();
+  await expect.poll(() => page.evaluate(() => window.printedColors)).not.toBeNull();
+  const printed = await page.evaluate(() => window.printedColors);
+  // The hidden layer leaves white paper; the shown one prints red (a near-zero green channel).
+  expect(printed.map((channel) => channel > 240)).toEqual([true, false]);
+});

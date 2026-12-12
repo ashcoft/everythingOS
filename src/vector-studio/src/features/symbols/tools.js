@@ -18,7 +18,16 @@ import { multiply, translate, scale, rotate, IDENTITY } from '../../lib/matrix.j
 import { nodeBounds } from '../../model/geometry.js';
 import { STYLE_KEYS } from '../../model/nodes.js';
 import { mix } from '../../lib/color.js';
-import { getDef, isInstance, isSymbolSet, createSymbolSet, createInstance, placementMatrix, masterBounds } from './model.js';
+import {
+  getDef,
+  isInstance,
+  isSymbolSet,
+  createSymbolSet,
+  createInstance,
+  placementMatrix,
+  masterBounds,
+  wouldNestItself,
+} from './model.js';
 import { currentSymbol } from './state.js';
 import { graphicStylesOf } from '../paint/graphic-styles.js';
 
@@ -140,6 +149,12 @@ export class SymbolismTool extends Tool {
 
   onHover(e) {
     this.pos = { x: e.x, y: e.y };
+    this.overlay();
+  }
+
+  onLeave() {
+    if (this.stroke || !this.pos) return;
+    this.pos = null;
     this.overlay();
   }
 
@@ -313,6 +328,12 @@ export class SymbolSprayerTool extends SymbolismTool {
       this.app.notify('Unlock or show the layer to spray symbols.', { error: true });
       return false;
     }
+    const ed = this.editor;
+    const set = ed.topSelection().map((id) => ed.doc.get(id)).find(isSymbolSet);
+    if (wouldNestItself(ed.doc, this.symbol(), set ? set.id : ed.drawTarget().parentId)) {
+      this.app.notify('A symbol cannot be placed inside itself.', { error: true });
+      return false;
+    }
     return true;
   }
 
@@ -327,7 +348,8 @@ export class SymbolSprayerTool extends SymbolismTool {
     const ed = this.editor;
     const doc = ed.doc;
     if (this.stroke.set && doc.has(this.stroke.set)) return this.stroke.set;
-    const set = doc.insert(createSymbolSet([]), ed.targetLayer().id);
+    const t = ed.drawTarget();
+    const set = doc.insert(createSymbolSet([]), t.parentId, t.index);
     this.stroke.set = set.id;
     ed.select([set.id]);
     return set.id;

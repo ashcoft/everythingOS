@@ -10,6 +10,7 @@
  * pages are offered only where Puter's AI is available.
  */
 import { el, isComposing, MOD_KEY, shortcutCode } from '../ui/dom.js';
+import { clipText } from '../core/text.js';
 import { toast } from '../ui/toast.js';
 import * as P from '../lib/puter.js';
 import { aiActionById, askAi, answerParagraphs, readableText, insertableText, listItems } from '../lib/ai.js';
@@ -22,6 +23,8 @@ const plural = (n, one, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? 
 
 export function createAssistantPane({ editor, pkg, error, available = () => P.canUseAi(), chat = prompt => P.aiChat(prompt) }) {
   let scope = 'selection', history = [], busy = false, stopped = null;
+  // Each reply's Undo button, with whether the reply's step is still the latest one.
+  const undoSteps = new Map();
   const pane = sidePane({ title: 'Assistant', label: 'Assistant pane', className: 'as-pane', onOpen: () => { renderContext(); renderEmpty(); fab.setAttribute('aria-expanded', 'true'); titleButton.setAttribute('aria-pressed', 'true'); }, onClose: () => { fab.setAttribute('aria-expanded', 'false'); titleButton.setAttribute('aria-pressed', 'false'); editor()?.focus(); } });
   pane.heading.prepend(el('span.as-mark', { 'aria-hidden': 'true' }, commandIconEl('assistant', 16)));
   const newChat = el('button.btn.btn-ghost.btn-sm.as-new', { type: 'button', onclick: () => { stopped = null; busy = false; send.disabled = false; history = []; log.replaceChildren(); renderEmpty(); input.focus(); } }, 'New chat');
@@ -64,6 +67,39 @@ export function createAssistantPane({ editor, pkg, error, available = () => P.ca
     if (e.defaultPrevented || isComposing(e) || !(e.ctrlKey || e.metaKey) || !e.shiftKey || e.altKey || shortcutCode(e) !== 'KeyI' || !editor()) return;
     e.preventDefault(); toggle();
   }, { signal: keys.signal });
+  // The button floats over the pages' bottom corner. While the document is being typed in, it steps aside when the
+  // caret comes near it, and on a touch screen while the on-screen keyboard is up (it covered the text being typed
+  // just above the keyboard); the Assistant stays in the View and Tools menus.
+  let watchedHost = null;
+  function keyboardUp() {
+    if (typeof matchMedia !== 'function' || !matchMedia('(pointer: coarse)').matches) return false;
+    const height = window.innerHeight, viewport = window.visualViewport?.height ?? height;
+    return height < (window.screen?.height || height) * 0.8 || viewport < height * 0.85;
+  }
+  function caretNear(engine) {
+    if (fab.hidden || !fab.isConnected) return false;
+    const at = engine.caretClientRect?.();
+    if (!at) return false;
+    const box = fab.getBoundingClientRect(), room = 16;
+    return at.left + room > box.left && at.left - room < box.right && at.top + at.height + room > box.top && at.top - room < box.bottom;
+  }
+  // Once a frame at most, where the frame's layout is read anyway: not in the middle of a keystroke's work.
+  let placing = 0;
+  const schedulePlace = () => { if (!placing && typeof requestAnimationFrame === 'function') placing = requestAnimationFrame(() => { placing = 0; placeFab(); }); };
+  keys.signal.addEventListener('abort', () => { if (placing) cancelAnimationFrame(placing); });
+  function placeFab() {
+    if (keys.signal.aborted) return;
+    const engine = editor();
+    if (engine?.host && engine.host !== watchedHost) {
+      watchedHost = engine.host;
+      watchedHost.addEventListener('scroll', schedulePlace, { passive: true, signal: keys.signal });
+    }
+    const typing = !!engine && document.activeElement === engine.input;
+    fab.classList.toggle('is-tucked', typing && (keyboardUp() || caretNear(engine)));
+  }
+  for (const type of ['focusin', 'focusout']) document.addEventListener(type, schedulePlace, { signal: keys.signal });
+  window.addEventListener('resize', schedulePlace, { signal: keys.signal });
+  window.visualViewport?.addEventListener('resize', schedulePlace, { signal: keys.signal });
 
   /* ---- What goes with a message ---- */
   function selection() {
@@ -133,7 +169,15 @@ export function createAssistantPane({ editor, pkg, error, available = () => P.ca
   async function reply(ask, p, request) {
     busy = true; send.disabled = true;
     const token = stopped = {};
-    const waiting = message('assistant', el('p.as-thinking', {}, 'Thinking…'));
+    // A request that never answers (a stalled connection) must not hold the conversation up: Stop lets it go, and the
+    // conversation goes on as it was.
+    const stop = el('button.btn.btn-ghost.btn-sm.as-stop', { type: 'button', onclick: () => {
+      if (stopped !== token) return;
+      stopped = null; busy = false; send.disabled = false;
+      waiting.replaceChildren(el('p.as-sent', { role: 'status' }, 'Stopped.'));
+      input.focus();
+    } }, 'Stop');
+    const waiting = message('assistant', el('p.as-thinking', {}, 'Thinking…'), el('div.as-actions', {}, stop));
     try {
       const answer = await ask();
       if (stopped !== token) return;
@@ -155,7 +199,7 @@ export function createAssistantPane({ editor, pkg, error, available = () => P.ca
     const body = el('div.as-answer', {}, ...answer.paragraphs.map(t => el('p', {}, t)));
     if (answer.kind !== 'text') return [body, actions(answer, p, false)];
     const replacing = p.scope === 'selection' && answer.mode !== 'append';
-    const original = replacing ? el('p.as-replaces', {}, `Replaces “${p.text.length > 140 ? `${p.text.slice(0, 140).trim()}…` : p.text}”`) : null;
+    const original = replacing ? el('p.as-replaces', {}, `Replaces “${p.text.length > 140 ? `${clipText(p.text, 140).trim()}…` : p.text}”`) : null;
     // replaceChildren would write a missing line out as the word "null": only the parts there are go in.
     return [el('p.as-kind', {}, replacing ? 'Suggested replacement' : 'Suggested text'), body, original, actions(answer, p, true)].filter(Boolean);
   }
@@ -204,7 +248,14 @@ export function createAssistantPane({ editor, pkg, error, available = () => P.ca
     if (!ok) return;
     engine.focus();
     button.disabled = true;
-    const undo = el('button.btn.btn-ghost.btn-sm', { type: 'button', onclick: () => { editor()?.undo(); undo.disabled = true; applied.textContent = 'Undone'; } }, 'Undo');
+    // The reply's own step, which this Undo takes back only while it is the latest: after another edit it would
+    // have undone that edit instead and left the reply in place.
+    const step = engine.session.history.at(-1), latest = () => editor() === engine && !!step && engine.session.history.at(-1) === step;
+    const undo = el('button.btn.btn-ghost.btn-sm', { type: 'button', onclick: () => {
+      if (!latest()) { undo.disabled = true; return; }
+      engine.undo(); undoSteps.delete(undo); undo.disabled = true; applied.textContent = 'Undone';
+    } }, 'Undo');
+    undoSteps.set(undo, latest);
     const applied = el('span.as-applied', { role: 'status' }, how === 'replace' ? 'Replaced' : 'Inserted');
     row.replaceChildren(applied, undo);
   }
@@ -242,6 +293,8 @@ export function createAssistantPane({ editor, pkg, error, available = () => P.ca
     /** The editor's selection moved: what goes with a message follows it. */
     refresh() {
       fab.hidden = titleButton.hidden = !available() || !editor();
+      schedulePlace();
+      for (const [button, latest] of undoSteps) { if (!button.isConnected) undoSteps.delete(button); else button.disabled = !latest(); }
       if (pane.isOpen && !busy) { renderContext(); if (!log.querySelector('.as-message')) renderEmpty(); }
     },
     commands: {

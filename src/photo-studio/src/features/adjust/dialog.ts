@@ -6,24 +6,29 @@
 // Live preview of adjustment kinds on a plain layer uses the GPU: a
 // temporary adjustment layer clipped to the target (and masked by the
 // selection) makes the compositor adjust only the target. Masks, Quick Mask,
-// layers already inside a clipping group and non-LUT operations preview the
-// exact CPU result instead.
+// layers already inside a clipping group, layers with a style and non-LUT
+// operations preview the exact CPU result instead.
 import type { Editor } from '../../editor';
-import { ADJUSTMENT_LABELS, defaultParams, histograms, type Adjustment, type AdjustmentKind, type AdjustmentParamsMap } from '../../imaging/adjust';
+import { ADJUSTMENT_LABELS, defaultParams, isSpatialKind, type Adjustment, type AdjustmentKind, type AdjustmentParamsMap } from '../../imaging/adjust';
 import type { IRect, OperationContext, ParamSpec, ParamValues, RGBA8 } from '../../imaging/types';
 import { allLayers, findLayer, layer, type Layer, type PhotoDocument } from '../../model/document';
+import { activeLayerStyle } from '../../model/layer-style';
 import { readMask, readRGBA, writeRect, type TileGrid } from '../../model/tiles';
 import { canvasRect, selectionGrid } from '../../model/selection';
 import { escapeXML } from '../../model/assets';
-import { applyToLayer, hexRgb, layerRGBA, pixelTarget, previewTarget, roundIRect, toRGBA8, type PixelTarget } from '../pixels';
+import { applyToLayer, hexRgb, layerRGBA, pixelTarget, previewTarget, previewTiles, roundIRect, toRGBA8, type PixelTarget } from '../pixels';
 import { DEFAULT_MATCH, labStats, matchColorLut, type LabStats, type MatchOptions } from './match-color';
 import type { AdjustHost } from './host';
-import { adjustmentSpec } from './compile';
+import { adjustmentSpec, specAdjustment } from './compile';
+import { recordStep } from '../filters/record';
 import { kindEditors } from './editors';
 import { cancelPick, picking, pickPoint, sampleAt, type SourceImage } from './source';
-import { adjustInWorker, operationInWorker } from './worker-client';
+import { adjustInWorker, histogramsInWorker, operationInWorker } from './worker-client';
 import { h, slider, checkbox, select } from './ui';
 import { svg } from '../../app/icons';
+import { noteDialogCancelled } from '../action-settings';
+import { presetBar, rememberLast } from './user-presets';
+import { keepFocus } from '../../ui/keep-focus';
 
 const PREVIEW_ID = 'adjust-dialog-preview';
 
@@ -88,11 +93,22 @@ export function clippedPreviewDoc(e: Editor, targetId: string, adj: Adjustment):
 
 // ----- Dialog shell -----
 
-export type Shell = { dialog: HTMLDialogElement; body: HTMLElement; preview: HTMLInputElement; status: HTMLElement; result: Promise<boolean>; close: () => void };
+export type Shell = {
+  dialog: HTMLDialogElement;
+  body: HTMLElement;
+  preview: HTMLInputElement;
+  status: HTMLElement;
+  result: Promise<boolean>;
+  close: () => void;
+  // Set by dialogs that can go back to their starting settings (Alt+Cancel).
+  reset?: () => void;
+};
 export function openShell(e: Editor, title: string, opts: { wide?: boolean } = {}): Shell {
   const shield = h('div', { class: 'adj-shield' });
   const dialog = h('dialog', { class: `adj-dialog ${opts.wide ? 'adj-wide' : ''}`, 'aria-label': title });
-  dialog.innerHTML = `<form method="dialog"><header class="adj-dialog-head"><h2>${escapeXML(title)}</h2></header><div class="adj-dialog-main"><div class="adj-body"></div></div><footer class="adj-dialog-foot dialog-footer"><label class="adj-check"><input type="checkbox" class="adj-preview" checked><span>Preview</span></label><p class="adj-status" aria-live="polite"></p><button type="button" value="cancel" class="secondary adj-cancel">Cancel</button><button type="submit" class="primary" value="ok">OK</button></footer></form>`;
+  // Fields clamp and round their own entries, so the browser's step check
+  // must not block OK (Black & White starts between whole percents).
+  dialog.innerHTML = `<form method="dialog" novalidate><header class="adj-dialog-head"><h2>${escapeXML(title)}</h2></header><div class="adj-dialog-main"><div class="adj-body"></div></div><footer class="adj-dialog-foot dialog-footer"><label class="adj-check"><input type="checkbox" class="adj-preview" checked><span>Preview</span></label><p class="adj-status" aria-live="polite"></p><button type="button" value="cancel" class="secondary adj-cancel">Cancel</button><button type="submit" class="primary" value="ok">OK</button></footer></form>`;
   document.body.append(shield, dialog);
   const body = dialog.querySelector<HTMLElement>('.adj-body')!,
     preview = dialog.querySelector<HTMLInputElement>('.adj-preview')!,
@@ -105,6 +121,8 @@ export function openShell(e: Editor, title: string, opts: { wide?: boolean } = {
     open = false;
     cancelPick();
     window.removeEventListener('keydown', keys, true);
+    window.removeEventListener('keyup', keys, true);
+    window.removeEventListener('blur', altOff);
     dialog.close();
     dialog.remove();
     shield.remove();
@@ -113,7 +131,10 @@ export function openShell(e: Editor, title: string, opts: { wide?: boolean } = {
   // While open, keyboard input belongs to the dialog: Enter confirms, Escape
   // cancels (unless an eyedropper is armed), app shortcuts stay inactive.
   const keys = (ev: KeyboardEvent) => {
-    if (picking()) return;
+    if (ev.key === 'Alt') return setAlt(ev.type === 'keydown');
+    if (ev.type !== 'keydown' || picking()) return;
+    // Text fields that handle Enter and Escape themselves (naming settings).
+    if ((ev.target as HTMLElement).closest?.('[data-own-keys]') && (ev.key === 'Enter' || ev.key === 'Escape')) return;
     const inDialog = dialog.contains(ev.target as Node);
     if (ev.key === 'Escape') {
       ev.preventDefault();
@@ -128,12 +149,29 @@ export function openShell(e: Editor, title: string, opts: { wide?: boolean } = {
       ev.stopPropagation();
     }
   };
+  // Holding Alt turns Cancel into Reset (back to the starting settings).
+  const cancelBtn = dialog.querySelector<HTMLButtonElement>('.adj-cancel')!;
+  let alt = false;
+  const setAlt = (on: boolean) => {
+    alt = on && !!shell.reset;
+    cancelBtn.textContent = alt ? 'Reset' : 'Cancel';
+  };
+  const altOff = () => setAlt(false);
   window.addEventListener('keydown', keys, true);
+  window.addEventListener('keyup', keys, true);
+  window.addEventListener('blur', altOff);
   dialog.querySelector('form')!.addEventListener('submit', (ev) => {
     ev.preventDefault();
     finish(true);
   });
-  dialog.querySelector('.adj-cancel')!.addEventListener('click', () => finish(false));
+  cancelBtn.addEventListener('click', (ev) => {
+    if ((alt || ev.altKey) && shell.reset) {
+      shell.reset();
+      setAlt(false);
+      return;
+    }
+    finish(false);
+  });
   shield.addEventListener('pointerdown', () => {
     if (!picking()) dialog.querySelector<HTMLElement>('.primary')?.focus();
   });
@@ -159,7 +197,8 @@ export function openShell(e: Editor, title: string, opts: { wide?: boolean } = {
   // Start on the primary button: Enter confirms, Tab reaches the settings.
   dialog.querySelector<HTMLElement>('.primary')?.focus({ preventScroll: true });
   void e;
-  return { dialog, body, preview, status, result, close: () => finish(false) };
+  const shell: Shell = { dialog, body, preview, status, result, close: () => finish(false) };
+  return shell;
 }
 
 /** Latest-wins scheduler: at most one job runs; newer requests replace queued ones. */
@@ -189,10 +228,16 @@ function restore(e: Editor) {
   e.update();
 }
 
-const sourceFor = (src: TargetPixels): SourceImage => ({
-  image: src.image,
-  hist: histograms(src.image, src.cover ? { width: src.image.width, height: src.image.height, data: src.cover } : undefined),
-});
+/** The editors' source, with its histograms counted in the worker the first
+ * time an editor asks (not every kind shows them). */
+const sourceFor = (src: TargetPixels): (() => Promise<SourceImage>) => {
+  const { width, height } = src.image;
+  // Analysis (histogram, Auto) counts only the selected pixels.
+  const selection = src.cover ? { width, height, data: src.cover } : undefined;
+  let source: Promise<SourceImage> | undefined;
+  return () =>
+    (source ??= histogramsInWorker(src.image, selection).then((hist) => ({ image: src.image, x: src.area.x, y: src.area.y, selection, hist })));
+};
 
 // ----- Adjustment kind dialogs -----
 
@@ -203,7 +248,20 @@ export async function adjustmentDialog<K extends AdjustmentKind>(e: Editor, kind
   if (!src) return e.message('The layer is empty.');
   const label = ADJUSTMENT_LABELS[kind];
   const shell = openShell(e, label, { wide: kind === 'curves' || kind === 'levels' || kind === 'hue-saturation' || kind === 'gradient-map' });
-  const gpu = target.kind === 'pixels' && !target.layer.clipped;
+  const tiles = previewTiles(e, target.grid);
+  // Clarity & Dehaze and Grain read neighboring pixels: clipped to a masked
+  // layer, the GPU would see the hidden part as transparent while OK adjusts
+  // the pixels under the mask too, so those preview the CPU result.
+  const masked = target.kind === 'pixels' && !!target.layer.maskGrid && !target.layer.maskDisabled;
+  // A clipped adjustment would also recolor the layer's effects (shadows,
+  // overlays, strokes), which OK leaves alone, so styled layers preview the
+  // CPU result too.
+  const styled = target.kind === 'pixels' && !!activeLayerStyle(target.layer);
+  const gpu =
+    target.kind === 'pixels' &&
+    !target.layer.clipped &&
+    !styled &&
+    !(masked && isSpatialKind(kind));
   const schedule = latest();
   const source = sourceFor(src);
   const host: AdjustHost<K> = {
@@ -215,14 +273,18 @@ export async function adjustmentDialog<K extends AdjustmentKind>(e: Editor, kind
     change() {
       if (shell.preview.checked) refresh();
     },
-    source: async () => source,
+    source,
     async pick() {
       const pt = await pickPoint(e);
       return pt ? sampleAt(src.image, pt[0] - src.area.x, pt[1] - src.area.y) : null;
     },
+    // Rebuilt after choices (Pencil, Auto options): the keyboard focus stays
+    // on the control used instead of falling off the dialog.
     rerender() {
-      shell.body.innerHTML = '';
-      kindEditors[kind](shell.body, host as never);
+      keepFocus(shell.body, () => {
+        shell.body.innerHTML = '';
+        kindEditors[kind](shell.body, host as never);
+      });
     },
   };
   const adjustment = () => ({ kind, params: host.params }) as Adjustment;
@@ -240,31 +302,71 @@ export async function adjustmentDialog<K extends AdjustmentKind>(e: Editor, kind
       if (!shell.dialog.isConnected) return;
       shell.status.textContent = '';
       if (!shell.preview.checked) return;
-      const doc = previewTarget(e, target, resultGrid(e, target, src, out));
+      const doc = previewTarget(e, target, tiles.show(resultGrid(e, target, src, out)));
       e.overlay();
       e.preview(doc);
     });
   };
   shell.preview.addEventListener('change', () => (shell.preview.checked ? refresh() : restore(e)));
+  const start = structuredClone(host.params);
+  shell.reset = () => {
+    host.params = structuredClone(start);
+    host.ui = {};
+    host.rerender();
+    host.change(true);
+  };
+  shell.body.before(presetBar(host as AdjustHost));
   host.rerender();
   refresh();
   const ok = await shell.result;
   restore(e);
-  if (!ok) return;
+  tiles.release();
+  if (!ok) return noteDialogCancelled();
+  rememberLast(kind, host.params);
   const adj = structuredClone(adjustment());
   await applyToLayer(e, label, (image, rect) => adjustInWorker(image, adj, placement(rect)));
+  recordStep(e, `adjust.${kind}`, { params: structuredClone(adj.params) });
+}
+/** Apply an adjustment with given settings, without its dialog (actions, scripts). */
+export async function applyAdjustment(e: Editor, kind: AdjustmentKind, params: Record<string, unknown>) {
+  const adj = specAdjustment({ kind, params });
+  if (!adj) return;
+  await applyToLayer(e, ADJUSTMENT_LABELS[kind], (image, rect) => adjustInWorker(image, adj, { x: rect.x, y: rect.y, docWidth: e.doc.width, docHeight: e.doc.height }));
 }
 
 // ----- Parameter dialogs (operations that are not adjustment kinds) -----
 
-export async function operationDialog(e: Editor, op: { id: string; label: string; params: ParamSpec[] }, extra?: (body: HTMLElement, values: ParamValues, changed: () => void, pick: () => Promise<[number, number, number] | null>) => void) {
+/** Settings from an action step or a script, checked against the operation's
+ * parameters; anything missing or out of range falls back to the default. */
+function operationValues(specs: ParamSpec[], given: Record<string, unknown>): ParamValues {
+  const out: ParamValues = {};
+  for (const s of specs) {
+    const v = given[s.key];
+    if (s.type === 'number') out[s.key] = typeof v === 'number' && Number.isFinite(v) ? Math.min(s.max, Math.max(s.min, v)) : s.default;
+    else if (s.type === 'checkbox') out[s.key] = typeof v === 'boolean' ? v : s.default;
+    else if (s.type === 'select') out[s.key] = typeof v === 'string' && s.options.some((o) => o.value === v) ? v : s.default;
+    else if (s.type === 'color') out[s.key] = typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v) ? v.toLowerCase() : s.default;
+    else out[s.key] = s.default;
+  }
+  return out;
+}
+
+/** An operation's dialog, starting from `initial` settings when given; with
+ * `given` settings (actions, scripts) it applies them directly instead. */
+export async function operationDialog(e: Editor, op: { id: string; label: string; params: ParamSpec[] }, extra?: (body: HTMLElement, values: ParamValues, changed: () => void, pick: () => Promise<[number, number, number] | null>) => void, given?: Record<string, unknown>, initial?: Record<string, unknown>) {
+  const context = (): OperationContext => ({ foreground: hexRgb(e.color), background: hexRgb(e.background), scale: 1 });
+  if (given) {
+    const v = operationValues(op.params, given);
+    await applyToLayer(e, op.label.replace(/…$/, ''), (image) => operationInWorker(image, op.id, v, context()));
+    return;
+  }
   const target = await pixelTarget(e, { create: false });
   if (!target) return;
   const src = readTarget(e, target);
   if (!src) return e.message('The layer is empty.');
   const shell = openShell(e, op.label.replace(/…$/, ''));
-  const values: ParamValues = Object.fromEntries(op.params.map((p) => [p.key, p.default]));
-  const context = (): OperationContext => ({ foreground: hexRgb(e.color), background: hexRgb(e.background), scale: 1 });
+  const tiles = previewTiles(e, target.grid);
+  const values: ParamValues = initial ? operationValues(op.params, initial) : Object.fromEntries(op.params.map((p) => [p.key, p.default]));
   const schedule = latest();
   const refresh = () => {
     if (!shell.preview.checked) return;
@@ -275,7 +377,7 @@ export async function operationDialog(e: Editor, op: { id: string; label: string
       if (!shell.dialog.isConnected) return;
       shell.status.textContent = '';
       if (!shell.preview.checked) return;
-      const doc = previewTarget(e, target, resultGrid(e, target, src, out));
+      const doc = previewTarget(e, target, tiles.show(resultGrid(e, target, src, out)));
       e.overlay();
       e.preview(doc);
     });
@@ -302,9 +404,11 @@ export async function operationDialog(e: Editor, op: { id: string; label: string
   refresh();
   const ok = await shell.result;
   restore(e);
-  if (!ok) return;
+  tiles.release();
+  if (!ok) return noteDialogCancelled();
   const v = { ...values };
   await applyToLayer(e, op.label.replace(/…$/, ''), (image) => operationInWorker(image, op.id, v, context()));
+  recordStep(e, op.id, { params: v });
 }
 
 /** Sampled-color control for Replace Color: swatch, color field and eyedropper. */
@@ -340,6 +444,7 @@ export async function matchColorDialog(e: Editor) {
   const src = readTarget(e, target);
   if (!src) return e.message('The layer is empty.');
   const shell = openShell(e, 'Match Color');
+  const tiles = previewTiles(e, target.grid);
   const own = labStats(src.image, src.cover);
   const options: [string, string][] = [['', 'None']];
   for (const l of allLayers(e.doc.layers))
@@ -348,6 +453,8 @@ export async function matchColorDialog(e: Editor) {
   const o: MatchOptions = { ...DEFAULT_MATCH };
   let source: LabStats | null = null;
   const statsCache = new Map<string, LabStats>();
+  let picks = 0;
+  let measuring: Promise<void> = Promise.resolve();
   const loadSource = async (key: string) => {
     if (!key) return null;
     let st = statsCache.get(key);
@@ -375,16 +482,29 @@ export async function matchColorDialog(e: Editor) {
       if (!shell.dialog.isConnected) return;
       shell.status.textContent = '';
       if (!shell.preview.checked) return;
-      e.preview(previewTarget(e, target, resultGrid(e, target, src, out)));
+      e.preview(previewTarget(e, target, tiles.show(resultGrid(e, target, src, out))));
       e.overlay();
     });
   };
   shell.body.append(
-    select('Source', options, '', async (v) => {
+    select('Source', options, '', (v) => {
+      // Measuring takes a while; only the source chosen last is used.
+      const mine = ++picks;
       shell.status.textContent = v ? 'Measuring…' : '';
-      source = await loadSource(v);
-      shell.status.textContent = '';
-      refresh();
+      measuring = loadSource(v).then(
+        (st) => {
+          if (mine !== picks) return;
+          source = st;
+          shell.status.textContent = '';
+          refresh();
+        },
+        () => {
+          if (mine !== picks) return;
+          source = null;
+          shell.status.textContent = 'The source cannot be measured.';
+          refresh();
+        },
+      );
     }).el,
     slider({ label: 'Luminance', min: 1, max: 200, value: o.luminance, onInput: (v, c) => ((o.luminance = v), c && refresh()) }).el,
     slider({ label: 'Color Intensity', min: 0, max: 200, value: o.intensity, onInput: (v, c) => ((o.intensity = v), c && refresh()) }).el,
@@ -395,7 +515,10 @@ export async function matchColorDialog(e: Editor) {
   refresh();
   const ok = await shell.result;
   restore(e);
+  tiles.release();
   if (!ok) return;
+  // OK while the chosen source is still being measured applies that source.
+  await measuring;
   const adj = adjustment();
   await applyToLayer(e, 'Match Color', (image) => adjustInWorker(image, adj));
 }

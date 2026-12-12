@@ -19,9 +19,12 @@ export function proofingText(text, paragraphs) {
     for (const run of paragraph.runs) {
       const end = offset + run.text.length;
       // No-proofing text, text marked in another language (§17.3.2.20) and text already tracked as deleted are
-      // not checked: correcting a deleted word would bring it back.
+      // not checked: correcting a deleted word would bring it back. Deleted text is not there in the edited
+      // document, so the letters around it join (word joiners, which words keep and checking leaves out): with
+      // spaces, "colo[u]r" was checked as "colo" and "r".
       if ((run.noProof || foreignLanguage(run.fontLanguage) || run.revision?.type === 'del') && end > offset) {
-        pieces.push(text.slice(start, offset), ' '.repeat(end - offset));
+        const joined = run.revision?.type === 'del' && !run.noProof && !foreignLanguage(run.fontLanguage);
+        pieces.push(text.slice(start, offset), (joined ? '\u2060' : ' ').repeat(end - offset));
         start = end;
       }
       offset = end;
@@ -39,17 +42,22 @@ const INVISIBLE = /[\u00ad\u200b-\u200d\u2060\ufeff]/;
 export function wordsToCheck(text) {
   const words = [];
   const segmenter = new Intl.Segmenter('en', { granularity: 'word' });
+  // The stretch without white space the last word was in: where it ends, and whether it is an address.
+  let token = null;
   for (const segment of segmenter.segment(text)) {
     if (!segment.isWordLike) continue;
     const start = segment.index, end = start + segment.segment.length;
     // An address or path runs across several segments: skip each piece that sits inside one.
     // Any whitespace bounds the token, not only a space: paragraphs are joined by line breaks, and an
-    // address ending one paragraph must not exempt the first word of the next.
-    let before = start;
-    while (before > 0 && !/\s/.test(text[before - 1])) before--;
-    const after = text.slice(end).search(/[\s]/);
-    const token = text.slice(before, after < 0 ? text.length : end + after).replace(/[\s\u000b\f\n]+/g, '');
-    if (ADDRESS.test(token.replace(/[.,;:!?)"'’”]+$/, ''))) continue;
+    // address ending one paragraph must not exempt the first word of the next. The words of one token
+    // share it: read for each, a paragraph without spaces (Chinese, Thai) took time in its length squared.
+    if (!token || start >= token.end) {
+      let before = start;
+      while (before > 0 && !/\s/.test(text[before - 1])) before--;
+      const after = text.slice(end).search(/\s/), to = after < 0 ? text.length : end + after;
+      token = { end: to, address: ADDRESS.test(text.slice(before, to).replace(/[.,;:!?)"'’”]+$/, '')) };
+    }
+    if (token.address) continue;
     // Optional hyphens (manual hyphenation) and zero-width joiners and spaces are not letters: the word is checked
     // without them. `source[i]` is where the checked word's character i is in the segment.
     const source = [];
@@ -150,11 +158,26 @@ export function loadSpeller(base = document.baseURI) {
     ]);
     const engine = nspell(aff, dic);
     for (const word of personalWords()) engine.add(word);
-    return {
-      correct: word => engine.correct(word) || engine.correct(word.toLowerCase()) && word[0] === word[0].toUpperCase() && word.slice(1) === word.slice(1).toLowerCase(),
-      suggest: word => rankSuggestions(word, [...apostropheSuggestions(word, candidate => engine.correct(candidate)), ...engine.suggest(word)]),
-      add: word => { engine.add(word); addPersonalWord(word); },
-    };
+    return spellerFrom(engine);
   })().catch(error => { speller = null; throw error; });
   return speller;
+}
+
+/** An accented Latin letter, precomposed or with its combining mark; and a word with its accents taken off. */
+const ACCENTED = /[\u00c0-\u024f\u1e00-\u1eff]|\p{M}/u;
+const unaccented = word => word.normalize('NFD').replace(/\p{M}/gu, '').normalize('NFC');
+
+/**
+ * Spelling with a Hunspell engine ({ correct, suggest, add }). The word list is plain ASCII, so English words
+ * written with their accents (café, naïve, résumé, façade) are checked as their unaccented forms, which it has, as
+ * a word processor's English dictionary accepts both. The list cannot tell a wrong accent from a right one (cafè
+ * passes too). A letter that is no accented Latin letter (ø, æ, ß) is checked as it is.
+ */
+export function spellerFrom(engine) {
+  const known = word => engine.correct(word) || engine.correct(word.toLowerCase()) && word[0] === word[0].toUpperCase() && word.slice(1) === word.slice(1).toLowerCase();
+  return {
+    correct: word => known(word) || ACCENTED.test(word) && /^[\x00-\x7f]+$/.test(unaccented(word)) && known(unaccented(word)),
+    suggest: word => rankSuggestions(word, [...apostropheSuggestions(word, candidate => engine.correct(candidate)), ...engine.suggest(word)]),
+    add: word => { engine.add(word); addPersonalWord(word); },
+  };
 }

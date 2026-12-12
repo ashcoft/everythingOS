@@ -5,6 +5,7 @@ import {
   PDFHexString,
   PDFName,
   PDFNumber,
+  PDFString,
   StandardFontEmbedder,
   StandardFonts,
 } from 'pdf-lib';
@@ -16,7 +17,7 @@ import {
   removeAnnotationThread,
 } from './structure.js';
 import { annotationId } from './links.js';
-import { indexPageText, searchQuery } from './search.js';
+import { foldChar, indexPageText, searchQuery } from './search.js';
 import {
   contentReport,
   filterContent,
@@ -131,7 +132,7 @@ function parseDA(da) {
     ) || [1, 0, 0],
   };
 }
-function readMark(doc, index, ref) {
+function readMark(doc, index, ref, position) {
   const dict = doc.context.lookup(ref);
   if (!(dict instanceof PDFDict) || get(dict, 'Subtype') !== name('Redact')) return null;
   const areas = markAreas(dict);
@@ -142,7 +143,8 @@ function readMark(doc, index, ref) {
   const align = get(dict, 'Q')?.asNumber?.();
   return {
     page: index,
-    id: annotationId(ref),
+    // A dictionary written straight into /Annots is named by its place there ("direct:N").
+    id: annotationId(ref, position),
     ref,
     dict,
     rects: areas,
@@ -160,7 +162,7 @@ function readMark(doc, index, ref) {
 function pageMarks(doc, index) {
   const page = doc.getPage(index);
   return (annotationsOf(page)?.asArray() || [])
-    .map((ref) => readMark(doc, index, ref))
+    .map((ref, position) => readMark(doc, index, ref, position))
     .filter(Boolean);
 }
 
@@ -247,6 +249,15 @@ function markName() {
     .join('');
 }
 
+/**
+ * The areas and outline colour of each redaction mark on a page: what the viewer draws for a
+ * mark with no appearance of its own (as other tools may write them, with only /Rect,
+ * /QuadPoints, and colours), which PDF.js would otherwise not show at all.
+ */
+export function pageRedactionOutlines(doc, pageIndex) {
+  return pageMarks(doc, pageIndex).map(({ id, rects, outline }) => ({ id, rects, outline }));
+}
+
 /** Every redaction mark in the document, whichever application wrote it. */
 export function listRedactionMarks(doc) {
   const marks = [];
@@ -274,7 +285,10 @@ export function listRedactionMarks(doc) {
 export function removeRedactionMark(doc, pageIndex, id) {
   const mark = pageMarks(doc, pageIndex).find((m) => m.id === id);
   if (!mark) return false;
-  removeAnnotationThread(doc.getPage(pageIndex), mark.ref.toString());
+  removeAnnotationThread(
+    doc.getPage(pageIndex),
+    mark.ref instanceof PDFDict ? mark.id : mark.ref.toString(),
+  );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -385,7 +399,7 @@ function pruneParentTree(doc, root, keys) {
  * Structure elements describe their content with ActualText, Alt, and E. Clear them on elements
  * (and their ancestors) that own marked content which lost glyphs, so the tags cannot repeat it.
  */
-function clearStructText(doc, pageRef, mcids) {
+export function clearStructText(doc, pageRef, mcids) {
   const root = get(doc.catalog, 'StructTreeRoot');
   if (!(root instanceof PDFDict) || !mcids.size) return;
   const pending = [{ node: root, pg: undefined, chain: [] }];
@@ -426,6 +440,18 @@ function clearStructText(doc, pageRef, mcids) {
 const rectsOverlap = (a, b, epsilon = 0.01) =>
   Math.min(a[2], b[2]) - Math.max(a[0], b[0]) > epsilon &&
   Math.min(a[3], b[3]) - Math.max(a[1], b[1]) > epsilon;
+
+/** The characters of overlay text that its font, Helvetica, cannot draw (each once). */
+export function overlayTextUnsupported(text) {
+  const embedder = StandardFontEmbedder.for(StandardFonts.Helvetica);
+  return [
+    ...new Set(
+      [...String(text ?? '').replace(/[\r\n\t]+/g, ' ')].filter(
+        (c) => !embedder.encoding.canEncodeUnicodeCodePoint(c.codePointAt(0)),
+      ),
+    ),
+  ];
+}
 
 /** Overlay text drawn into one area, fitted (or at the mark's size), upright on the screen. */
 function overlayOps(text, area, mark, fontName, rotation) {
@@ -485,7 +511,28 @@ function overlayOps(text, area, mark, fontName, rotation) {
 
 /** Policy for filterContent: what lies under the areas goes. */
 function redactionPolicy(doc, areas, { codec } = {}) {
-  const hits = (quad) => areas.some(({ rect }) => quadOverlapsRect(quad, rect));
+  // A page found with many matches has hundreds of areas, nearly all far from any one glyph:
+  // comparing bounds first spares the exact test, which took most of the time to apply them.
+  const hits = (quad) => {
+    let x0 = Infinity,
+      y0 = Infinity,
+      x1 = -Infinity,
+      y1 = -Infinity;
+    for (const [x, y] of quad) {
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+    }
+    return areas.some(
+      ({ rect }) =>
+        x0 < rect[2] &&
+        x1 > rect[0] &&
+        y0 < rect[3] &&
+        y1 > rect[1] &&
+        quadOverlapsRect(quad, rect),
+    );
+  };
   // Pixels take the fill of the mark that covers them; overlapping marks apply in order.
   const groups = (quad) => {
     const byFill = new Map();
@@ -502,6 +549,9 @@ function redactionPolicy(doc, areas, { codec } = {}) {
     softMasks: true,
     glyph: (quad) => hits(quad),
     path: (bounds) => areas.some(({ rect }) => rectInside(bounds, rect)),
+    // A path partly under the areas (outlined text, a drawn signature) loses what lies under
+    // them; the rest is painted as before.
+    cutPath: (bounds) => areas.map(({ rect }) => rect).filter((rect) => rectsOverlap(bounds, rect)),
     async image({ object, ctm, resources }) {
       const quad = placementQuad(ctm);
       let stream = object,
@@ -570,6 +620,19 @@ function redactionPolicy(doc, areas, { codec } = {}) {
   };
 }
 
+/** Far beyond any page: an area that covers everything a page can draw. */
+const EVERYWHERE = [-1e9, -1e9, 1e9, 1e9];
+/** The union of a page's media and crop boxes. */
+function pageBounds(page) {
+  const xs = [],
+    ys = [];
+  for (const { x, y, width, height } of [page.getMediaBox(), page.getCropBox()]) {
+    xs.push(x, x + width);
+    ys.push(y, y + height);
+  }
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
+
 const fontRefs = new WeakMap();
 function overlayFont(doc) {
   let ref = fontRefs.get(doc.context);
@@ -614,13 +677,21 @@ export async function applyRedactions(doc, { pages, codec } = {}) {
   const removedAnnotations = new Set(),
     structKeys = new Set();
   let formRemoved = false;
+  // Overlay text the font cannot draw is left out; say so rather than drop it unseen.
+  const overlayGaps = new Set();
   for (const index of [...new Set(indices)].sort((a, b) => a - b)) {
     const marks = pageMarks(doc, index);
     if (!marks.length) continue;
     const page = doc.getPage(index);
     report.pages.push(index);
+    // A mark over the whole page (Redact pages) also takes what the page draws beyond its
+    // boxes: no reader shows that, but the file still holds it for anyone to read out.
+    const box = pageBounds(page);
     const areas = marks.flatMap((mark) =>
-      mark.rects.map((rect) => ({ rect, rgb: mark.fillRgb || [0, 0, 0] })),
+      mark.rects.map((rect) => ({
+        rect: rectInside(box, rect, 0.5) ? EVERYWHERE : rect,
+        rgb: mark.fillRgb || [0, 0, 0],
+      })),
     );
     const rects = areas.map((a) => a.rect);
 
@@ -699,6 +770,7 @@ export async function applyRedactions(doc, { pages, codec } = {}) {
             `q ${mark.fillRgb.map(num).join(' ')} rg ${num(x1)} ${num(y1)} ${num(x2 - x1)} ${num(y2 - y1)} re f Q`,
           );
         if (mark.overlayText) {
+          if (overlayTextUnsupported(mark.overlayText).length) overlayGaps.add(index + 1);
           if (!fontName) {
             let n = 1;
             while (fontDict.has(name(`RedactionFont${n}`))) n++;
@@ -747,6 +819,10 @@ export async function applyRedactions(doc, { pages, codec } = {}) {
     report.warnings.push(
       `${filtered.images.removed} image(s) could not be decoded and were removed entirely.`,
     );
+  if (overlayGaps.size)
+    report.warnings.push(
+      `Overlay text on ${overlayGaps.size === 1 ? 'page' : 'pages'} ${[...overlayGaps].join(', ')} has characters the overlay font cannot show; they were left out.`,
+    );
   return report;
 }
 
@@ -768,15 +844,26 @@ function luhn(digits) {
 const MONTH =
   '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
 
+// Hyphens as typed and as word processors set them: non-breaking hyphens keep a number on one
+// line, and en dashes and minus signs stand in for hyphens. Each is "-" in these patterns.
+const DASH = '\\u2010-\\u2015\\u2212-';
+
 /** Patterns for "Find text & redact". Each has a global regex and an optional validator. */
 export const REDACTION_PATTERNS = {
   phone: {
     label: 'Phone numbers',
-    regex: /(?<![\w+])(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|\d{2,4})(?:[\s.-]?\d{2,4}){1,3}(?![\w])/g,
+    // The first group can be one digit (+33 1 …, 1-800-…, a bracketed trunk 0), and up to four
+    // groups follow it (French numbers are five pairs); the validator bounds the digit count.
+    regex: new RegExp(
+      `(?<![\\w+])(?:\\+\\d{1,3}[\\s.${DASH}]?)?(?:\\(\\d{1,4}\\)|\\d{1,4})(?:[\\s.${DASH}]?\\d{2,4}){1,4}(?![\\w])`,
+      'g',
+    ),
     validate: (text) => {
       const digits = text.replace(/\D/g, '');
       // Ten digits for North American numbers; up to fifteen (E.164) with a country code.
-      return digits.length >= 10 && digits.length <= 15 && /[\s.()-]|^\+/.test(text);
+      return (
+        digits.length >= 10 && digits.length <= 15 && new RegExp(`[\\s.()${DASH}]|^\\+`).test(text)
+      );
     },
   },
   email: {
@@ -785,7 +872,7 @@ export const REDACTION_PATTERNS = {
   },
   creditCard: {
     label: 'Credit card numbers',
-    regex: /(?<![\d-])(?:\d[ -]?){12,18}\d(?![\d-])/g,
+    regex: new RegExp(`(?<![\\d${DASH}])(?:\\d[ ${DASH}]?){12,18}\\d(?![\\d${DASH}])`, 'g'),
     validate: (text) => {
       const digits = text.replace(/\D/g, '');
       return digits.length >= 13 && digits.length <= 19 && luhn(digits);
@@ -793,24 +880,31 @@ export const REDACTION_PATTERNS = {
   },
   ssn: {
     label: 'US Social Security numbers',
-    regex: /(?<![\d-])(?!000|666|9\d\d)\d{3}[- ](?!00)\d{2}[- ](?!0000)\d{4}(?![\d-])/g,
+    regex: new RegExp(
+      `(?<![\\d${DASH}])(?!000|666|9\\d\\d)\\d{3}[ ${DASH}](?!00)\\d{2}[ ${DASH}](?!0000)\\d{4}(?![\\d${DASH}])`,
+      'g',
+    ),
   },
   date: {
     label: 'Dates',
     regex: new RegExp(
       [
-        '\\b\\d{4}-\\d{1,2}-\\d{1,2}\\b',
-        '\\b\\d{1,2}[/.-]\\d{1,2}[/.-](?:\\d{4}|\\d{2})\\b',
+        // Year first, with one separator throughout (2024-01-05, 2024/01/05, 2024.01.05), not
+        // the start of a longer dotted number.
+        `(?<![\\d./])\\b\\d{4}([/.${DASH}])\\d{1,2}\\1\\d{1,2}\\b(?![/.${DASH}]\\d)`,
+        `\\b\\d{1,2}[/.${DASH}]\\d{1,2}[/.${DASH}](?:\\d{4}|\\d{2})\\b`,
         `\\b${MONTH}\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?,?\\s+\\d{4}\\b`,
         `\\b\\d{1,2}(?:st|nd|rd|th)?\\s+${MONTH}\\.?,?\\s+\\d{4}\\b`,
+        // Forms and spreadsheets: 05-Jan-2024, 5-Jan-24.
+        `\\b\\d{1,2}[${DASH}]${MONTH}[${DASH}](?:\\d{4}|\\d{2})\\b`,
       ].join('|'),
       'gi',
     ),
     validate: (text) => {
       const parts = text.match(/\d+/g)?.map(Number) || [];
-      if (/^\d{4}-/.test(text))
+      if (/^\d{4}\D/.test(text))
         return parts[1] >= 1 && parts[1] <= 12 && parts[2] >= 1 && parts[2] <= 31;
-      if (/^\d{1,2}[/.-]\d/.test(text))
+      if (/^\d{1,2}\D\d/.test(text))
         return (
           parts[0] >= 1 &&
           parts[1] >= 1 &&
@@ -886,6 +980,58 @@ export function findRedactionMatches(items, query, { measure, wholeWord = false 
   }
   return matches;
 }
+/** A text string of a PDF dictionary entry, or of each of an array's; '' for anything else. */
+function plainText(value) {
+  if (value instanceof PDFString || value instanceof PDFHexString) return value.decodeText();
+  if (value instanceof PDFArray)
+    return value
+      .asArray()
+      .map((_, i) => plainText(value.lookup(i)))
+      .filter(Boolean)
+      .join('\n');
+  return '';
+}
+/**
+ * What was typed into a page's form fields and comments, which the page's own text does not
+ * hold: "Find text & redact" searches it too, and a match marks the whole field or comment,
+ * which applying the mark removes. `query` is as for `findRedactionMatches`. Returns
+ * `[{ text, rects }]` with one rect, the field's or comment's.
+ */
+export function findAnnotationTextRects(doc, pageIndex, query, { wholeWord = false } = {}) {
+  const found = [];
+  for (const ref of annotationsOf(doc.getPage(pageIndex))?.asArray() || []) {
+    const dict = doc.context.lookup(ref);
+    if (!(dict instanceof PDFDict)) continue;
+    const subtype = get(dict, 'Subtype');
+    if (subtype === name('Popup') || subtype === name('Redact')) continue;
+    const rect = numbers(get(dict, 'Rect'));
+    if (rect?.length !== 4 || !rect.every(Number.isFinite)) continue;
+    const texts = [plainText(get(dict, 'Contents'))];
+    // A field's value can sit on the widget or on a parent field above it.
+    if (subtype === name('Widget'))
+      for (let node = dict, depth = 0; node instanceof PDFDict && depth < 32; depth++) {
+        if (node.has(name('V'))) {
+          texts.push(plainText(get(node, 'V')));
+          break;
+        }
+        node = get(node, 'Parent');
+      }
+    const bounds = [
+      Math.min(rect[0], rect[2]),
+      Math.min(rect[1], rect[3]),
+      Math.max(rect[0], rect[2]),
+      Math.max(rect[1], rect[3]),
+    ];
+    for (const text of texts.filter(Boolean))
+      for (const match of findRedactionMatches(
+        [{ str: text, transform: [1, 0, 0, 1, 0, 0], width: 1, height: 1 }],
+        query,
+        { wholeWord },
+      ))
+        found.push({ text: match.text, rects: [bounds] });
+  }
+  return found;
+}
 /**
  * Exact "Find text & redact": search the page's own glyphs (in content order, through Form
  * XObjects, including invisible OCR text) and return one rectangle per matched line run, built
@@ -895,8 +1041,145 @@ export function findRedactionMatches(items, query, { measure, wholeWord = false 
  * `report.unsearchable` is then set, so the page can be checked by eye.
  * Rects are drawn slightly inside the outer glyphs and their line, so applying them does not
  * reach kerned or tightly leaded neighbours. Returns `[{ text, rects }]`.
+ * Pass the same `cache` (a Map) to several searches of a page to read its glyphs only once.
  */
-export async function findTextRects(doc, pageIndex, query, { wholeWord = false, report } = {}) {
+export async function findTextRects(
+  doc,
+  pageIndex,
+  query,
+  { wholeWord = false, report, cache } = {},
+) {
+  let layout = cache?.get(pageIndex);
+  if (!layout) {
+    layout = await pageTextLayout(doc, pageIndex, report);
+    cache?.set(pageIndex, layout);
+  }
+  const { glyphs, text, original, owner, originalOwner, variants, dropped } = layout;
+  const ranges = [];
+  if (typeof query === 'string') {
+    const needle = searchQuery(query);
+    if (!needle) return [];
+    // The text as laid out, and as a reader types what wraps: a word broken at a line end
+    // whole (with its hyphen or without), a Thai or Chinese phrase without the line break.
+    for (const variant of [{ text, owner }, ...variants])
+      for (
+        let at = variant.text.indexOf(needle);
+        at >= 0;
+        at = variant.text.indexOf(needle, at + needle.length)
+      ) {
+        const before = variant.text[at - 1],
+          after = variant.text[at + needle.length];
+        if (wholeWord && (/[\p{L}\p{N}]/u.test(before || '') || /[\p{L}\p{N}]/u.test(after || '')))
+          continue;
+        ranges.push(variant.owner.slice(at, at + needle.length));
+      }
+  } else {
+    const pattern = query instanceof RegExp ? { regex: query } : query;
+    if (!(pattern?.regex instanceof RegExp)) throw new Error('Choose text or a pattern to find.');
+    const flags = pattern.regex.flags.includes('g')
+      ? pattern.regex.flags
+      : pattern.regex.flags + 'g';
+    const regex = new RegExp(pattern.regex.source, flags.includes('i') ? flags : flags + 'i');
+    for (const match of text.matchAll(regex)) {
+      if (!match[0]) continue;
+      ranges.push(owner.slice(match.index, match.index + match[0].length));
+    }
+  }
+  const matches = [];
+  const seen = new Set();
+  const found = ranges
+    .map((owners) => [...new Set(owners.filter((i) => i >= 0))].sort((a, b) => a - b))
+    .filter((indices) => indices.length)
+    .sort((a, b) => a[0] - b[0] || a.at(-1) - b.at(-1));
+  for (let indices of found) {
+    // A hyphen left out of a word found whole goes with it.
+    const all = new Set(indices);
+    for (const index of dropped) if (indices[0] < index && index < indices.at(-1)) all.add(index);
+    indices = [...all].sort((a, b) => a - b);
+    const key = indices.join(',');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const first = originalOwner.indexOf(indices[0]),
+      last = originalOwner.lastIndexOf(indices.at(-1));
+    const matchedText = original
+      .slice(first, last + 1)
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (typeof query !== 'string' && query.validate && !query.validate(matchedText)) continue;
+    const rects = runRects(glyphs, indices);
+    if (rects.length) matches.push({ text: matchedText, rects });
+  }
+  return matches;
+}
+const LINE_HYPHEN = /[-\u00ad\u2010]$/;
+// Scripts written without spaces between words: a line break inside them may join a phrase.
+const UNSPACED_SCRIPT =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}\u3000-\u303f\uff00-\uffef]/u;
+
+/** A page's glyphs and the searchable text they make, each character tied to its glyph. */
+async function pageTextLayout(doc, pageIndex, report) {
+  const glyphs = await pageGlyphs(doc, pageIndex, report);
+  // How each glyph follows the one before: on the same word (null), after a space ('space'),
+  // or on the next line after a hyphen that breaks a word ('hyphen') or inside a phrase of a
+  // script without spaces ('join').
+  const breaks = glyphs.map((glyph, i) => {
+    if (!i) return null;
+    const { line, gap } = sameLine(glyphs[i - 1], glyph);
+    if (line) return gap ? 'space' : null;
+    const before = glyphs[i - 1].text || '',
+      after = glyph.text || '';
+    const word = before.length > 1 ? before.slice(0, -1) : glyphs[i - 2]?.text || '';
+    if (LINE_HYPHEN.test(before) && /\p{L}$/u.test(word) && /^\p{Ll}/u.test(after)) return 'hyphen';
+    if (UNSPACED_SCRIPT.test(before.at(-1) || '') && UNSPACED_SCRIPT.test(after[0] || ''))
+      return 'join';
+    return 'space';
+  });
+  // Lay the glyphs out as text, with a space wherever the pen jumps (words, lines, columns).
+  // `wrap` lays out what wraps as a reader types it: 'hyphen' keeps a line-end hyphen, 'whole'
+  // leaves it out (the glyphs it leaves out are added to `dropped`).
+  const layOut = (wrap, dropped) => {
+    let text = '',
+      original = '';
+    const owner = [],
+      originalOwner = [];
+    const push = (char, index) => {
+      original += char;
+      originalOwner.push(index);
+      if (/\s/.test(char)) {
+        if (text && !text.endsWith(' ')) {
+          text += ' ';
+          owner.push(index);
+        }
+        return;
+      }
+      // Folded once per distinct character, as the Find bar does: a page repeats a few hundred
+      // of them, and folding each glyph afresh paused a search of a few hundred pages.
+      for (const folded of foldChar(char)) {
+        text += folded;
+        owner.push(index);
+      }
+    };
+    glyphs.forEach((glyph, i) => {
+      const kind = breaks[i];
+      if (kind === 'space' || (kind && !wrap)) push(' ', -1);
+      let chars = glyph.text;
+      if (wrap === 'whole' && breaks[i + 1] === 'hyphen') {
+        chars = chars.slice(0, -1);
+        if (!chars) dropped?.add(i);
+      }
+      for (const char of chars) push(char, i);
+    });
+    return { text, original, owner, originalOwner };
+  };
+  const layout = layOut(null);
+  const dropped = new Set();
+  const variants = breaks.some((kind) => kind === 'hyphen' || kind === 'join')
+    ? [layOut('whole', dropped), layOut('hyphen')]
+    : [];
+  return { glyphs, ...layout, variants, dropped };
+}
+/** Every glyph a page draws, in content order, with its quad, box, and text. */
+async function pageGlyphs(doc, pageIndex, report) {
   const page = doc.getPage(pageIndex);
   const glyphs = [];
   await filterContent(doc, {
@@ -912,95 +1195,106 @@ export async function findTextRects(doc, pageIndex, query, { wholeWord = false, 
       },
     },
   });
-  // Lay the glyphs out as text, with a space wherever the pen jumps (words, lines, columns).
-  let text = '',
-    original = '';
-  const owner = [],
-    originalOwner = [];
-  const sameLine = (a, b) => {
-    const [x0, y0] = a.quad[0],
-      [x1, y1] = a.quad[1],
-      [, , , [x3, y3]] = a.quad;
-    const length = Math.hypot(x1 - x0, y1 - y0) || 1,
-      height = Math.hypot(x3 - x0, y3 - y0) || 1;
-    const dx = (x1 - x0) / length,
-      dy = (y1 - y0) / length;
-    const ox = b.quad[0][0] - x1,
-      oy = b.quad[0][1] - y1;
-    const along = ox * dx + oy * dy,
-      across = -ox * dy + oy * dx;
-    return { line: Math.abs(across) < height * 0.5, gap: along > height * 0.2 || along < -height };
-  };
-  const push = (char, index) => {
-    original += char;
-    originalOwner.push(index);
-    if (/\s/.test(char)) {
-      if (text && !text.endsWith(' ')) {
-        text += ' ';
-        owner.push(index);
-      }
-      return;
-    }
-    for (const folded of searchQuery(char)) {
-      text += folded;
-      owner.push(index);
-    }
-  };
-  glyphs.forEach((glyph, i) => {
-    if (i) {
-      const { line, gap } = sameLine(glyphs[i - 1], glyph);
-      if (!line || gap) push(' ', -1);
-    }
-    for (const char of glyph.text) push(char, i);
+  return glyphs;
+}
+/** Whether a glyph follows another on its line, and whether the pen jumps between them. */
+function sameLine(a, b) {
+  const [x0, y0] = a.quad[0],
+    [x1, y1] = a.quad[1],
+    [, , , [x3, y3]] = a.quad;
+  const length = Math.hypot(x1 - x0, y1 - y0) || 1,
+    height = Math.hypot(x3 - x0, y3 - y0) || 1;
+  const dx = (x1 - x0) / length,
+    dy = (y1 - y0) / length;
+  const ox = b.quad[0][0] - x1,
+    oy = b.quad[0][1] - y1;
+  const along = ox * dx + oy * dy,
+    across = -ox * dy + oy * dx;
+  return { line: Math.abs(across) < height * 0.5, gap: along > height * 0.2 || along < -height };
+}
+/**
+ * One rect per run of the chosen glyphs (sorted indices) that sit together on one line. With
+ * `trim`, spaces at either end of a run are left out.
+ */
+function runRects(glyphs, indices, { trim = false } = {}) {
+  const runs = [];
+  for (const index of indices) {
+    const run = runs.at(-1);
+    if (run && index === run.at(-1) + 1 && sameLine(glyphs[index - 1], glyphs[index]).line)
+      run.push(index);
+    else runs.push([index]);
+  }
+  const blank = (i) => /^\s+$/.test(glyphs[i].text || '');
+  return runs
+    .map((run) => {
+      if (!trim) return run;
+      let start = 0,
+        end = run.length;
+      while (start < end && blank(run[start])) start++;
+      while (end > start && blank(run[end - 1])) end--;
+      return run.slice(start, end);
+    })
+    .filter((run) => run.length)
+    .map((run) => runRect(run.map((i) => glyphs[i])))
+    .filter(Boolean);
+}
+/**
+ * Redaction rects for a text selection: `quads` are its QuadPoints-style quads (8 numbers each:
+ * top left, top right, bottom left, bottom right, in PDF user space) as the page's text layer
+ * measures them. That layer's line boxes run past the glyphs, into the lines above and below
+ * when lines are set tightly, and applying them would take the neighbours' letters too. So the
+ * marks are placed on the page's own glyphs, drawn the way Find text and redact draws them: a
+ * glyph is chosen when the middle of its line lies in a quad's height and its box meets the
+ * quad along the line. A quad over no glyph is kept as it is, so nothing selected is left
+ * unmarked.
+ */
+export async function selectionRedactionRects(doc, pageIndex, quads) {
+  const areas = quads.filter((q) => q?.length === 8 && q.every(Number.isFinite));
+  const frames = areas.map((q) => {
+    const [ox, oy] = [q[0], q[1]];
+    const along = [q[2] - ox, q[3] - oy],
+      across = [q[4] - ox, q[5] - oy];
+    const length = Math.hypot(...along),
+      height = Math.hypot(...across);
+    if (!(length > 1e-6 && height > 1e-6)) return null;
+    const u = along.map((c) => c / length),
+      v = across.map((c) => c / height);
+    const project = ([x, y], axis) => (x - ox) * axis[0] + (y - oy) * axis[1];
+    return { u, v, length, height, project };
   });
-  const ranges = [];
-  if (typeof query === 'string') {
-    const needle = searchQuery(query);
-    if (!needle) return [];
-    for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + needle.length)) {
-      const before = text[at - 1],
-        after = text[at + needle.length];
-      if (wholeWord && (/[\p{L}\p{N}]/u.test(before || '') || /[\p{L}\p{N}]/u.test(after || '')))
-        continue;
-      ranges.push([at, at + needle.length]);
-    }
-  } else {
-    const pattern = query instanceof RegExp ? { regex: query } : query;
-    if (!(pattern?.regex instanceof RegExp)) throw new Error('Choose text or a pattern to find.');
-    const flags = pattern.regex.flags.includes('g')
-      ? pattern.regex.flags
-      : pattern.regex.flags + 'g';
-    const regex = new RegExp(pattern.regex.source, flags.includes('i') ? flags : flags + 'i');
-    for (const match of text.matchAll(regex)) {
-      if (!match[0]) continue;
-      ranges.push([match.index, match.index + match[0].length]);
-    }
+  const bounds = (q) => {
+    const xs = [q[0], q[2], q[4], q[6]],
+      ys = [q[1], q[3], q[5], q[7]];
+    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  };
+  let glyphs = [];
+  try {
+    glyphs = await pageGlyphs(doc, pageIndex);
+  } catch {
+    // A page whose content cannot be read keeps the selection's own boxes.
   }
-  const matches = [];
-  for (const [start, end] of ranges) {
-    const indices = [...new Set(owner.slice(start, end).filter((i) => i >= 0))].sort(
-      (a, b) => a - b,
-    );
-    if (!indices.length) continue;
-    const first = originalOwner.indexOf(indices[0]),
-      last = originalOwner.lastIndexOf(indices.at(-1));
-    const matchedText = original
-      .slice(first, last + 1)
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (typeof query !== 'string' && query.validate && !query.validate(matchedText)) continue;
-    // Runs of glyphs that sit on one line.
-    const runs = [];
-    for (const index of indices) {
-      const run = runs.at(-1);
-      if (run && index === run.at(-1) + 1 && sameLine(glyphs[index - 1], glyphs[index]).line)
-        run.push(index);
-      else runs.push([index]);
-    }
-    const rects = runs.map((run) => runRect(run.map((i) => glyphs[i]))).filter(Boolean);
-    if (rects.length) matches.push({ text: matchedText, rects });
-  }
-  return matches;
+  const covered = new Set();
+  const chosen = [];
+  glyphs.forEach((glyph, index) => {
+    const middle = boxPoint(glyph, 0.5, 0.5);
+    const hit = frames.findIndex((frame) => {
+      if (!frame) return false;
+      const depth = frame.project(middle, frame.v);
+      if (depth < 0 || depth > frame.height) return false;
+      const reach = glyph.quad.map((point) => frame.project(point, frame.u));
+      return Math.min(Math.max(...reach), frame.length) - Math.max(Math.min(...reach), 0) > 0.01;
+    });
+    if (hit < 0) return;
+    covered.add(hit);
+    chosen.push(index);
+  });
+  // The layer spaces its letters to fill each line, not exactly as the PDF does, so a space
+  // beside the selection can reach into it; it carries nothing to remove.
+  const rects = runRects(glyphs, chosen, { trim: true });
+  areas.forEach((q, i) => {
+    if (!covered.has(i)) rects.push(bounds(q));
+  });
+  return rects;
 }
 /** A point inside a glyph's box, at fractions (u across, v up) of the box. */
 function boxPoint(glyph, u, v) {
@@ -1027,7 +1321,49 @@ function runRect(run) {
   const xs = points.map((p) => p[0]),
     ys = points.map((p) => p[1]);
   const rect = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
-  return rect[2] - rect[0] > 0.1 && rect[3] - rect[1] > 0.1 ? rect : null;
+  if (!(rect[2] - rect[0] > 0.1 && rect[3] - rect[1] > 0.1)) return null;
+  return unsheared(run, rect) || rect;
+}
+/**
+ * Slanted text (an italic made by shearing upright letters) leans each letter's box into its
+ * neighbours': the rect around the run's boxes reaches the next word's first letter at the
+ * bottom and the previous word's last letter at the top, and applying it took them too. Along a
+ * horizontal or vertical line, keep the rect between the run's slanted ends instead, which
+ * still meets every letter of the run. Null for upright text, or when too little is left.
+ */
+function unsheared(run, rect) {
+  const [p0, p1, , p3] = run[0].quad;
+  const along = [p1[0] - p0[0], p1[1] - p0[1]],
+    up = [p3[0] - p0[0], p3[1] - p0[1]];
+  // The axis the line runs along: 0 for x, 1 for y. Other angles keep the plain rect.
+  const axis = Math.abs(along[0]) >= Math.abs(along[1]) ? 0 : 1;
+  const length = Math.abs(along[axis]),
+    height = Math.abs(up[1 - axis]);
+  if (!(length > 0 && height > 0) || Math.abs(along[1 - axis]) > length * 0.02) return null;
+  if (Math.abs(up[axis]) < height * 0.05) return null;
+  const forward = along[axis] > 0;
+  // Where an edge of the run (a line through two points of a glyph box) crosses the rect's
+  // low and high sides.
+  const low = rect[1 - axis],
+    high = rect[3 - axis];
+  const edge = (glyph, u) => {
+    const a = boxPoint(glyph, u, 0),
+      b = boxPoint(glyph, u, 1);
+    const span = b[1 - axis] - a[1 - axis];
+    if (!span) return null;
+    return [low, high].map((at) => a[axis] + ((b[axis] - a[axis]) * (at - a[1 - axis])) / span);
+  };
+  const start = edge(run[0], 0.1),
+    end = edge(run.at(-1), 0.9);
+  if (!start || !end) return null;
+  const from = forward ? Math.max(...start) : Math.min(...end),
+    to = forward ? Math.min(...end) : Math.max(...start);
+  // A rect much narrower than the run's letters would leave too much of them uncovered.
+  if (to - from < (rect[2 + axis] - rect[axis]) * 0.5) return null;
+  const out = [...rect];
+  out[axis] = from;
+  out[2 + axis] = to;
+  return out;
 }
 function originalText(items, index, start, end) {
   let text = '';

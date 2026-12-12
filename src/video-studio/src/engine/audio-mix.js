@@ -9,8 +9,9 @@
  */
 import { Input, BlobSource, ALL_FORMATS, AudioBufferSink } from 'mediabunny';
 import { US } from '../lib/time.js';
+import { abortable } from '../lib/abort.js';
 import { projectDuration } from '../model/timeline.js';
-import { loadDsp, mixRamp, resample, softClip } from '../media/dsp.js';
+import { loadDsp, mixRamp, resample, softClip, PeakLimiter } from '../media/dsp.js';
 import { audibleClips, gainAt } from './scene.js';
 import { ClipChain } from '../media/audio-fx.js';
 import { WsolaStretcher, readLinear } from '../media/stretch.js';
@@ -46,13 +47,48 @@ const abortError = () => new DOMException('Export canceled', 'AbortError');
  * own stream from it, so two clips of one file decode independently.
  * Returns null when the file has no decodable audio.
  */
-export function mediabunnyOpener(library) {
+/**
+ * Surround sound mixed down to two channels, as browsers do when they play it
+ * (the Web Audio rules): the center, where speech sits, and the surrounds go
+ * to both sides at -3 dB; the bass channel is left out. Everything that reads
+ * sound (the export mix, extracted audio, loudness, captions) keeps to the
+ * first two channels, so without this a 5.1 file lost its dialogue.
+ */
+export function stereoDown(channels) {
+  const n = channels.length;
+  if (n <= 2) return channels;
+  const len = channels[0].length;
+  const L = new Float32Array(len);
+  const R = new Float32Array(len);
+  const g = Math.SQRT1_2;
+  // [left gain, right gain] per channel: quad is L R SL SR; otherwise L R C (LFE) SL SR, then extra pairs.
+  const quad = n === 4;
+  const gains = channels.map((_, c) => {
+    if (c === 0) return [1, 0];
+    if (c === 1) return [0, 1];
+    if (quad) return c === 2 ? [0.5, 0] : [0, 0.5];
+    if (c === 2) return [g, g];
+    if (c === 3 && n >= 6) return [0, 0];
+    const side = (c - (n >= 6 ? 4 : 3)) % 2;
+    return side === 0 ? [g, 0] : [0, g];
+  });
+  if (quad) gains[0] = [0.5, 0], gains[1] = [0, 0.5];
+  for (let c = 0; c < n; c++) {
+    const [gl, gr] = gains[c];
+    const src = channels[c];
+    if (gl) for (let i = 0; i < len; i++) L[i] += src[i] * gl;
+    if (gr) for (let i = 0; i < len; i++) R[i] += src[i] * gr;
+  }
+  return [L, R];
+}
+
+export function mediabunnyOpener(library, { signal } = {}) {
   return async (asset) => {
-    const blob = await library.mediaBlob(asset);
+    const blob = await abortable(() => library.mediaBlob(asset), signal);
     const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
     try {
-      const track = await input.getPrimaryAudioTrack();
-      if (!track || !(await track.canDecode())) {
+      const track = await abortable(() => input.getPrimaryAudioTrack(), signal);
+      if (!track || !(await abortable(() => track.canDecode(), signal))) {
         input.dispose();
         return null;
       }
@@ -63,7 +99,7 @@ export function mediabunnyOpener(library) {
           for await (const { buffer, timestamp } of sink.buffers(Math.max(0, startSec))) {
             const channels = [];
             for (let c = 0; c < buffer.numberOfChannels; c++) channels.push(buffer.getChannelData(c));
-            yield { timestamp, sampleRate: buffer.sampleRate, channels };
+            yield { timestamp, sampleRate: buffer.sampleRate, channels: stereoDown(channels) };
           }
         },
         close: () => input.dispose(),
@@ -235,6 +271,30 @@ export function clipNeedsProcessing(clip) {
   return Boolean(chainSettings(clip)) || needsStretch(clip);
 }
 
+/** Audio inputs heard in a time range, excluding unrelated picture and display metadata. */
+export function audioMixSignature(project, { start, end }) {
+  // Flat references avoid repeatedly serializing shared parents or recursing through retained clocks.
+  const states = new WeakMap(), nodes = [], data = [];
+  const sound = c => {
+    if (!c) return null;
+    if (!states.has(c)) { states.set(c, nodes.length); nodes.push(c); }
+    return states.get(c);
+  };
+  const clocks = records => records?.map(r => [r.offset, r.source, sound(r.parent)]);
+  const timing = saved => saved && [saved.duration, clocks(saved.clock)];
+  const clips = audibleClips(project).map(({ clip }) => clip)
+    .filter(c => c.start < end && c.start + c.duration > start && project.assets[c.assetId])
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const inputs = clips.map(c => {
+    const a = project.assets[c.assetId];
+    return [c.id, sound(c), [a.id, a.kind, a.hash, a.ext, a.mime, a.size, a.duration, a.hasAudio]];
+  });
+  for (const c of nodes) data.push([c.type, c.assetId, c.start, c.in, c.duration, c.speed, c.speedCurve, c.keepPitch,
+    c.freeze, c.muted, c.disabled, c.volume, c.keyframes?.volume, c.fadeIn, c.fadeOut, c.audioFx,
+    c.motionOffset, c.clockOnly, clocks(c.inherited), timing(c.timing?.fadeIn), timing(c.timing?.fadeOut), sound(c.parent), sound(c.renderSource)]);
+  return JSON.stringify([inputs, data]);
+}
+
 /**
  * Sequential processed sound of one clip at the output rate: source read
  * through the time-stretcher (pitch kept) or the resampler (pitch follows
@@ -372,7 +432,7 @@ export async function* mixChunks(project, library, { start = 0, end, sampleRate 
   const stop = end ?? projectDuration(project);
   const total = Math.max(0, Math.round(((stop - start) * sampleRate) / US));
   const chunk = Math.max(GAIN_BLOCK, Math.round(chunkSeconds * sampleRate));
-  const open = openSource || mediabunnyOpener(library);
+  const open = openSource || mediabunnyOpener(library, { signal });
   const clips = audibleClips(project)
     .map(({ clip }) => clip)
     .filter((c) => c.start < stop && c.start + c.duration > start && project.assets[c.assetId])
@@ -384,6 +444,7 @@ export async function* mixChunks(project, library, { start = 0, end, sampleRate 
     let s = sources.get(asset.id);
     if (!s) {
       s = open(asset).catch((err) => {
+        if (signal?.aborted) throw abortError();
         onSkip?.(null, err);
         return null;
       });
@@ -397,6 +458,17 @@ export async function* mixChunks(project, library, { start = 0, end, sampleRate 
     } catch {
       /* the decoder may already be closed */
     }
+  };
+  // The limiter looks a few ms ahead: each chunk goes out once the next one is mixed.
+  const limiter = new PeakLimiter(sampleRate);
+  let held = null;
+  const release = (next) => {
+    const c = held;
+    limiter.process(c.channels, next?.channels || null);
+    for (const ch of c.channels) softClip(ch);
+    onProgress?.({ done: c.done, total });
+    held = next;
+    return c.mixed;
   };
   try {
     for (let done = 0; done < total; ) {
@@ -443,11 +515,12 @@ export async function* mixChunks(project, library, { start = 0, end, sampleRate 
         const firstSec = (clip.in + st.map(Math.max(0, t1 - clip.start))) / US;
         if (win.started) win.dropBefore(Math.min(firstSec * win.rate - 4, st.stream ? st.stream.keepFrom(win) : Infinity));
       }
-      for (const ch of out) softClip(ch);
       done += frames;
-      onProgress?.({ done, total });
-      yield { time: t0, frames, sampleRate, channels: out };
+      const mixed = { time: t0, frames, sampleRate, channels: out };
+      if (!held) held = { mixed, channels: out, done };
+      else yield release({ mixed, channels: out, done });
     }
+    if (held) yield release(null);
   } finally {
     for (const st of active.values()) await closeState(st);
     active.clear();

@@ -8,6 +8,7 @@
 
 import { h, announce } from '../lib/dom.js';
 import { icon } from '../ui/icons.js';
+import { beginBusy } from '../ui/busy.js';
 import { hotNumber, select } from '../ui/controls.js';
 import { Channel } from '../audio/channel.js';
 import { dsp } from '../audio/dsp.js';
@@ -62,6 +63,19 @@ export function planMatch(measure, s) {
   return { action: 'gain', gainDb: capped, note: `Limited to ${fmtDb(integrated + capped, 1)} LUFS by the true peak ceiling` };
 }
 
+/**
+ * Status text after matching with `plan`, given the loudness measured
+ * afterwards: { text, short } where `short` means the target was missed by
+ * more than the tolerance (limiting held the level down).
+ */
+export function matchOutcome(plan, after, s) {
+  const got = after?.integrated;
+  if (plan.action === 'limit' && Number.isFinite(got) && Math.abs(got - s.target) > s.tolerance + 0.05) {
+    return { text: `Gain with limiting: reached ${fmtDb(got, 1)} LUFS`, short: true };
+  }
+  return { text: plan.note || `Gain ${plan.gainDb >= 0 ? '+' : ''}${plan.gainDb.toFixed(1)} dB`, short: plan.action === 'gain' && Boolean(plan.note) };
+}
+
 /** Streams a document through a worker loudness session. */
 export async function measureLoudness(state, onProgress) {
   const chans = state.channels;
@@ -74,9 +88,11 @@ export async function measureLoudness(state, onProgress) {
       const n = Math.min(CHUNK, len - at);
       const block = chans.map((c) => c.toArray(at, at + n));
       // Sample peak and power here; the buffers move to the worker next.
+      // NaN and infinite samples count as silence, as the loudness meter treats them.
       for (const x of block) {
         for (let i = 0; i < x.length; i++) {
           const v = x[i];
+          if (!Number.isFinite(v)) continue;
           sq += v * v;
           if (v > peak) peak = v;
           else if (-v > peak) peak = -v;
@@ -146,6 +162,8 @@ export function loudnessPanel(app) {
   const entries = []; // { doc, measure, status, busy }
   let selected = null;
   let running = false;
+  // The files the last Run changed ({ doc, after }), so Undo can take that run back.
+  let lastRun = [];
 
   // Settings ------------------------------------------------------------------
   const p = prefs();
@@ -193,15 +211,26 @@ export function loudnessPanel(app) {
   // Toolbar and list ------------------------------------------------------------
   const tbtn = (ic, label, run) => h('button.icon-btn', { type: 'button', 'aria-label': label, title: label, onclick: run }, icon(ic, 15));
   const addAll = tbtn('file-plus', 'Add all open files', () => addDocs(app.documents));
-  const removeBtn = tbtn('minus', 'Remove the selected file', () => removeSelected());
+  const removeBtn = tbtn('minus', 'Remove the selected file', () => {
+    removeSelected();
+    if (removeBtn.disabled) addAll.focus();
+  });
   const clearBtn = tbtn('trash-2', 'Clear the list', () => {
     entries.length = 0;
     selected = null;
     renderRows();
+    // Clear is disabled now: move focus to Add rather than losing it.
+    addAll.focus();
   });
   const scanBtn = h('button.btn', { type: 'button', onclick: () => scanAll() }, 'Scan');
   const runBtn = h('button.btn.primary', { type: 'button', onclick: () => runAll() }, 'Run');
-  const toolbar = h('div.panel-toolbar.analysis-toolbar', addAll, removeBtn, clearBtn, h('div.spacer'), scanBtn, runBtn);
+  const undoBtn = h('button.btn', { type: 'button', title: 'Take back the last Run on every file it changed', onclick: () => undoRun() }, 'Undo');
+  // The settings fold away to leave the list more room (remembered).
+  const settingsBtn = h('button.icon-btn.match-settings-toggle', { type: 'button', 'aria-label': 'Match settings', title: 'Show or hide the match settings', 'aria-expanded': 'true', onclick: () => {
+    app.prefs.set('matchLoudnessSettingsHidden', !settingsGrid.hidden);
+    showSettings();
+  } }, icon('sliders-horizontal', 15));
+  const toolbar = h('div.panel-toolbar.analysis-toolbar', addAll, removeBtn, clearBtn, settingsBtn, h('div.spacer'), scanBtn, undoBtn, runBtn);
   const body = h('tbody');
   const table = h(
     'table.data-table.match-table',
@@ -224,6 +253,11 @@ export function loudnessPanel(app) {
   }, 'Export Settings...');
   const exportNote = h('span.match-export-note.faint');
   const exportBar = h('div.match-export', h('label.check', exportBox, h('span', 'Export')), exportBtn, exportNote);
+  const showSettings = () => {
+    settingsGrid.hidden = Boolean(app.prefs.get('matchLoudnessSettingsHidden'));
+    settingsBtn.setAttribute('aria-expanded', String(!settingsGrid.hidden));
+  };
+  showSettings();
   const el = h('div.analysis-panel.loudness-panel', toolbar, settingsGrid, h('div.table-scroll', table), exportBar, h('div.analysis-foot', status, liveMeter));
 
   const addDocs = (docs) => {
@@ -247,6 +281,7 @@ export function loudnessPanel(app) {
     removeBtn.disabled = busy || !selected;
     clearBtn.disabled = busy || !entries.length;
     addAll.disabled = busy;
+    undoBtn.disabled = busy || !lastRun.some(undoable);
     body.replaceChildren();
     if (!entries.length) {
       body.append(h('tr', h('td.empty-row', { colspan: '7' }, h('span.empty-text', 'Add open files to measure their loudness and match them to a target.'))));
@@ -269,6 +304,8 @@ export function loudnessPanel(app) {
             if (ev.key === 'Delete' || ev.key === 'Backspace') {
               selected = e.doc;
               removeSelected();
+              // The row is gone: keep focus on the row selected next (or Add when the list is empty).
+              (body.querySelector('[aria-selected=true]') || addAll).focus();
             } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
               const i = entries.indexOf(e) + (ev.key === 'ArrowDown' ? 1 : -1);
               if (entries[i]) {
@@ -307,30 +344,68 @@ export function loudnessPanel(app) {
     return e.measure;
   };
 
+  /** Scan and Run are disabled while working: returns a function that refocuses the one used. */
+  const holdFocus = () => {
+    const focused = document.activeElement;
+    const trigger = focused === scanBtn || focused === runBtn ? focused : null;
+    return () => {
+      const at = document.activeElement;
+      if (trigger && (at === document.body || !at)) trigger.focus();
+    };
+  };
+
   const scanAll = async () => {
     if (running) return;
+    const refocus = holdFocus();
     running = true;
+    // The app-wide busy line shows the work even when this panel is out of view.
+    const endBusy = beginBusy();
     try {
-      for (const e of entries) if (e.state !== e.doc.state || !e.measure) await scanOne(e);
+      // Closing/removing a row during an await must not shift the next file
+      // past the iterator. Still skip rows removed before their turn.
+      for (const e of entries.slice()) {
+        if (!entries.includes(e)) continue;
+        if (e.state !== e.doc.state || !e.measure) await scanOne(e);
+      }
       status.textContent = 'Scan complete.';
       announce('Loudness scan complete');
     } catch (err) {
       status.textContent = `Scan failed: ${err.message}`;
     } finally {
       running = false;
+      endBusy();
       renderRows();
+      refocus();
     }
+  };
+
+  // A file can be taken back while the run is still its latest change.
+  const undoable = (r) => app.documents.includes(r.doc) && r.doc.state === r.after && r.doc.history?.undoLabel === 'Match Loudness';
+  const undoRun = () => {
+    if (running) return;
+    const list = lastRun.filter(undoable);
+    for (const r of list) r.doc.history.undo();
+    const skipped = lastRun.length - list.length;
+    lastRun = [];
+    status.textContent = `Undid Match Loudness on ${list.length} file${list.length === 1 ? '' : 's'}.${skipped ? ` ${skipped} changed since and ${skipped === 1 ? 'was' : 'were'} left as they are.` : ''}`;
+    announce(status.textContent);
+    renderRows();
+    (undoBtn.disabled ? runBtn : undoBtn).focus();
   };
 
   const runAll = async () => {
     if (running) return;
     if (prefs().export) return exportAll();
+    const refocus = holdFocus();
     running = true;
+    const endBusy = beginBusy();
+    lastRun = [];
     const s = prefs();
     let changed = 0;
+    let short = 0;
     try {
-      for (const e of entries) {
-        if (!app.documents.includes(e.doc)) continue;
+      for (const e of entries.slice()) {
+        if (!entries.includes(e) || !app.documents.includes(e.doc)) continue;
         const m = e.state === e.doc.state && e.measure ? e.measure : await scanOne(e);
         const plan = planMatch(m, s);
         if (plan.action === 'skip') {
@@ -340,41 +415,58 @@ export function loudnessPanel(app) {
         }
         e.status = 'Processing...';
         renderRows();
-        const { state } = await applyMatch(e.doc.state, plan, s, (f) => {
+        const base = e.state;
+        const { state } = await applyMatch(base, plan, s, (f) => {
           e.status = `Processing ${Math.round(f * 100)}%`;
           renderRows();
         });
+        if (e.doc.state !== base) {
+          // Edited while measuring or processing: keep the edit (the row shows the change).
+          renderRows();
+          continue;
+        }
         commitWhole(e.doc, 'Match Loudness', state);
+        lastRun.push({ doc: e.doc, after: e.doc.state });
         changed++;
-        await scanOne(e);
-        e.status = plan.note || `Gain ${plan.gainDb >= 0 ? '+' : ''}${plan.gainDb.toFixed(1)} dB`;
+        const outcome = matchOutcome(plan, await scanOne(e), s);
+        if (outcome.short) short++;
+        e.status = outcome.text;
         renderRows();
       }
-      status.textContent = changed ? `Matched ${changed} file${changed === 1 ? '' : 's'} to ${s.target.toFixed(1)} LUFS.` : 'Nothing needed to change.';
+      const missed = short ? ` ${short} of them stayed below the target to keep the true peak ceiling.` : '';
+      status.textContent = changed ? `Matched ${changed} file${changed === 1 ? '' : 's'} to ${s.target.toFixed(1)} LUFS.${missed}` : 'Nothing needed to change.';
       announce(status.textContent);
     } catch (err) {
       status.textContent = `Matching failed: ${err.message}`;
     } finally {
       running = false;
+      endBusy();
       renderRows();
+      refocus();
     }
   };
 
   const exportAll = async () => {
+    const refocus = holdFocus();
     const s = prefs();
     const x = exportSettings();
-    const out = await outputWriter(app, x);
-    if (!out) return;
     running = true;
+    const endBusy = beginBusy();
+    renderRows();
     let written = 0;
     try {
-      for (const e of entries) {
-        if (!app.documents.includes(e.doc)) continue;
+      const out = await outputWriter(app, x);
+      if (!out) return;
+      for (const e of entries.slice()) {
+        if (!entries.includes(e) || !app.documents.includes(e.doc)) continue;
         const m = e.state === e.doc.state && e.measure ? e.measure : await scanOne(e);
         const plan = planMatch(m, s);
         e.status = 'Exporting...';
         renderRows();
-        const name = await exportMatched(e.doc, plan, s, x, {
+        // The plan belongs to the measured state; edits during the scan must
+        // not receive a gain or skip decision calculated for different audio.
+        const source = { name: e.doc.name, state: e.state };
+        const name = await exportMatched(source, plan, s, x, {
           write: (n, blob) => out.write(n, blob),
           onProgress: (f) => {
             e.status = `Exporting ${Math.round(f * 100)}%`;
@@ -392,7 +484,9 @@ export function loudnessPanel(app) {
       status.textContent = `Export failed: ${err.message}`;
     } finally {
       running = false;
+      endBusy();
       renderRows();
+      refocus();
     }
   };
 

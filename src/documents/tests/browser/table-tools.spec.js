@@ -254,3 +254,255 @@ test('the menu bar Table menu runs the table commands', async ({ page }) => {
   await page.getByRole('menuitem', { name: 'Rows Below', exact: true }).click();
   expect((await model(page)).tables[0].rows).toHaveLength(3);
 });
+
+// A heading row repeated at the top of each page is one row. Distribute Rows measured each repeated copy
+// as more height of that row, so a long table grew taller with every page it spans.
+test('Distribute Rows keeps a long table’s height when its heading row repeats on each page', async ({ page }) => {
+  await page.goto('/mock.html#/new');
+  await expect((await onTab(page, 'home')).getByRole('button', { name: 'Bold', exact: true })).toBeEnabled();
+  await input(page).focus();
+  const measured = () => page.evaluate(() => {
+    const e = window.__docs.current.view.engine, table = e.model.tables[0], tallest = new Map();
+    for (const c of e.layout.cells) if (c.tableId === table.id && !c.repeatedHeader) tallest.set(c.rowId, Math.max(tallest.get(c.rowId) || 0, c.height));
+    return { pages: e.layout.pages.length, repeated: e.layout.cells.some(c => c.tableId === table.id && c.repeatedHeader), heights: table.rows.map(r => Math.round(tallest.get(r.id) * 15)), set: table.rows.map(r => r.minHeight) };
+  });
+  await page.evaluate(() => {
+    const e = window.__docs.current.view.engine, m = e.model;
+    e.insertTable(60, 2);
+    m.selectCell(m.tables[0].rows[0].cells[0].id);
+    e.execute(() => m.replace('Heading\nwith\nfour lines'));
+    e.execute(() => m.setTableHeaderRows(1, m.tables[0]));
+    m.selectCell(m.tables[0].rows[5].cells[0].id); e.syncInput(); e.paint(); e.onSelection(); e.focus();
+  });
+  const before = await measured();
+  expect(before.pages).toBeGreaterThan(2);
+  expect(before.repeated).toBe(true);
+  const even = Math.round(before.heights.reduce((a, b) => a + b, 0) / before.heights.length);
+  await onTab(page, 'tableLayout');
+  await ribbon(page).getByRole('button', { name: 'Distribute Rows', exact: true }).click();
+  await expect.poll(async () => (await measured()).set[1]).toBe(even);
+  expect(new Set((await measured()).set)).toEqual(new Set([even]));
+});
+
+test('Shift+Down and Shift+Up from the start of a cell select that cell and the one below or above it', async ({ page }) => {
+  await newTable(page, 3, 3, []);
+  // Empty cells: the caret is always at the start of the cell's text.
+  await goToCell(page, 1, 1);
+  await input(page).press('Shift+ArrowDown');
+  await expect.poll(async () => (await model(page)).block).toEqual({ top: 1, bottom: 2, left: 1, right: 2 });
+  // Home forgets the column the earlier Up and Down keys kept.
+  await goToCell(page, 2, 1); await input(page).press('Home');
+  await input(page).press('Shift+ArrowUp');
+  await expect.poll(async () => (await model(page)).block).toEqual({ top: 1, bottom: 2, left: 1, right: 2 });
+  await goToCell(page, 0, 0); await input(page).press('Home');
+  await input(page).press('Shift+ArrowDown');
+  await expect.poll(async () => (await model(page)).block).toEqual({ top: 0, bottom: 1, left: 0, right: 1 });
+  // The block's command reaches only its cells.
+  await onTab(page, 'tableDesign');
+  await ribbon(page).getByRole('button', { name: 'Shading colors', exact: true }).click();
+  await page.locator('.menu-custom-grid .swatch').first().click();
+  expect((await model(page)).tables[0].rows.map(r => r.cells.map(c => c.shading || null))).toEqual([['000000', null, null], ['000000', null, null], [null, null, null]]);
+});
+
+test('a new table\'s row that reaches the bottom of a page breaks across it instead of leaving the page empty below the text', async ({ page }) => {
+  await page.goto('/mock.html#/new');
+  await expect((await onTab(page, 'home')).getByRole('button', { name: 'Bold', exact: true })).toBeEnabled();
+  await input(page).focus();
+  const pages = await page.evaluate(() => {
+    const e = window.__docs.current.view.engine, m = e.model;
+    e.execute(() => m.replace(Array.from({ length: 40 }, (_, i) => `Line ${i}`).join('\n') + '\n'));
+    e.insertTable(1, 1);
+    m.selectCell(m.tables[0].rows[0].cells[0].id);
+    e.execute(() => m.replace(Array.from({ length: 12 }, (_, i) => `Cell line ${i}`).join('\n')));
+    const page = text => e.layout.lines.find(l => l.start === m.text.indexOf(text)).page;
+    return { body: page('Line 39'), first: page('Cell line 0'), last: page('Cell line 11') };
+  });
+  // The row starts on the page the text before it ends on, and its last lines continue on the next.
+  expect(pages.first).toBe(pages.body);
+  expect(pages.last).toBe(pages.body + 1);
+});
+
+test('with cells selected, Shift+Right and Shift+Left grow and shrink the block a cell at a time', async ({ page }) => {
+  await newTable(page, 3, 3, ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon', 'Zeta', 'Eta', 'Theta', 'Iota']);
+  await goToCell(page, 0, 0); await input(page).press('Home');
+  await input(page).press('Shift+ArrowDown');
+  await expect.poll(async () => (await model(page)).block).toEqual({ top: 0, bottom: 1, left: 0, right: 1 });
+  await input(page).press('Shift+ArrowRight');
+  await expect.poll(async () => (await model(page)).block).toEqual({ top: 0, bottom: 1, left: 0, right: 2 });
+  await input(page).press('Shift+ArrowRight');
+  await expect.poll(async () => (await model(page)).block).toEqual({ top: 0, bottom: 1, left: 0, right: 3 });
+  // At the table's edge the block stays.
+  await input(page).press('Shift+ArrowRight');
+  await expect.poll(async () => (await model(page)).block).toEqual({ top: 0, bottom: 1, left: 0, right: 3 });
+  await input(page).press('Shift+ArrowLeft');
+  await expect.poll(async () => (await model(page)).block).toEqual({ top: 0, bottom: 1, left: 0, right: 2 });
+  await input(page).press('Shift+ArrowDown');
+  await expect.poll(async () => (await model(page)).block).toEqual({ top: 0, bottom: 2, left: 0, right: 2 });
+  // The block's cells are the ones a command reaches.
+  await onTab(page, 'tableDesign');
+  await ribbon(page).getByRole('button', { name: 'Shading colors', exact: true }).click();
+  await page.locator('.menu-custom-grid .swatch').first().click();
+  expect((await model(page)).tables[0].rows.map(r => r.cells.map(c => c.shading || null))).toEqual([['000000', '000000', null], ['000000', '000000', null], ['000000', '000000', null]]);
+});
+
+test('with cells selected, Shift+Down and Shift+Up go a row at a time past cells of several lines', async ({ page }) => {
+  await newTable(page, 2, 4, ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H']);
+  // Three lines in the first column's second cell.
+  await goToCell(page, 1, 0);
+  await page.evaluate(() => { const e = window.__docs.current.view.engine; e.execute(() => e.model.replace('C\nmore\nlines')); });
+  await goToCell(page, 0, 1); await input(page).press('End');
+  await input(page).press('Shift+ArrowLeft'); await input(page).press('Shift+ArrowLeft');
+  await expect.poll(async () => (await model(page)).block).toEqual({ top: 0, bottom: 0, left: 0, right: 2 });
+  await input(page).press('Shift+ArrowDown');
+  await expect.poll(async () => (await model(page)).block).toEqual({ top: 0, bottom: 1, left: 0, right: 2 });
+  await input(page).press('Shift+ArrowDown');
+  await expect.poll(async () => (await model(page)).block).toEqual({ top: 0, bottom: 2, left: 0, right: 2 });
+  await input(page).press('Shift+ArrowUp');
+  await expect.poll(async () => (await model(page)).block).toEqual({ top: 0, bottom: 1, left: 0, right: 2 });
+  // Down from the last row leaves the table, as before.
+  await input(page).press('Shift+ArrowDown'); await input(page).press('Shift+ArrowDown'); await input(page).press('Shift+ArrowDown');
+  await expect.poll(() => page.evaluate(() => { const m = window.__docs.current.view.engine.model; return m.selection.focus === m.text.length && !m.paragraphs.at(-1).cellId; })).toBe(true);
+});
+
+test('screen readers hear the table size on entering it and the row and column of each cell the caret moves to', async ({ page }) => {
+  await page.goto('/mock.html#/new');
+  await expect((await onTab(page, 'home')).getByRole('button', { name: 'Bold', exact: true })).toBeEnabled();
+  await input(page).focus();
+  await page.keyboard.type('Intro'); await page.keyboard.press('Enter');
+  await (await onTab(page, 'insert')).getByRole('button', { name: 'Insert table', exact: true }).click();
+  await page.getByRole('menuitem', { name: '3 columns, 2 rows' }).click();
+  const live = page.locator('.toast-root[aria-live="polite"]');
+  const spoken = () => live.locator('.visually-hidden').evaluateAll(nodes => nodes.map(n => n.textContent));
+  await expect.poll(spoken).toEqual(['Table, 2 rows, 3 columns. Row 1, column 1']);
+  await input(page).press('Tab');
+  await expect.poll(spoken).toEqual(['Table, 2 rows, 3 columns. Row 1, column 1', 'Row 1, column 2']);
+  // Typing and moving within a cell say nothing more; moving to another cell, or out of the table, does.
+  await page.keyboard.type('Two'); await input(page).press('ArrowLeft');
+  await input(page).press('ArrowDown');
+  await input(page).press('ArrowDown');
+  await expect.poll(spoken).toEqual(['Table, 2 rows, 3 columns. Row 1, column 1', 'Row 1, column 2', 'Row 2, column 2', 'Out of table']);
+});
+
+test('in a header, a table’s Width box shows its column width and sets it', async ({ page }) => {
+  await page.goto('/mock.html#/new');
+  await expect((await onTab(page, 'home')).getByRole('button', { name: 'Bold', exact: true })).toBeEnabled();
+  await input(page).focus();
+  await page.keyboard.type('Body');
+  await (await onTab(page, 'insert')).locator('#ribbon-panel-insert').getByRole('button', { name: 'Header', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Edit Header' }).click();
+  await expect(page.locator('#ribbon-tab-headerFooter')).toHaveAttribute('aria-selected', 'true');
+  await (await onTab(page, 'insert')).getByRole('button', { name: 'Insert table', exact: true }).click();
+  await page.getByRole('menuitem', { name: '2 columns, 2 rows' }).click();
+  await page.keyboard.type('Cell');
+  const layout = await onTab(page, 'tableLayout');
+  const width = layout.getByRole('spinbutton', { name: 'Width (in)', exact: true });
+  // Half of the 6.5 in between the margins, as in the body.
+  await expect(width).toHaveValue('3.25');
+  await width.fill('2'); await width.press('Enter');
+  expect(await page.evaluate(() => window.__docs.current.view.engine.model.tables[0].grid)).toEqual([2880, 4680]);
+});
+
+test('Delete in the paragraph between two tables of the same columns joins them; Undo parts them again', async ({ page }) => {
+  await newTable(page, 2, 2, ['A', 'B', 'C', 'D']);
+  await input(page).press('ControlOrMeta+End');
+  await (await onTab(page, 'insert')).getByRole('button', { name: 'Insert table', exact: true }).click();
+  await page.getByRole('menuitem', { name: '2 columns, 1 row' }).click();
+  await page.keyboard.type('E');
+  expect((await model(page)).tables).toHaveLength(2);
+  // The empty paragraph between them: Delete there.
+  await input(page).evaluate(el => { const at = el.value.indexOf('D') + 2; el.setSelectionRange(at, at); el.dispatchEvent(new Event('select', { bubbles: true })); });
+  await input(page).press('Delete');
+  expect(await texts(page)).toEqual([['A', 'B'], ['C', 'D'], ['E', '']]);
+  await page.getByRole('button', { name: 'Undo', exact: true }).click();
+  expect((await model(page)).tables).toHaveLength(2);
+});
+
+test('the Height box shows a row breaking across pages by its height on its first page, and stepping it keeps that height', async ({ page }) => {
+  await newTable(page, 2, 2, ['A', 'B', 'C', 'D']);
+  await page.evaluate(() => {
+    const e = window.__docs.current.view.engine;
+    e.execute(() => { const m = e.model, cell = m.tables[0].rows[0].cells[0]; m.selectCell(cell.id); m.replace(Array.from({ length: 90 }, (_, i) => `line ${i}`).join('\n')); return true; });
+  });
+  await goToCell(page, 0, 1);
+  const layout = await onTab(page, 'tableLayout');
+  const height = layout.getByRole('spinbutton', { name: 'Height (in)', exact: true });
+  // The row runs over several pages; the box shows its part on the first, within the box's 22 in.
+  const firstPart = await page.evaluate(() => { const e = window.__docs.current.view.engine, row = e.model.tables[0].rows[0]; return Math.max(...e.selectionLayout.cells.filter(c => c.rowId === row.id && c.page === 0).map(c => c.height)) * 15 / 1440; });
+  expect(await page.evaluate(() => new Set(window.__docs.current.view.engine.selectionLayout.cells.map(c => c.page)).size)).toBeGreaterThan(2);
+  await expect(height).toHaveValue(String(Number(firstPart.toFixed(2))));
+  await height.focus(); await height.press('ArrowUp'); await height.press('Enter');
+  const row = await page.evaluate(() => { const r = window.__docs.current.view.engine.model.tables[0].rows[0]; return { rule: r.heightRule, value: r.minHeight }; });
+  expect(row.rule).toBe('atLeast');
+  expect(Math.abs(row.value - Math.round((Number(firstPart.toFixed(2)) + 0.01) * 1440))).toBeLessThan(2);
+});
+
+test('typing in a table that AutoFits to the window keeps its columns’ proportions while the text fits', async ({ page }) => {
+  await page.goto('/mock.html#/new');
+  await expect((await onTab(page, 'home')).getByRole('button', { name: 'Bold', exact: true })).toBeEnabled();
+  await input(page).focus();
+  await (await onTab(page, 'insert')).getByRole('button', { name: 'Insert table', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Insert Table…' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Insert Table' });
+  await dialog.getByLabel('Number of columns').fill('3'); await dialog.getByLabel('Number of rows').fill('2');
+  await dialog.getByLabel('AutoFit to window').check();
+  await dialog.getByRole('button', { name: 'OK' }).click();
+  const widths = () => page.evaluate(() => { const e = window.__docs.current.view.engine, t = e.model.tables[0]; return t.rows[0].cells.map(c => Math.round(e.selectionLayout.cells.find(b => b.id === c.id).width)); });
+  const before = await widths();
+  await page.keyboard.type('x');
+  expect(await widths()).toEqual(before);
+  await page.keyboard.press('Tab'); await page.keyboard.type('a few short words');
+  expect(await widths()).toEqual(before);
+  // The columns share the window in percent (w:tcW pct).
+  expect(await page.evaluate(() => window.__docs.current.view.engine.model.tables[0].rows[0].cells.map(c => c.width.type))).toEqual(['pct', 'pct', 'pct']);
+});
+
+test('a whole table copied and pasted outside tables comes back as a table; Undo takes it away', async ({ page }) => {
+  await newTable(page, 3, 2, ['Name', 'Qty', 'Cost', 'Pens', '2', '4']);
+  await input(page).press('ControlOrMeta+End'); await page.keyboard.type('After');
+  await goToCell(page, 0, 0);
+  const layout = await onTab(page, 'tableLayout');
+  await layout.getByRole('button', { name: 'Select', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Select Table' }).click();
+  const copied = await input(page).evaluate(el => {
+    const data = new DataTransfer();
+    el.dispatchEvent(new ClipboardEvent('copy', { clipboardData: data, bubbles: true, cancelable: true }));
+    return { text: data.getData('text/plain'), html: data.getData('text/html') };
+  });
+  expect(copied.text).toBe('Name\tQty\tCost\nPens\t2\t4');
+  // Other applications get an HTML table.
+  expect(copied.html).toMatch(/^<table[^>]*style="border-collapse:collapse"/);
+  await input(page).press('ControlOrMeta+End');
+  await input(page).evaluate((el, { text, html }) => {
+    const data = new DataTransfer(); data.setData('text/plain', text); data.setData('text/html', html);
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  }, copied);
+  const after = await model(page);
+  expect(after.tables).toHaveLength(2);
+  expect(after.tables[1].rows.map(r => r.cells.map(c => c.text))).toEqual([['Name', 'Qty', 'Cost'], ['Pens', '2', '4']]);
+  expect(after.tables[1].grid).toEqual(after.tables[0].grid);
+  await page.getByRole('button', { name: 'Undo', exact: true }).click();
+  expect((await model(page)).tables).toHaveLength(1);
+});
+
+test('a table copied from another application pastes as a table outside tables, and as text in one', async ({ page }) => {
+  await page.goto('/mock.html#/new');
+  await expect((await onTab(page, 'home')).getByRole('button', { name: 'Bold', exact: true })).toBeEnabled();
+  await input(page).focus();
+  await page.keyboard.type('Intro'); await page.keyboard.press('Enter');
+  const paste = (text, html) => input(page).evaluate((el, [text, html]) => {
+    const data = new DataTransfer(); data.setData('text/plain', text); data.setData('text/html', html);
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  }, [text, html]);
+  const html = '<html><body><!--StartFragment--><table><tr><th>Name</th><th>Qty</th></tr><tr><td>Pens</td><td>2</td></tr></table><!--EndFragment--></body></html>';
+  await paste('Name\tQty\nPens\t2', html);
+  const after = await model(page);
+  expect(after.tables).toHaveLength(1);
+  expect(after.tables[0].rows.map(r => r.cells.map(c => c.text))).toEqual([['Name', 'Qty'], ['Pens', '2']]);
+  // In a cell, the same paste is its text.
+  await goToCell(page, 1, 1);
+  await paste('Name\tQty\nPens\t2', html);
+  expect((await model(page)).tables).toHaveLength(1);
+  await page.getByRole('button', { name: 'Undo', exact: true }).click();
+  await page.getByRole('button', { name: 'Undo', exact: true }).click();
+  expect((await model(page)).tables).toHaveLength(0);
+});

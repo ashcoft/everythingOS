@@ -16,19 +16,25 @@ import { baseName } from '../audio/decode.js';
 import * as puter from '../storage/puter.js';
 import { shortcutsDialog } from '../ui/shortcuts-dialog.js';
 import { preferencesDialog } from '../ui/preferences.js';
-import { deleteSmoothFrames, zoomInFactor } from '../editor/view-prefs.js';
+import { deleteSmoothFrames, zoomInFactor, MIN_VIEW_FRAMES } from '../editor/view-prefs.js';
 import { shuttleCommands } from './shuttle.js';
-import { mixPasteDialog, convertSampleTypeDialog, interpretRateDialog } from './edit-dialogs.js';
+import { mixPasteDialog, mixPasteAgain, convertSampleTypeDialog, interpretRateDialog } from './edit-dialogs.js';
+import { rateField, RATE_PROBLEM } from '../ui/rate-field.js';
+import { saveSmallFile } from '../export/save-file.js';
 
 const audio = (app) => (app.active?.kind === 'audio' ? app.active : null);
+/** Files to open: from Puter when signed in (as File > Open does), else from this device. */
+const pickAudioFiles = async () => (puter.sdk() && puter.isSignedIn() ? puter.pickFiles({ multiple: true }) : pickLocalFiles());
 const hasAudio = (app) => Boolean(audio(app));
 const hasSel = (app) => Boolean(audio(app)?.hasSelection);
 const anyDoc = (app) => Boolean(app.active);
 
-/** Resamples clip channels to `rate` when needed (paste between files). */
-async function conformRate(clip, rate) {
-  if (!clip || clip.sampleRate === rate) return clip;
+/** Resamples to the destination's current rate, which may change while DSP loads. */
+async function conformRate(clip, doc) {
+  if (!clip || clip.sampleRate === doc.sampleRate) return clip;
   const d = await dsp();
+  const rate = doc.sampleRate;
+  if (clip.sampleRate === rate) return clip;
   return {
     sampleRate: rate,
     channels: clip.channels.map((c) => Channel.fromSamples(d.resample(c.toArray(), clip.sampleRate, rate))),
@@ -38,21 +44,30 @@ async function conformRate(clip, rate) {
 /** Clipboard data for the selection; markers inside it come along when Preferences say so. */
 function clipFromSelection(app, doc) {
   const [a, b] = doc.hasSelection ? [doc.selection.start, doc.selection.end] : [0, 0];
-  const clip = { type: 'audio', ...E.copyRange(doc.state, a, b, doc.channelMask) };
+  // The bit depth goes along so Copy to New and Paste to New make a file of the same type.
+  const clip = { type: 'audio', ...E.copyRange(doc.state, a, b, doc.channelMask), bitDepth: doc.info.bitDepth };
   if (app.prefs.get('markersWithClipboard')) clip.markers = E.markersInRange(doc.state.markers, a, b);
   return clip;
 }
 
-/** Adds clipboard markers (relative to the clip, at `fromRate`) to a state at frame `at`. */
-function withClipMarkers(app, state, clip, at, fromRate) {
+/**
+ * Adds clipboard markers (relative to the clip, at `fromRate`) to a state where the clip was
+ * pasted as `frames` frames at `at`.
+ */
+function withClipMarkers(app, state, clip, at, fromRate, frames) {
   if (!clip?.markers?.length || !app.prefs.get('markersWithClipboard')) return state;
   const ratio = state.sampleRate / (fromRate || state.sampleRate);
-  const added = clip.markers.map((m) => createMarker({ ...m, start: at + m.start * ratio, duration: m.duration * ratio }));
+  // Both ends scale, so a range ending with the clip does not run past the pasted audio.
+  const to = (f) => Math.min(at + frames, at + Math.round(f * ratio));
+  const added = clip.markers.map((m) => {
+    const start = to(m.start);
+    return createMarker({ ...m, start, duration: to(m.start + m.duration) - start });
+  });
   return { ...state, markers: sortMarkers([...state.markers, ...added]) };
 }
 
 function newDocFromClip(app, clip, name) {
-  const doc = new AudioFile({ name: app.uniqueName(name || 'Untitled'), sampleRate: clip.sampleRate, channels: clip.channels.slice(), markers: app.prefs.get('markersWithClipboard') ? (clip.markers || []).map((m) => createMarker(m)) : [] });
+  const doc = new AudioFile({ name: app.uniqueName(name || 'Untitled'), sampleRate: clip.sampleRate, channels: clip.channels.slice(), markers: app.prefs.get('markersWithClipboard') ? (clip.markers || []).map((m) => createMarker(m)) : [], info: clip.bitDepth ? { bitDepth: clip.bitDepth } : {} });
   app.addDocument(doc);
   return doc;
 }
@@ -61,11 +76,8 @@ function newDocFromClip(app, clip, name) {
 
 async function newAudioDialog(app, { title = 'New Audio File', name } = {}) {
   const nameInput = h('input.input', { type: 'text', value: name || app.uniqueName('Untitled'), 'aria-label': 'File name', style: { width: '100%' } });
-  const rate = h(
-    'select.select',
-    { 'aria-label': 'Sample rate' },
-    [8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000].map((r) => h('option', { value: r, selected: r === app.prefs.get('defaultRate') }, `${r} Hz`)),
-  );
+  const rate = rateField(app.prefs.get('defaultRate') || 48000);
+  const error = h('div.dlg-error', { role: 'alert' });
   const channels = h('select.select', { 'aria-label': 'Channels' }, h('option', { value: '1', selected: app.prefs.get('defaultChannels') === 1 }, 'Mono'), h('option', { value: '2', selected: app.prefs.get('defaultChannels') !== 1 }, 'Stereo'));
   const bits = h('select.select', { 'aria-label': 'Bit depth' }, [8, 16, 24, 32].map((b) => h('option', { value: b, selected: b === 32 }, b === 32 ? '32 (float)' : String(b))));
   const r = await openDialog({
@@ -75,40 +87,68 @@ async function newAudioDialog(app, { title = 'New Audio File', name } = {}) {
       h('label', 'File Name:'),
       nameInput,
       h('label', 'Sample Rate:'),
-      rate,
+      rate.el,
       h('label', 'Channels:'),
       channels,
       h('label', 'Bit Depth:'),
-      bits,
+      h('div.row', bits, h('span.muted', 'bits')),
+      h('span'),
+      error,
     ),
     buttons: [
       { label: 'Cancel', value: null },
       { label: 'OK', value: 'ok', primary: true },
     ],
+    onSubmit: () => {
+      error.textContent = rate.value() ? '' : RATE_PROBLEM;
+      if (!rate.value()) rate.input.focus();
+      return Boolean(rate.value());
+    },
   });
   if (r !== 'ok') return null;
-  app.prefs.set('defaultRate', Number(rate.value));
+  app.prefs.set('defaultRate', rate.value());
   app.prefs.set('defaultChannels', Number(channels.value));
-  return { name: nameInput.value.trim() || 'Untitled', sampleRate: Number(rate.value), channels: Number(channels.value), bitDepth: Number(bits.value) };
+  return { name: nameInput.value.trim() || 'Untitled', sampleRate: rate.value(), channels: Number(channels.value), bitDepth: Number(bits.value) };
 }
 
-async function durationDialog(app, title, label) {
+/** Longest silence Insert Silence adds (s): far beyond real use, short of what stalls the tab. */
+export const MAX_INSERT_SECONDS = 24 * 3600;
+
+/**
+ * Asks for a duration in the current time format; starts from the last one used (`pref`, in
+ * seconds) and checks it before closing. Resolves frames or null.
+ */
+async function durationDialog(app, title, label, { pref = 'insertSilenceSeconds' } = {}) {
   const doc = audio(app);
-  const input = h('input.input', { type: 'text', value: app.formatTime(doc.sampleRate, doc.sampleRate), 'aria-label': label, style: { width: '160px' } });
+  const last = Number(app.prefs.get(pref));
+  const initial = Math.round((last > 0 && last <= MAX_INSERT_SECONDS ? last : 1) * doc.sampleRate);
+  const input = h('input.input', { type: 'text', value: app.formatTime(initial, doc.sampleRate), 'aria-label': label, 'aria-describedby': 'duration-error', style: { width: '160px' }, spellcheck: 'false' });
+  const error = h('div.dlg-error', { id: 'duration-error', role: 'alert' });
+  const hint = h('div.faint', `In the time display format (${app.formatTime(doc.sampleRate * 90, doc.sampleRate)} is 90 seconds).`);
+  let frames = null;
   const r = await openDialog({
     title,
-    body: h('div.form-grid', h('label', `${label}:`), input),
+    body: h('div.dlg-stack', h('div.form-grid', h('label', { for: 'duration-input' }, `${label}:`), Object.assign(input, { id: 'duration-input' })), hint, error),
     buttons: [
       { label: 'Cancel', value: null },
       { label: 'OK', value: 'ok', primary: true },
     ],
+    onSubmit: () => {
+      const f = parseTime(input.value, doc.sampleRate, app.prefs.get('timeFormat'), app.timeOptions());
+      const problem = !Number.isFinite(f) || f <= 0 ? 'Enter a duration greater than zero.' : f > MAX_INSERT_SECONDS * doc.sampleRate ? 'Enter a duration of 24 hours or less.' : '';
+      error.textContent = problem;
+      input.setAttribute('aria-invalid', String(Boolean(problem)));
+      if (problem) {
+        input.focus();
+        input.select();
+        return false;
+      }
+      frames = f;
+      return true;
+    },
   });
-  if (r !== 'ok') return null;
-  const frames = parseTime(input.value, doc.sampleRate, app.prefs.get('timeFormat'), app.timeOptions());
-  if (!Number.isFinite(frames) || frames <= 0) {
-    app.notify('Enter a duration greater than zero.', { error: true });
-    return null;
-  }
+  if (r !== 'ok' || !frames) return null;
+  app.prefs.set(pref, frames / doc.sampleRate);
   return frames;
 }
 
@@ -141,9 +181,16 @@ function aboutDialog() {
 
 export function installCoreCommands(app) {
   const C = app.commands;
+  const appendDestinationOpen = (doc) => {
+    if (app.documents.includes(doc)) return true;
+    app.notify('Append stopped because the destination file was closed. Imported files remain open.', { error: true });
+    return false;
+  };
   const markersOf = (args) => {
     const doc = audio(app);
-    const ids = args?.ids?.length ? args.ids : app.selectedMarkerIds?.() || [];
+    // The Markers panel's selection; without that panel (it is created when first shown),
+    // the markers selected on the editor's time ruler.
+    const ids = args?.ids?.length ? args.ids : app.selectedMarkerIds?.() || [...(app.currentView?.()?.selectedMarkers || [])];
     return doc ? doc.state.markers.filter((m) => ids.includes(m.id)) : [];
   };
 
@@ -169,12 +216,16 @@ export function installCoreCommands(app) {
       enabled: hasAudio,
       run: async () => {
         const doc = audio(app);
-        const files = await pickLocalFiles();
+        const files = await pickAudioFiles();
         for (const f of files) {
           const [opened] = await openFiles(app, [f], { activate: false });
           if (!opened) continue;
-          const clip = await conformRate({ sampleRate: opened.sampleRate, channels: opened.state.channels }, doc.sampleRate);
-          app.closeDocument(opened, { force: true });
+          if (!appendDestinationOpen(doc)) return false;
+          const clip = await conformRate({ sampleRate: opened.sampleRate, channels: opened.state.channels }, doc);
+          if (!appendDestinationOpen(doc)) return false;
+          // The source is visible while preparation runs; keep any new edits
+          // or capture that has not reached its first waveform update yet.
+          if (!opened.dirty && app.recorder?.document !== opened) app.closeDocument(opened);
           doc.apply('Append', E.insertClip(doc.state, doc.length, clip));
         }
       },
@@ -183,14 +234,16 @@ export function installCoreCommands(app) {
       id: 'file.appendNew',
       label: 'To New...',
       run: async () => {
-        const files = await pickLocalFiles();
+        const files = await pickAudioFiles();
         const docs = await openFiles(app, files, { activate: false });
         if (!docs.length) return;
         const first = docs[0];
+        if (!appendDestinationOpen(first)) return false;
         for (const d of docs.slice(1)) {
-          const clip = await conformRate({ sampleRate: d.sampleRate, channels: d.state.channels }, first.sampleRate);
+          const clip = await conformRate({ sampleRate: d.sampleRate, channels: d.state.channels }, first);
+          if (!appendDestinationOpen(first)) return false;
           first.apply('Append', E.insertClip(first.state, first.length, clip));
-          app.closeDocument(d, { force: true });
+          if (!d.dirty && app.recorder?.document !== d) app.closeDocument(d);
         }
         app.activate(first);
       },
@@ -212,7 +265,9 @@ export function installCoreCommands(app) {
       shortcut: 'Mod+Shift+W',
       enabled: (a) => a.documents.length > 0,
       run: async () => {
-        for (const d of app.documents.slice()) if (!(await app.closeDocument(d))) return;
+        const docs = app.documents.slice();
+        const batch = { others: docs.filter((d) => d.dirty).length - 1, answer: null };
+        for (const d of docs) if (!(await app.closeDocument(d, { batch }))) return;
       },
     },
     { id: 'file.save', label: 'Save', shortcut: 'Mod+S', enabled: hasAudio, run: () => saveDocument(app, audio(app)) },
@@ -238,21 +293,29 @@ export function installCoreCommands(app) {
       run: async () => {
         const current = app.active;
         for (const d of app.documents.filter((x) => x.dirty)) {
+          // Earlier uploads may finish after a queued file was closed/discarded.
+          if (!app.documents.includes(d)) continue;
           app.activate(d);
           await C.run('file.save');
         }
-        app.activate(current);
+        if (!current || app.documents.includes(current)) app.activate(current);
       },
     },
     {
       id: 'file.revert',
       label: 'Revert',
-      enabled: (a) => Boolean(a.active?.dirty && a.active.history),
+      enabled: (a) => Boolean(a.active?.dirty && a.active.history && a.active.savedStateKnown !== false),
       run: async () => {
         const doc = app.active;
         if (!(await confirmDialog({ title: 'Revert', message: `Discard all changes to "${doc.name}" since it was last saved?`, confirm: 'Revert', danger: true }))) return;
+        if (doc.savedStateKnown === false) return;
+        if (typeof doc.revertToSaved === 'function') { doc.revertToSaved(); return; }
         const i = doc.history.entries.findIndex((e) => e.state === doc.savedState);
-        doc.history.goTo(i >= 0 ? i : 0);
+        if (i >= 0) doc.history.goTo(i);
+        // The saved state can be gone from the history (cleared, trimmed, or
+        // rewritten by marker changes kept out of it): restore it as a new step.
+        else if (doc.savedState && doc.apply) doc.apply('Revert', doc.savedState);
+        else doc.history.goTo(0);
       },
     },
     {
@@ -267,15 +330,20 @@ export function installCoreCommands(app) {
     { id: 'file.properties', label: 'File Info', enabled: anyDoc, run: () => app.dock.openPanel('properties') },
     {
       id: 'file.exportMarkers',
-      label: 'Markers...',
-      enabled: (a) => Boolean(audio(a)?.state.markers.length),
-      run: () => {
-        const doc = audio(app);
+      label: 'Selected Markers to CSV...',
+      enabled: (a) => Boolean(a.active?.state?.markers?.length),
+      run: async (a, args) => {
+        const doc = app.active;
+        // The markers selected in the Markers panel (or handed over by its toolbar), else all of them.
+        const ids = new Set(args?.ids || app.selectedMarkerIds?.() || []);
+        const chosen = doc.state.markers.filter((m) => ids.has(m.id));
+        const markers = chosen.length ? chosen : doc.state.markers;
         // Sample columns keep positions exact when the list is imported again.
         const rows = [['Name', 'Start', 'Duration', 'Time Format', 'Type', 'Description', 'Start Samples', 'Duration Samples', 'Sample Rate']];
-        for (const m of doc.state.markers) rows.push([m.name, app.formatTime(m.start, doc.sampleRate), app.formatTime(m.duration, doc.sampleRate), app.prefs.get('timeFormat'), m.type, m.description || '', m.start, m.duration, doc.sampleRate]);
+        for (const m of markers) rows.push([m.name, app.formatTime(m.start, doc.sampleRate), app.formatTime(m.duration, doc.sampleRate), app.prefs.get('timeFormat'), m.type, m.description || '', m.start, m.duration, doc.sampleRate]);
         const csv = rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join('\t')).join('\n');
-        downloadBlob(new Blob([csv], { type: 'text/csv' }), `${baseName(doc.name)} Markers.csv`);
+        const saved = await saveSmallFile(app, new Blob([csv], { type: 'text/csv' }), `${baseName(doc.name)} Markers.csv`, { title: 'Export Selected Markers to CSV', ext: '.csv', pref: 'markerExportFolder' });
+        if (saved) app.setStatus(`Exported ${markers.length} marker${markers.length === 1 ? '' : 's'}${chosen.length ? ' (the selection)' : ''}${saved.type === 'puter' ? ` to ${saved.path}` : ''}`);
       },
     },
 
@@ -314,6 +382,7 @@ export function installCoreCommands(app) {
       label: 'Cut',
       shortcut: 'Mod+X',
       enabled: hasSel,
+      repeatable: true,
       run: () => {
         const doc = audio(app);
         app.clipboard = clipFromSelection(app, doc);
@@ -328,24 +397,36 @@ export function installCoreCommands(app) {
       label: 'Paste',
       shortcut: 'Mod+V',
       enabled: (a) => hasAudio(a) && a.clipboard?.type === 'audio',
+      repeatable: true,
       run: async () => {
         const doc = audio(app);
-        const clip = await conformRate(app.clipboard, doc.sampleRate);
+        // The clipboard as it was when Paste ran (another can be chosen while a clip is resampled).
+        const source = app.clipboard;
+        const clip = await conformRate(source, doc);
         const n = clip.channels[0]?.length ?? 0;
         const at = doc.hasSelection ? doc.selection.start : doc.cursor;
         let state = doc.hasSelection ? E.replaceRange(doc.state, doc.selection.start, doc.selection.end, clip, doc.channelMask) : E.insertClip(doc.state, at, clip, doc.channelMask);
-        if (!doc.channelMask) state = withClipMarkers(app, state, app.clipboard, at, app.clipboard.sampleRate);
+        if (!doc.channelMask) state = withClipMarkers(app, state, source, at, source.sampleRate, n);
         doc.apply('Paste', state, { selection: { start: at, end: at + n }, cursor: at });
       },
     },
     { id: 'edit.pasteToNew', label: 'Paste to New', shortcut: 'Mod+Alt+V', enabled: (a) => a.clipboard?.type === 'audio', run: () => newDocFromClip(app, app.clipboard, 'Untitled') },
-    { id: 'edit.mixPaste', label: 'Mix Paste...', shortcut: 'Mod+Shift+V', enabled: hasAudio, run: () => mixPasteDialog(app, { doc: audio(app), conformRate }) },
+    {
+      id: 'edit.mixPaste',
+      label: 'Mix Paste...',
+      shortcut: 'Mod+Shift+V',
+      enabled: hasAudio,
+      repeatable: true,
+      // Repeat Without Dialog mixes the current clipboard in again with the last settings.
+      run: (a, args) => (args?.repeat ? mixPasteAgain(app, { doc: audio(app), conformRate }) : mixPasteDialog(app, { doc: audio(app), conformRate })),
+    },
     {
       id: 'edit.delete',
       label: 'Delete',
       shortcut: 'Delete',
       altShortcuts: ['Backspace'],
       enabled: hasSel,
+      repeatable: true,
       run: () => {
         const doc = audio(app);
         const { start, end } = doc.selection;
@@ -368,11 +449,15 @@ export function installCoreCommands(app) {
       id: 'edit.insertSilence',
       label: 'Silence...',
       enabled: hasAudio,
+      repeatable: true,
       run: async (a, args) => {
         const doc = audio(app);
-        // args.seconds (a recorded favorite) inserts without asking.
-        const frames = args?.seconds > 0 ? Math.round(args.seconds * doc.sampleRate) : await durationDialog(app, 'Insert Silence', 'Duration');
+        // args.seconds (a recorded favorite) inserts without asking, as does Repeat Without
+        // Dialog with the last duration.
+        const seconds = Math.min(MAX_INSERT_SECONDS, args?.seconds ?? (args?.repeat ? app.lastSilenceSeconds : undefined));
+        const frames = seconds > 0 ? Math.round(seconds * doc.sampleRate) : await durationDialog(app, 'Insert Silence', 'Duration');
         if (!frames) return;
+        app.lastSilenceSeconds = frames / doc.sampleRate;
         const at = doc.hasSelection ? doc.selection.start : doc.cursor;
         doc.apply('Insert Silence', E.insertSilence(doc.state, at, frames), { selection: { start: at, end: at + frames } });
       },
@@ -540,7 +625,7 @@ export function installCoreCommands(app) {
       enabled: hasAudio,
       run: () => {
         const doc = audio(app);
-        const at = app.playhead - 1;
+        const at = app.playhead;
         const prev = doc.state.markers.flatMap((m) => [m.start, m.start + m.duration]).filter((f) => f < at).sort((a, b) => b - a)[0] ?? 0;
         app.currentView?.()?.seek(prev);
       },
@@ -552,7 +637,7 @@ export function installCoreCommands(app) {
       enabled: hasAudio,
       run: () => {
         const doc = audio(app);
-        const at = app.playhead + 1;
+        const at = app.playhead;
         const next = doc.state.markers.flatMap((m) => [m.start, m.start + m.duration]).filter((f) => f > at).sort((a, b) => a - b)[0] ?? doc.length;
         app.currentView?.()?.seek(next);
       },
@@ -591,7 +676,7 @@ export function installCoreCommands(app) {
         doc.apply('Silence', E.silenceRange(doc.state, doc.selection.start, doc.selection.end, doc.channelMask));
       },
     },
-    { id: 'fx.applyLast', label: (a) => (a.lastCommand ? `Repeat ${C.label(a.lastCommand.id)}` : 'Repeat Last Effect'), enabled: (a) => Boolean(a.lastCommand), run: () => C.run('edit.repeatNoDialog') },
+    { id: 'fx.applyLast', label: (a) => (a.lastCommand ? `Repeat ${String(C.label(a.lastCommand.id)).replace(/(\.\.\.|\u2026)$/, '')}` : 'Repeat Last Effect'), enabled: (a) => Boolean(a.lastCommand), run: () => C.run('edit.repeatNoDialog') },
 
     // ---------------------------------------------------------------- View
     {
@@ -713,9 +798,17 @@ export function installCoreCommands(app) {
     })),
 
     // ------------------------------------------------------------ Transport
-    { id: 'transport.play', label: 'Play', enabled: anyDoc, run: () => (app.engine.playing ? null : app.play()) },
+    { id: 'transport.play', label: 'Play', enabled: anyDoc, run: () => (app.engine.playing || app.playbackPending ? null : app.play()) },
     { id: 'transport.toggle', label: 'Play/Stop', shortcut: 'Space', enabled: anyDoc, run: () => app.togglePlay() },
-    { id: 'transport.stop', label: 'Stop', enabled: (a) => a.engine.playing || Boolean(a.recording) || Boolean(a.canReturn), run: () => (app.recording ? C.run('transport.record') : app.stop()) },
+    {
+      id: 'transport.stop', label: 'Stop',
+      enabled: (a) => a.engine.playing || Boolean(a.playbackPending) || Boolean(a.scrubbing) || Boolean(a.recording) || Boolean(a.recorder?.active) || Boolean(a.multitrack?.recorder?.active) || Boolean(a.canReturn),
+      run: () => {
+        if (app.recorder?.active) return app.recorder.stop();
+        if (app.multitrack?.recorder?.active) return app.multitrack.recorder.stop();
+        return app.recording ? C.run('transport.record') : app.stop();
+      },
+    },
     {
       id: 'transport.pause',
       label: 'Pause',
@@ -734,7 +827,9 @@ export function installCoreCommands(app) {
       enabled: anyDoc,
       run: () => {
         const doc = app.active;
-        const at = app.playhead - doc.sampleRate * 0.05;
+        // While playing, a stop just passed (within 50 ms) is skipped so pressing Previous again
+        // goes on to the one before it; when stopped the playhead sits exactly on its stop.
+        const at = app.engine.playing ? app.playhead - doc.sampleRate * 0.05 : app.playhead;
         const stops = [0, ...(doc.state?.markers || []).flatMap((m) => [m.start, m.start + m.duration])];
         if (doc.hasSelection) stops.push(doc.selection.start, doc.selection.end);
         const prev = stops.filter((f) => f < at).sort((a, b) => b - a)[0] ?? 0;
@@ -748,7 +843,7 @@ export function installCoreCommands(app) {
       enabled: anyDoc,
       run: () => {
         const doc = app.active;
-        const at = app.playhead + 1;
+        const at = app.playhead;
         const stops = [doc.length, ...(doc.state?.markers || []).flatMap((m) => [m.start, m.start + m.duration])];
         if (doc.hasSelection) stops.push(doc.selection.start, doc.selection.end);
         const next = stops.filter((f) => f > at).sort((a, b) => a - b)[0] ?? doc.length;
@@ -816,7 +911,7 @@ export function installCoreCommands(app) {
     })),
 
     // ----------------------------------------------------------------- Help
-    { id: 'help.shortcuts', label: 'Keyboard Shortcuts', shortcut: 'Mod+/', run: () => shortcutsDialog(app) },
+    { id: 'help.shortcuts', label: 'Keyboard Shortcuts...', shortcut: 'Mod+/', run: () => shortcutsDialog(app) },
     { id: 'help.about', label: 'About Audio Studio', run: () => aboutDialog() },
   ]);
 
@@ -857,7 +952,7 @@ export function installCoreCommands(app) {
     if (!doc) return [];
     return doc.state.channels.map((_, i) => ({
       type: 'cmd',
-      label: doc.channelCount === 1 ? 'Mono' : ['Left', 'Right'][i] || `Channel ${i + 1}`,
+      label: E.channelLabel(i, doc.channelCount),
       enabled: true,
       checked: doc.selection.channels[i] !== false,
       run: () => doc.setChannelEnabled(i, doc.selection.channels[i] === false),
@@ -876,7 +971,7 @@ function zoomTime(app, factor) {
   const p = app.playhead;
   const centre = p >= v.start && p <= v.end ? p : (v.start + v.end) / 2;
   const frac = (centre - v.start) / span;
-  const nspan = span * factor;
+  const nspan = Math.max(MIN_VIEW_FRAMES, span * factor);
   doc.setView(centre - frac * nspan, centre - frac * nspan + nspan);
 }
 

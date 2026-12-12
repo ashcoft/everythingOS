@@ -31,13 +31,14 @@ export type CatalogEntry = {
 
 // Generative commands: they spend the user's Puter credits, so a plan only
 // opens their dialog prefilled and the user presses Generate.
-export const AI_COMMANDS = new Set(['edit.generate-image', 'edit.edit-with-prompt', 'edit.ai-fill', 'edit.ai-expand']);
+export const AI_COMMANDS = new Set(['edit.generate-image', 'edit.edit-with-prompt', 'edit.ai-fill', 'edit.ai-expand', 'edit.ai-recompose', 'edit.remove-reflections', 'edit.rotate-object']);
 // Commands the Assistant never runs: script and Assistant management,
 // closing documents and discarding history.
 export function blockedCommand(id: string) {
   return (
     /^(script|scripts|assistant|generations)\./.test(id) ||
     id.startsWith('window.panel.menu-') ||
+    id.startsWith('window.document-') ||
     ['file.scripts-browse', 'file.scripts-browse-cloud', 'file.script-events', 'file.batch-link', 'file.close', 'file.close-all', 'file.close-others', 'file.revert', 'edit.purge-history', 'edit.purge-all', 'edit.purge-clipboard', 'edit.purge-video-cache'].includes(id)
   );
 }
@@ -125,6 +126,9 @@ const SYNONYMS: Record<string, string[]> = {
   noisy: ['noise', 'denoise'],
   denoise: ['noise', 'reduce'],
   turn: ['rotate'],
+  glare: ['reflections'],
+  reposition: ['recompose'],
+  relocate: ['recompose'],
   straighten: ['rotate', 'ruler', 'crop'],
   mirror: ['flip'],
   resize: ['size', 'image', 'scale'],

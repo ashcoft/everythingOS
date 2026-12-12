@@ -75,11 +75,11 @@ async function prepare(page, phase) {
       return post.call(this, message, ...rest);
     };
   }, phase);
-  return page.getByRole('searchbox', { name: 'Find in PDF', exact: true });
+  return page.getByRole('combobox', { name: 'Find in PDF', exact: true });
 }
 async function followLink(page) {
   await page
-    .getByRole('button', { name: 'Link to another page', exact: true })
+    .getByRole('button', { name: /^Link to (another page|page \d+)$/ })
     .click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Go to linked page', exact: true }).click();
   await expect.poll(() => page.evaluate(() => typeof window.releaseSearchLink)).toBe('function');

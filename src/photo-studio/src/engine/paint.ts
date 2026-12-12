@@ -1,3 +1,4 @@
+import { transformDab, type Affine } from '../imaging/symmetry';
 import type { IRect, Mask8 } from '../imaging/types';
 import { blendColor, blendModeIndex, hash01, type BlendMode } from '../imaging/blend/modes';
 import {
@@ -22,8 +23,14 @@ export type BrushTip = {
   // Ellipse minor/major ratio and rotation of the major axis, in degrees.
   roundness: number;
   angle: number;
-  // Optional sampled tip; coverage is scaled to the dab size and rotated.
+  // Optional sampled tip; coverage is scaled so its longer side spans the
+  // dab size (keeping its proportions) and rotated.
   sample?: Mask8;
+  // Pencil: pixels inside the tip are painted fully and the rest not at all
+  // (no anti-aliasing); the pixel under the center is always painted.
+  aliased?: boolean;
+  // With `aliased`, a square tip (the eraser's Block mode) instead of an ellipse.
+  square?: boolean;
 };
 export type BrushDynamics = {
   pressureSize?: boolean;
@@ -52,6 +59,10 @@ export type PaintTarget =
       // Per-pixel source color (clone stamp, pattern stamp, history brush).
       // Writes straight RGBA into `out` and returns false where there is no source.
       source?: (x: number, y: number, out: Uint8ClampedArray) => boolean;
+      // With a source in Normal or Dissolve: move each pixel toward the
+      // source pixel, alpha included, instead of painting the source over it
+      // (the History Brush restores transparent areas too).
+      restore?: boolean;
     }
   | {
       // Per-pixel processing of existing pixels (dodge, burn, sponge, blur...).
@@ -67,10 +78,14 @@ export type PaintTarget =
       // current pixel and writes the new value. `alpha` is tip coverage times
       // selection and flow; the engine applies no opacity cap.
       kind: 'custom';
-      dab?: (cx: number, cy: number, size: number) => void;
+      // `read` gives pixels as the stroke has left them so far (neighbours
+      // for tools whose effect builds up, such as Blur and Sharpen).
+      dab?: (cx: number, cy: number, size: number, read: LiveReader) => void;
       pixel: (x: number, y: number, alpha: number, current: Uint8ClampedArray, out: Uint8ClampedArray) => void;
       preserveAlpha?: boolean;
     };
+/** Writes the RGBA at (x, y) into `out`; false where there are no pixels. */
+export type LiveReader = (x: number, y: number, out: Uint8ClampedArray) => boolean;
 export type StrokeOptions = {
   tip: BrushTip;
   dynamics?: BrushDynamics;
@@ -84,13 +99,22 @@ export type StrokeOptions = {
   // Pattern preview: dabs repeat with this period so strokes wrap across
   // the edges of a tile anchored at the document origin.
   wrap?: { width: number; height: number };
+  // Paint symmetry: each dab is also stamped through these transforms (the
+  // first is normally the identity); see imaging/symmetry.
+  symmetry?: Affine[];
   seed?: number;
+  // Frees working tiles the stroke no longer needs (cancelled, or unchanged
+  // at commit). The preview may still be drawing them, so callers with a
+  // renderer free them once it is done; by default they are deleted at once.
+  release?: (ids: string[]) => void;
 };
 type Working = {
   id: string;
   base: TileData | null;
   work: TileData;
   cov: Float32Array;
+  // Strongest opacity each pixel has received, when dabs differ in opacity.
+  amount?: Float32Array;
 };
 
 export class StrokeSession {
@@ -106,6 +130,9 @@ export class StrokeSession {
   private scratch2 = new Uint8ClampedArray(4);
   private blendScratch = { b: [0, 0, 0], s: [0, 0, 0], out: [0, 0, 0] };
   private seed: number;
+  // Pressure or jitter gives dabs of one stroke different opacities.
+  private varyingOpacity: boolean;
+  private unhold: () => void;
   dabs = 0;
   constructor(
     private store: TileStore,
@@ -116,7 +143,13 @@ export class StrokeSession {
     if ((options.target.kind === 'mask') !== (this.channels === 1))
       throw new Error('The paint target does not match the tile format.');
     this.preview = { ...original, tiles: { ...original.tiles } };
+    // The working tiles belong to no document until the stroke is committed:
+    // tile cleanup run by another edit meanwhile must keep them. A stroke
+    // abandoned without commit or cancel is not kept alive by the hold.
+    const self = new WeakRef(this.working);
+    this.unhold = store.hold(() => Array.from(self.deref()?.values() ?? [], (w) => w.id));
     this.seed = options.seed ?? 1;
+    this.varyingOpacity = !!(options.dynamics?.pressureOpacity || options.dynamics?.opacityJitter);
     let state = (options.seed ?? 1) >>> 0 || 1;
     this.random = () => {
       // xorshift32: cheap and deterministic for replayable jitter.
@@ -146,10 +179,13 @@ export class StrokeSession {
     const step = () => Math.max(0.5, tip.spacing * this.sizeAt(this.last!.pressure));
     let travelled = 0;
     while (this.distance + (length - travelled) >= step()) {
-      const need = step() - this.distance;
+      // With pressure dropping the spacing shrinks, so a dab can already be
+      // due (even when the pen rests in place): place it at once, never
+      // before the segment start.
+      const need = Math.max(0, step() - this.distance);
       travelled += need;
       this.distance = 0;
-      const t = travelled / length;
+      const t = length > 0 ? travelled / length : 1;
       const p = from.pressure + (pressure - from.pressure) * t;
       dirty = unionRect(dirty, this.dab(from.x + dx * t, from.y + dy * t, p));
       this.last = { x: from.x + dx * t, y: from.y + dy * t, pressure: p };
@@ -157,6 +193,11 @@ export class StrokeSession {
     this.distance += length - travelled;
     this.last = { x, y, pressure };
     return dirty;
+  }
+  /** Airbrush build-up: another dab where the stroke rests, at its last pressure. */
+  hold(): IRect | null {
+    const l = this.last;
+    return l ? this.dab(l.x, l.y, l.pressure) : null;
   }
   /** End the current segment so the next point starts a separate stroke
    * within the same session (one undo step for many strokes). */
@@ -189,7 +230,13 @@ export class StrokeSession {
       if (d.flowJitter) flow *= 1 - d.flowJitter * this.random();
       let cap = opacity * (d.pressureOpacity ? pressure : 1);
       if (d.opacityJitter) cap *= 1 - d.opacityJitter * this.random();
-      dirty = unionRect(dirty, this.wrapped(x, y, size, angle, roundness, flow, cap));
+      const sym = this.options.symmetry;
+      if (!sym) dirty = unionRect(dirty, this.wrapped(x, y, size, angle, roundness, flow, cap));
+      else
+        for (const t of sym) {
+          const [tx, ty, ta] = transformDab(t, x, y, angle);
+          dirty = unionRect(dirty, this.wrapped(tx, ty, size, ta, roundness, flow, cap));
+        }
     }
     this.dabs++;
     return dirty;
@@ -203,9 +250,10 @@ export class StrokeSession {
       dirty = unionRect(dirty, this.stamp(sx, sy, size, angle, roundness, flow, cap));
     return dirty;
   }
+  // Selection tiles by their own tile coordinates (a moved selection outline
+  // has a grid origin other than 0).
   private selectionAt(tx: number, ty: number) {
     const sel = this.options.selection!;
-    // Selection tiles align with document tiles only when the grid origin is 0.
     const key = tileKey(tx, ty);
     let entry = this.selectionTiles.get(key);
     if (entry === undefined) {
@@ -224,8 +272,11 @@ export class StrokeSession {
       const work = base ? new Uint8ClampedArray(base) : new Uint8ClampedArray(tileBytes(this.channels));
       if (!base && this.channels === 1 && this.original.fill) work.fill(this.original.fill);
       w = { id: this.store.add(work), base, work, cov: new Float32Array(TILE * TILE) };
+      if (this.varyingOpacity) w.amount = new Float32Array(TILE * TILE);
       this.working.set(key, w);
       this.preview.tiles[key] = w.id;
+      // Live reads must see the new working copy.
+      this.liveTx = NaN;
       // Grow the preview bounds to whole tiles so the renderer's texture covers new paint.
       const tileRect = { x: tx * TILE, y: ty * TILE, width: TILE, height: TILE };
       if (!this.original.fill) this.preview.bounds = unionRect(this.preview.bounds, tileRect);
@@ -261,10 +312,20 @@ export class StrokeSession {
     const inner = radius * hard,
       soft = Math.max(1, radius - inner);
     const sample = tip.sample;
+    // Sample pixels per document pixel along both axes.
+    const sampleScale = sample ? Math.max(sample.width, sample.height) / size : 0;
     const c = this.channels;
     const px = this.scratch,
       src = this.scratch2;
-    if (target.kind === 'custom') target.dab?.(cx, cy, size);
+    if (target.kind === 'custom') target.dab?.(cx, cy, size, this.readLive);
+    // The selection tile row under the last pixel, valid for document x in
+    // [selX0, selX1) on row selY (neighbouring pixels share it).
+    let selY = NaN,
+      selX0 = 0,
+      selX1 = 0,
+      selRow: TileData | null = null,
+      selOffset = 0,
+      selValue = 0;
     for (let ty = Math.floor((y0 - gy) / TILE); ty <= Math.floor((y1 - 1 - gy) / TILE); ty++)
       for (let tx = Math.floor((x0 - gx) / TILE); tx <= Math.floor((x1 - 1 - gx) / TILE); tx++) {
         const w = this.workingTile(tx, ty);
@@ -283,9 +344,12 @@ export class StrokeSession {
             const u = dx * cos + dy * sin,
               v = (-dx * sin + dy * cos) / roundness;
             let alpha: number;
-            if (sample) {
-              const sxp = Math.floor((u / size + 0.5) * sample.width),
-                syp = Math.floor((v / size + 0.5) * sample.height);
+            if (tip.aliased && !sample) {
+              if (tip.square ? Math.abs(u) > radius || Math.abs(v) > radius : u * u + v * v > radius * radius && (x !== Math.floor(cx) || y !== Math.floor(cy))) continue;
+              alpha = 1;
+            } else if (sample) {
+              const sxp = Math.floor(u * sampleScale + sample.width / 2),
+                syp = Math.floor(v * sampleScale + sample.height / 2);
               if (sxp < 0 || syp < 0 || sxp >= sample.width || syp >= sample.height) continue;
               alpha = sample.data[syp * sample.width + sxp] / 255;
             } else {
@@ -301,8 +365,19 @@ export class StrokeSession {
             }
             if (alpha <= 0) continue;
             if (selection) {
-              const sel = this.selectionAt(Math.floor(x / TILE), Math.floor(y / TILE));
-              const sv = typeof sel === 'number' ? sel : sel[(((y % TILE) + TILE) % TILE) * TILE + (((x % TILE) + TILE) % TILE)];
+              if (y !== selY || x < selX0 || x >= selX1) {
+                const stx = Math.floor((x - selection.x) / TILE),
+                  ly = y - selection.y,
+                  sty = Math.floor(ly / TILE);
+                const entry = this.selectionAt(stx, sty);
+                selRow = typeof entry === 'number' ? null : entry;
+                selValue = typeof entry === 'number' ? entry : 0;
+                selY = y;
+                selX0 = selection.x + stx * TILE;
+                selX1 = selX0 + TILE;
+                selOffset = (ly - sty * TILE) * TILE - selX0;
+              }
+              const sv = selRow ? selRow[selOffset + x] : selValue;
               if (!sv) continue;
               alpha *= sv / 255;
             }
@@ -323,6 +398,11 @@ export class StrokeSession {
             const cov = before + alpha * flow * (1 - before);
             w.cov[li] = cov;
             const k = Math.min(1, cov) * cap;
+            // A lighter dab never takes back paint a stronger one laid down.
+            if (w.amount) {
+              if (k <= w.amount[li]) continue;
+              w.amount[li] = k;
+            }
             if (c === 1) {
               const b = w.base ? w.base[li] : (this.original.fill ?? 0);
               w.work[li] = b + ((target as { value: number }).value - b) * k;
@@ -354,6 +434,32 @@ export class StrokeSession {
             if (t.source) {
               if (!t.source(x, y, src)) continue;
               sr = src[0]; sg = src[1]; sb = src[2]; sa = src[3] / 255;
+            }
+            // Behind paints only transparent pixels and Clear removes alpha:
+            // neither can change a layer whose transparency is locked.
+            if (t.preserveAlpha && (t.mode === 'behind' || t.mode === 'clear')) continue;
+            if (t.restore && t.source && (t.mode === 'normal' || t.mode === 'dissolve')) {
+              const r = t.mode === 'dissolve' ? (hash01(x, y, this.seed) < k ? 1 : 0) : k;
+              if (!r) continue;
+              if (t.preserveAlpha) {
+                // Locked transparency: only the color of the source returns.
+                if (!sa) continue;
+                w.work[i] = br + (sr - br) * r;
+                w.work[i + 1] = bg + (sg - bg) * r;
+                w.work[i + 2] = bb + (sb - bb) * r;
+                w.work[i + 3] = ba;
+              } else {
+                const ba1 = ba / 255,
+                  oa = ba1 + (sa - ba1) * r;
+                if (oa > 0) {
+                  w.work[i] = (br * ba1 * (1 - r) + sr * sa * r) / oa;
+                  w.work[i + 1] = (bg * ba1 * (1 - r) + sg * sa * r) / oa;
+                  w.work[i + 2] = (bb * ba1 * (1 - r) + sb * sa * r) / oa;
+                }
+                w.work[i + 3] = oa * 255;
+              }
+              changed = true;
+              continue;
             }
             let a = k * sa;
             // Dissolve turns partial coverage into a stable per-pixel choice.
@@ -406,13 +512,44 @@ export class StrokeSession {
       }
     return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
   }
+  // The last tile `readLive` looked up (neighbouring reads mostly share it).
+  private liveKey = '';
+  private liveTile: Uint8ClampedArray | null = null;
+  private liveTx = NaN;
+  private liveTy = NaN;
+  private readLive: LiveReader = (x, y, out) => {
+    const lx = x - this.original.x,
+      ly = y - this.original.y;
+    const tx = Math.floor(lx / TILE),
+      ty = Math.floor(ly / TILE);
+    if (tx !== this.liveTx || ty !== this.liveTy) {
+      this.liveTx = tx;
+      this.liveTy = ty;
+      this.liveKey = tileKey(tx, ty);
+      const w = this.working.get(this.liveKey);
+      const id = this.original.tiles[this.liveKey];
+      this.liveTile = w ? w.work : id ? this.store.get(id) : null;
+    }
+    const d = this.liveTile;
+    if (!d) {
+      out[0] = out[1] = out[2] = out[3] = 0;
+      return false;
+    }
+    const i = ((ly - ty * TILE) * TILE + (lx - tx * TILE)) * 4;
+    out[0] = d[i];
+    out[1] = d[i + 1];
+    out[2] = d[i + 2];
+    out[3] = d[i + 3];
+    return true;
+  };
   /** Finish the stroke: drop unchanged/empty working tiles and compute bounds. */
   commit(): TileGrid {
     const grid: TileGrid = { ...this.original, tiles: { ...this.original.tiles } };
     const fill = this.channels === 1 ? (this.original.fill ?? 0) : 0;
+    const dropped: string[] = [];
     for (const [key, w] of this.working) {
       if (!this.touched.has(key)) {
-        this.store.delete(w.id);
+        dropped.push(w.id);
         continue;
       }
       let empty = true;
@@ -422,17 +559,26 @@ export class StrokeSession {
           break;
         }
       if (empty) {
-        this.store.delete(w.id);
+        dropped.push(w.id);
         delete grid.tiles[key];
       } else grid.tiles[key] = w.id;
     }
     grid.bounds = computeBounds(this.store, grid);
     this.working.clear();
+    this.unhold();
+    this.free(dropped);
     return grid;
   }
   cancel() {
-    for (const w of this.working.values()) this.store.delete(w.id);
+    const ids = Array.from(this.working.values(), (w) => w.id);
     this.working.clear();
+    this.unhold();
+    this.free(ids);
+  }
+  private free(ids: string[]) {
+    if (!ids.length) return;
+    if (this.options.release) this.options.release(ids);
+    else for (const id of ids) this.store.delete(id);
   }
 }
 

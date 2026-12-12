@@ -14,6 +14,7 @@
 
 import { Channel } from '../audio/channel.js';
 import * as S from '../model/session-edits.js';
+import { revertRemixes } from '../model/clip-remix.js';
 import * as E from '../model/edits.js';
 import { getEffect, slotSpec, chainTiming } from '../effects/index.js';
 import { normalizeValues } from '../effects/params.js';
@@ -193,14 +194,32 @@ export async function autoMatchClips(session, ids, { signal, onProgress, applyCh
  * Stretches clips to their Duration targets (or restores the original when
  * Duration is off). New audio goes into the session pool. Returns the new state.
  */
+/** Clips stretched by Duration back on their own audio (Duration settings kept), before a remix. */
+export function revertDurationClips(state, ids) {
+  let next = state;
+  for (const id of ids) {
+    const c = S.findClip(next, id);
+    const s = clipSettings(c);
+    const orig = s?.duration?.orig;
+    if (!orig) continue;
+    next = S.updateClips(next, [c.id], { ...clipPatch(c, setPath(s, ['duration', 'orig'], null)), sourceId: orig.sourceId, offset: orig.offset, length: orig.length, volumeEnv: scaleEnvelope(c.volumeEnv, orig.length / c.length), panEnv: scaleEnvelope(c.panEnv, orig.length / c.length) });
+  }
+  return next === state ? state : regenerateDucking(next);
+}
+
 export async function applyDurationClips(session, ids, { signal, onProgress } = {}) {
   const rate = session.sampleRate;
   const def = getEffect('stretchPitch');
   let next = session.state;
   for (let i = 0; i < ids.length; i++) {
-    const c = S.findClip(next, ids[i]);
+    let c = S.findClip(next, ids[i]);
     const s = clipSettings(c);
     if (!s?.duration) continue;
+    // Duration turned off (or set to stretch) takes a remix back off too: a clip is never both.
+    if (c.remix) {
+      next = revertRemixes(next, [c.id]);
+      c = S.findClip(next, ids[i]);
+    }
     const orig = s.duration.orig || { sourceId: c.sourceId, offset: c.offset, length: c.length };
     if (!s.duration.on) {
       if (s.duration.orig) next = S.updateClips(next, [c.id], { ...clipPatch(c, setPath(s, ['duration', 'orig'], null)), sourceId: orig.sourceId, offset: orig.offset, length: orig.length, volumeEnv: scaleEnvelope(c.volumeEnv, orig.length / c.length), panEnv: scaleEnvelope(c.panEnv, orig.length / c.length) });
@@ -264,9 +283,10 @@ export async function renderFile({ settings, state, start, end, mask = null, sig
   let next = state;
   let length = end - start;
   const step = (a, b) => (f) => onProgress?.(a + (b - a) * f);
+  let rendered = null;
   if (chain.length) {
-    const { outs, tail } = await renderChain(state.channels, rate, chain, { start, end, signal, applyChain, onProgress: step(0, 0.6) });
-    next = writeResult(next, start, end, outs, mask, { tail });
+    rendered = await renderChain(state.channels, rate, chain, { start, end, signal, applyChain, onProgress: step(0, 0.6) });
+    next = writeResult(next, start, end, rendered.outs, mask, { tail: rendered.tail });
   }
   let gainDb = s.volume?.level || 0;
   if (s.loudness?.on) {
@@ -275,7 +295,12 @@ export async function renderFile({ settings, state, start, end, mask = null, sig
     if (lufs != null) gainDb += Math.max(-40, Math.min(30, s.loudness.target - lufs));
   }
   onProgress?.(0.7);
-  if (Math.abs(gainDb) > 0.001) next = E.gainRange(next, start, end, Math.pow(10, gainDb / 20), mask);
+  if (Math.abs(gainDb) > 0.001) {
+    const g = Math.pow(10, gainDb / 20);
+    next = E.gainRange(next, start, end, g, mask);
+    // An effect tail mixed in past the range (reverb) belongs to the processed audio: same gain.
+    if (rendered?.tail) next = addTail(next, start, end, rendered, g - 1, mask);
+  }
   const stretch = durationStretch(s, end - start, rate);
   if (stretch != null) {
     const def = getEffect('stretchPitch');
@@ -285,6 +310,25 @@ export async function renderFile({ settings, state, start, end, mask = null, sig
   }
   onProgress?.(1);
   return { state: next, length };
+}
+
+/** Adds k times the effect tail that writeResult mixed in after `end` (the same frames it wrote). */
+function addTail(state, start, end, { outs, tail }, k, mask) {
+  const body = outs[0].length - tail;
+  // writeResult replaces the range without its tail when the length changed.
+  if (body !== end - start && (!mask || mask.every(Boolean))) return state;
+  const room = Math.max(0, Math.min(tail, E.lengthOf(state) - end));
+  if (!room) return state;
+  return {
+    ...state,
+    channels: state.channels.map((c, i) => {
+      if (mask && !mask[i]) return c;
+      const out = outs[Math.min(i, outs.length - 1)];
+      const mixed = c.toArray(end, end + room);
+      for (let j = 0; j < room; j++) mixed[j] += k * out[body + j];
+      return c.write(end, mixed);
+    }),
+  };
 }
 
 /** Loudness of a file range through its chain (for Auto-Match before Apply). */

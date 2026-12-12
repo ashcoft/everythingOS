@@ -1,6 +1,7 @@
 import { parseXml } from './docx-xml.js';
 import { UnsupportedDocumentError } from './errors.js';
 import { readPageNumbering } from './page-numbering.js';
+import { contentTypeOverride, packagePartName } from './package-part-paths.js';
 
 const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -52,10 +53,10 @@ export function readPageStories(parts, sectionNodes, settings, onUnsupported = n
           if (!['default', 'first', 'even'].includes(variant) || counts.get(variant) > 1 || !id) fail(`invalid or duplicate ${kind} reference`);
           const links = [...(rels?.children || [])].filter(n => n.namespaceURI === REL && n.localName === 'Relationship' && n.getAttribute('Id') === id);
           if (links.length !== 1 || links[0].getAttribute('Type') !== R + '/' + kind || ![null, 'Internal'].includes(links[0].getAttribute('TargetMode'))) fail(`invalid or external ${kind} relationship`);
-          const path = targetPath(links[0].getAttribute('Target'));
-          if (!Object.hasOwn(parts, path)) fail(`a missing ${kind} part`);
-          const override = [...types.children].find(n => n.localName === 'Override' && n.getAttribute('PartName') === '/' + path);
-          const type = override || [...types.children].find(n => n.localName === 'Default' && n.getAttribute('Extension') === path.split('.').at(-1));
+          const path = packagePartName(parts, targetPath(links[0].getAttribute('Target')));
+          if (!path) fail(`a missing ${kind} part`);
+          const override = contentTypeOverride(types, path);
+          const type = override || [...types.children].find(n => n.localName === 'Default' && n.getAttribute('Extension')?.toLowerCase() === path.split('.').at(-1).toLowerCase());
           if (type?.getAttribute('ContentType') !== TYPE + kind + '+xml') fail(`incorrect ${kind} content type`);
           const root = parseXml(parts[path]).documentElement;
           if (root.namespaceURI !== W || root.localName !== (kind === 'header' ? 'hdr' : 'ftr')) fail(`invalid ${kind} root`);
@@ -81,6 +82,20 @@ export function pageStoryPath(definition, sectionIndex, kind, pageNumber, firstP
   if (!section || !['header', 'footer'].includes(kind) || !Number.isInteger(pageNumber) || pageNumber < 0) throw new Error('Invalid page story selection.');
   const variant = firstPageInSection && section.firstPageDifferent ? 'first' : definition.evenAndOdd && pageNumber % 2 === 0 ? 'even' : 'default';
   return section[kind][variant] || null;
+}
+
+/** Which of its section's headers and footers a page shows (§17.10.5): 'first', 'even', 'odd' (with different odd and even pages) or 'default'. */
+export function pageStoryVariant(definition, sectionIndex, pageNumber, firstPageInSection) {
+  if (firstPageInSection && definition.sections[sectionIndex]?.firstPageDifferent) return 'first';
+  if (!definition.evenAndOdd) return 'default';
+  return pageNumber % 2 === 0 ? 'even' : 'odd';
+}
+
+/** A header's or footer's name as the editor shows it: "First Page Header", "Even Page Footer"… with "-Section 2-" when there are several sections. */
+export function pageStoryLabel(kind, { variant = 'default', section = 0 } = {}, sectionCount = 1) {
+  const name = { header: 'Header', footer: 'Footer' }[kind] || 'Story';
+  const prefix = { first: 'First Page ', even: 'Even Page ', odd: 'Odd Page ' }[variant] || '';
+  return `${prefix}${name}${sectionCount > 1 && Number.isInteger(section) ? ` -Section ${section + 1}-` : ''}`;
 }
 
 // Include every story that can become visible as body edits change pagination.

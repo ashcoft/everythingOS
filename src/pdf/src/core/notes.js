@@ -1,7 +1,9 @@
 import { PDFArray, PDFDict, PDFName, PDFNumber, PDFHexString, PDFString, PDFStream } from 'pdf-lib';
 import {
   annotationForEdit,
+  annotationKey,
   annotationList,
+  annotationPosition,
   annotationsOf,
   pageRotation,
   pageUserUnit,
@@ -14,7 +16,11 @@ const number = (value) => PDFNumber.of(value).toString();
 const numbers = (array) => array?.asArray?.().map((_, i) => array.lookup(i)?.asNumber?.());
 /** Sticky notes are drawn at this size in PDF points; readers keep them from zooming. */
 export const NOTE_SIZE = 20;
+/** How large PDF.js draws a note that has no appearance of its own, in page units. */
+const READER_ICON_SIZE = 22;
 export const MAX_NOTE_LENGTH = 5000;
+/** A note's popup prints (closed popups draw nothing) and keeps its size and turn: 4 | 8 | 16. */
+export const POPUP_FLAGS = 28;
 
 function hexToRgb(hex) {
   if (!/^#[0-9a-f]{6}$/i.test(hex)) throw new Error('Choose a valid color.');
@@ -209,7 +215,9 @@ export function addNote(doc, index, { x, y, text, hex = '#f2c438', author = '' }
       Parent: ref,
       Rect: [x + size + 4 / unit, y - 120 / unit, x + size + 184 / unit, y],
       Open: false,
-      F: 0,
+      // Print, NoZoom and NoRotate, as Acrobat writes them: PDF/A has every annotation print,
+      // and a popup without the flag made a PDF/A file fail once a note was added.
+      F: POPUP_FLAGS,
     }),
   );
   dict.set(name('Popup'), popup);
@@ -221,15 +229,40 @@ export function addNote(doc, index, { x, y, text, hex = '#f2c438', author = '' }
 
 /** Every sticky note on the page that a person may edit. */
 export function listNotes(doc, index) {
-  return (annotationsOf(doc.getPage(index))?.asArray() || []).flatMap((ref) => {
+  const refs = annotationsOf(doc.getPage(index))?.asArray() || [];
+  // The comments a reply can belong to: on the page, and not NoView (which readers drop).
+  const onPage = new Set(
+    refs
+      .filter((ref) => !((doc.context.lookup(ref)?.lookup?.(name('F'))?.asNumber?.() || 0) & 32))
+      .map(String),
+  );
+  return refs.flatMap((ref, position) => {
     const dict = doc.context.lookup(ref);
     if (!(dict instanceof PDFDict) || dict.lookup(name('Subtype')) !== name('Text')) return [];
     const flags = dict.lookup(name('F'))?.asNumber?.() || 0;
     if (flags & (2 | 32)) return []; // hidden or NoView
+    // Replies and review states belong to their comment's thread. Acrobat writes them as
+    // visible notes at their parent's spot, where they would cover the parent's icon. One
+    // whose comment is no longer on the page (another editor deleted it) is a note of its own:
+    // there is no thread left to open it from.
+    const parent = dict.get(name('IRT'));
+    if (
+      parent &&
+      onPage.has(String(parent)) &&
+      (dict.lookup(name('RT')) !== name('Group') || dict.has(name('State')))
+    )
+      return [];
     const propertiesLocked = !!(flags & 128),
       contentsLocked = !!(flags & 512);
     const rect = numbers(dict.lookup(name('Rect')));
     if (rect?.length !== 4 || !rect.every(Number.isFinite)) return [];
+    const hasAppearance = !!dict.get(name('AP'));
+    let width = Math.abs(rect[2] - rect[0]),
+      height = Math.abs(rect[3] - rect[1]);
+    // Readers draw a note without an appearance as their own icon from its top-left corner.
+    // One with an empty Rect (only that corner) takes the size PDF.js gives that icon; it
+    // was otherwise nothing on the page to see or to click.
+    if (!hasAppearance && !(width > 0 && height > 0)) width = height = READER_ICON_SIZE;
     const color = numbers(dict.lookup(name('C'))) || [1, 0.85, 0.3];
     const rgb =
       color.length === 1
@@ -241,14 +274,15 @@ export function listNotes(doc, index) {
             : [1, 0.85, 0.3];
     return [
       {
-        id: ref.toString(),
+        id: annotationKey(ref, position),
         x: Math.min(rect[0], rect[2]),
         y: Math.max(rect[1], rect[3]),
-        width: Math.abs(rect[2] - rect[0]),
-        height: Math.abs(rect[3] - rect[1]),
+        width,
+        height,
         // The editor saves trimmed text; trimming here too keeps an untouched note from
-        // other writers (which may end in a newline) from reading as an edit.
-        text: (dict.lookup(name('Contents'))?.decodeText?.() || '').trim(),
+        // other writers (which may end in a newline) from reading as an edit. Its line breaks
+        // are read as a text box gives them back: Acrobat writes CR, and CR LF is common too.
+        text: (dict.lookup(name('Contents'))?.decodeText?.() || '').replace(/\r\n?/g, '\n').trim(),
         author: dict.lookup(name('T'))?.decodeText?.() || '',
         modified: parsePdfDate(
           dict.lookup(name('M'))?.decodeText?.() ?? dict.lookup(name('M'))?.asString?.(),
@@ -258,7 +292,7 @@ export function listNotes(doc, index) {
         propertiesLocked,
         contentsLocked,
         // Notes from editors that rely on the reader's own icons have no appearance stream.
-        hasAppearance: !!dict.get(name('AP')),
+        hasAppearance,
       },
     ];
   });
@@ -270,7 +304,7 @@ export function editNote(doc, index, id, { text, hex, x, y, remove = false } = {
   if (!entry || entry.readOnly) throw new Error('This note cannot be edited.');
   const page = doc.getPage(index),
     annots = annotationsOf(page);
-  const position = annots.asArray().findIndex((ref) => ref.toString() === id);
+  const position = annotationPosition(annots, id);
   let dict = doc.context.lookup(annots.get(position));
   if (remove) {
     if (entry.propertiesLocked) throw new Error('Properties are locked for this note.');
@@ -312,13 +346,22 @@ export function editNote(doc, index, id, { text, hex, x, y, remove = false } = {
     if (!entry.propertiesLocked) ensureNoteAppearance(doc, page, dict);
     return;
   }
-  appearance(
-    doc,
-    dict,
-    [nextX, nextY - entry.height, nextX + entry.width, nextY],
-    nextHex,
-    pageRotation(page),
-  );
+  // A move alone keeps the note's own icon (another editor's, perhaps), drawn at its new Rect;
+  // a standard note without one gains this editor's, as when its words are edited.
+  if (nextHex.toLowerCase() === entry.hex) {
+    dict.set(
+      name('Rect'),
+      doc.context.obj([nextX, nextY - entry.height, nextX + entry.width, nextY]),
+    );
+    ensureNoteAppearance(doc, page, dict);
+  } else
+    appearance(
+      doc,
+      dict,
+      [nextX, nextY - entry.height, nextX + entry.width, nextY],
+      nextHex,
+      pageRotation(page),
+    );
   const popupDict = dict.lookup(name('Popup'));
   if (moved && popupDict instanceof PDFDict) {
     const rect = numbers(popupDict.lookup(name('Rect')));

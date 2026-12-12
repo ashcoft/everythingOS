@@ -1,18 +1,18 @@
 import * as pdfjs from 'pdfjs-dist';
 import workerUrl from 'virtual:pdf-worker-url';
 import { PDFDocument, PDFName, PDFString } from 'pdf-lib';
-import { savePdf } from './core/version.js';
-import { indexPageText, searchQuery } from './core/search.js';
+import { loadPdfDocument, savePdf } from './core/version.js';
+import { findMatches, indexPageText, searchQuery } from './core/search.js';
 import { inspectText, matrix, textColor } from './core/text-edit.js';
 import { groupTextRuns, replaceTextGroup } from './core/text-group.js';
 import { draftText, needsDraftText, textLineInput } from './text-line-input.js';
 import { groupTextParagraphs } from './core/text-paragraph.js';
 import { readingOrder, reorderSegments, reorderText } from './core/bidi.js';
 import { textPositionControls } from './text-position.js';
-import { placeTextCaret } from './text-caret.js';
+import { placeTextCaret, wrappedTextareaValue } from './text-caret.js';
 import { textWidthControls } from './text-width.js';
 import { createFormLayer } from './form-layer.js';
-import { choiceInputOptions } from './core/form-draft.js';
+import { choiceInputOptions, structureAnnotations } from './core/form-draft.js';
 import { createImageLayer } from './image-layer.js';
 import { createPropertiesPanel } from './properties-panel.js';
 import { createToolsPanel } from './shell/tools-panel.js';
@@ -33,19 +33,33 @@ import { addNote, listNotes, editNote, NOTE_SIZE } from './core/notes.js';
 import { pageSpeechText, speechChunks } from './core/speech.js';
 import { createOutlinePanel, destinationPage, destinationTarget } from './outline.js';
 import { createCommentsPanel } from './comments.js';
+import { appsButton } from './apps-panel.js';
+import { userMenuSlot } from './user-menu.js';
 import { createAttachmentsPanel, createLayersPanel } from './side-panels.js';
 import { createSignaturesPanel, createSignatureBar } from './signatures-panel.js';
 import { chooseDigitalId, signatureDetailsDialog } from './digital-id-dialog.js';
-import { addAttachment, attachmentBytes, removeAttachment } from './core/attachments.js';
+import {
+  MAX_ATTACHMENT_SIZE,
+  addAttachment,
+  attachmentBytes,
+  commentFile,
+  removeAttachment,
+} from './core/attachments.js';
 import {
   listFonts,
   readInitialView,
+  pdfaClaimOf,
   readPdfaClaim,
   writeInitialView,
 } from './core/initial-view.js';
 import { createAccessibilityReport } from './accessibility-report.js';
 import { createFormDesigner, fieldTypeLabel } from './form-designer.js';
-import { createAnnotationLayer, ANNOTATION_KINDS } from './annotation-layer.js';
+import {
+  createAnnotationLayer,
+  ANNOTATION_KINDS,
+  reshapable,
+  resizeBox,
+} from './annotation-layer.js';
 import { measureLabel, MEASURE_UNITS } from './core/measure.js';
 import {
   addTextBox,
@@ -57,13 +71,17 @@ import {
   deleteAnnotation,
   addReply,
   setReviewState,
+  groupAnnotation,
   exportXfdf,
   importXfdf,
+  MAX_XFDF_SIZE,
   exportCommentSummary,
   annotationAccepts,
+  directAnnotationIds,
   REVIEW_STATES,
 } from './core/annotations.js';
-import { ensureStyledFontFaces, ensureKoreanFontFaces, koreanDraftFace } from './text-fonts.js';
+import { COMMENT_KINDS } from './core/comments.js';
+import { ensureStyledFontFaces, cjkDraftFace, fallbackDraftFace } from './text-fonts.js';
 import {
   documentAccess,
   requireDocumentAccess,
@@ -79,6 +97,7 @@ import { addLink, normalizeUrl, removeLink, safeLinkUrl, updateLink } from './co
 import { annotationLayerVisible } from './core/optional-content.js';
 import { flattenCounts, flattenDocument } from './core/flatten.js';
 import {
+  MAX_SPLIT_BYTES,
   MAX_SPLIT_FILES,
   parseSplitPoints,
   splitPdf,
@@ -115,6 +134,7 @@ import {
   copyText,
   formatBytes,
   contrastInk,
+  fieldEditingKey,
 } from './lib/ui.js';
 import * as P from './lib/puter.js';
 import { waitFor } from './lib/abort.js';
@@ -134,7 +154,7 @@ import {
   duplicatePages,
   addText,
   textVariant,
-  hasKoreanText,
+  hasCjkText,
   addImage,
   drawMark,
   arrowHead,
@@ -145,6 +165,9 @@ import {
   radioButtonChoices,
   sharedChoiceSelections,
   fillFields,
+  previewCalculations,
+  resetFieldNames,
+  resetFields,
   flattenFonts,
   MAX_FILE_SIZE,
   MAX_IMAGE_SIZE,
@@ -205,6 +228,8 @@ export function createEditor({
   name,
   path,
   remote: initialRemote = null,
+  // The new, empty PDF the app opens with (or New blank PDF), rather than a file.
+  blank = false,
   settings,
   getUser,
   signedOut = () => false,
@@ -237,9 +262,14 @@ export function createEditor({
     pageReady = false,
     renderedWorkspaceWidth = 0,
     renderedWorkspaceHeight = 0,
+    // The page sizes arrived after the fitted zoom was chosen from the first page's alone.
+    fitSizesStale = false,
     tool = 'select',
     destroyed = false,
     busy = true,
+    // Busy with a job that only reads the PDF (printing, pictures, an Office file): leaving
+    // then loses no changes, and the job stops with the editor.
+    readingOnly = false,
     initializing = true,
     saving = false,
     generation = 0,
@@ -253,6 +283,14 @@ export function createEditor({
   let toolsBusy = null; // the busy state the tools pane last showed
   let shownTitle = null; // the document's own title, when it asks to be shown by it
   let pdfaClaim = null; // the PDF/A level the file claims, read when it opens or is converted
+  // The pages' own labels (front matter in roman numerals, an appendix as A-1, A-2), when the
+  // PDF gives any that differ from the page numbers; read with each document, as edits move them.
+  let pageLabels = null;
+  /** Page `i`'s label, or null when it has none or it is just its number. */
+  const pageLabel = (i) => {
+    const label = pageLabels?.[i];
+    return label && label !== String(i + 1) ? label : null;
+  };
   let thumbnailObserver,
     searchGeneration = 0,
     pendingSearch = null,
@@ -334,6 +372,10 @@ export function createEditor({
   let committingDrawing = false;
   let editDocument,
     textEdit = null,
+    // The text a finger is tapping, and the target a finger drags (see syncTextTouch).
+    touchedText = null,
+    textTap = null,
+    movableTextTarget = null,
     finishingText = null,
     textCheckpoint = null,
     textPointer = null,
@@ -466,7 +508,7 @@ export function createEditor({
     safe(() => save()),
     'btn primary',
   );
-  const undoButton = iconButton(
+  const undoButton = stepButton(
     'Undo',
     'Undo2',
     safe(() => history('undo')),
@@ -474,7 +516,7 @@ export function createEditor({
       title: withShortcut('Undo', 'Mod+Z'),
     },
   );
-  const redoButton = iconButton(
+  const redoButton = stepButton(
     'Redo',
     'Redo2',
     safe(() => history('redo')),
@@ -486,13 +528,34 @@ export function createEditor({
   // field and turn that draft into an unintended PDF transaction.
   undoButton.addEventListener('pointerdown', (e) => {
     if (e.button === 0 && pageImages.dirty) e.preventDefault();
+    // Arrow-key moves waiting to be saved are saved by the Undo itself (see applyHistory).
+    // Saved as the press takes the focus, the save would turn Undo off before the click.
+    if (e.button === 0) holdNudges();
   });
+  redoButton.addEventListener('pointerdown', (e) => {
+    if (e.button === 0) holdNudges();
+  });
+  function holdNudges() {
+    textEdit?.positionControl?.keys?.hold();
+    textEdit?.widthControl?.keys?.hold();
+    annotationLayer.hold();
+  }
+  /** Whether the selected text has arrow-key moves not yet saved. */
+  const textKeysWaiting = () =>
+    !!(
+      textEdit &&
+      !textEdit.editing &&
+      (textEdit.positionControl?.keys?.waiting || textEdit.widthControl?.keys?.waiting)
+    );
   let pageInputDirty = false;
   const pageInput = el('input', {
     type: 'number',
     min: 1,
     value: 1,
     class: 'page-input',
+    // Only page numbers (not labels like "iv") go here: phones offer the number pad.
+    inputmode: 'numeric',
+    enterkeyhint: 'go',
     'aria-label': 'Page number',
     oninput: () => {
       pageInputDirty = true;
@@ -524,8 +587,31 @@ export function createEditor({
     navigate(value - 1);
   }
   const pageTotal = el('span', { class: 'muted' });
-  const prevButton = iconButton('Previous page', 'ChevronLeft', () => navigateBy(-1));
-  const nextButton = iconButton('Next page', 'ChevronRight', () => navigateBy(1));
+  /** Whether a step button (page, zoom, Undo, Redo) is off, also when kept focusable. */
+  const stepOff = (button) => button.disabled || button.getAttribute('aria-disabled') === 'true';
+  /**
+   * Turn a page, zoom, Undo or Redo button off. One holding the focus (pressed to the end of its
+   * range, or while the PDF is busy) stays focusable and is marked unavailable instead, as in an
+   * accessible toolbar, so the focus is not dropped onto the page; it turns off fully once the
+   * focus moves on.
+   */
+  function setStepOff(button, off) {
+    const held = off && document.activeElement === button;
+    button.disabled = off && !held;
+    if (held) button.setAttribute('aria-disabled', 'true');
+    else button.removeAttribute('aria-disabled');
+  }
+  function stepButton(label, glyph, onClick, attrs) {
+    const button = iconButton(label, glyph, (e) => (stepOff(button) ? false : onClick(e)), attrs);
+    // A blur from switching windows keeps the button focused, so it stays focusable then.
+    button.addEventListener('blur', () => {
+      if (document.activeElement !== button && button.getAttribute('aria-disabled') === 'true')
+        setStepOff(button, true);
+    });
+    return button;
+  }
+  const prevButton = stepButton('Previous page', 'ChevronLeft', () => navigateBy(-1));
+  const nextButton = stepButton('Next page', 'ChevronRight', () => navigateBy(1));
   /** The steps the zoom buttons, shortcuts, and wheel move through. */
   const ZOOM_LEVELS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
   const zoomSelect = el(
@@ -551,13 +637,13 @@ export function createEditor({
   /** Names a zoom reached with the buttons or the wheel that has no fixed menu entry. */
   const customZoomOption = el('option', { value: '', 'data-custom': 'true' });
   // The status bar keeps its compact line icons; the glass drawings are for commands.
-  const zoomOutButton = iconButton(
+  const zoomOutButton = stepButton(
     'Zoom out',
     icon('ZoomOut', 18, { plain: true }),
     safe(() => setZoom(zoomStep(-1))),
     { title: withShortcut('Zoom out', 'Mod+Minus') },
   );
-  const zoomInButton = iconButton(
+  const zoomInButton = stepButton(
     'Zoom in',
     icon('ZoomIn', 18, { plain: true }),
     safe(() => setZoom(zoomStep(1))),
@@ -577,12 +663,15 @@ export function createEditor({
     // Side by side, the 12px gap between the pages is not zoomed, and each page is sized in
     // whole pixels: an even width keeps two rounded halves from overflowing it.
     const room = stack.twoUp ? 2 * Math.floor((width - gutter - 12) / 2) : width - gutter;
-    if (mode === 'fit') return Math.min(1.5, Math.max(0.15, room / natural.width));
+    // A fitted page fits however large it is (a poster, a roll plot): a 15% floor left pages
+    // over about 4,000 points wide spilling out of a view that still said Fit width.
+    const least = 0.02;
+    if (mode === 'fit') return Math.min(1.5, Math.max(least, room / natural.width));
     if (mode === 'page') {
       // The sheet shares the workspace height with its padding and the caption beneath it.
       const vertical = width < 600 ? 70 : 92;
       return Math.max(
-        0.15,
+        least,
         Math.min(3, room / natural.width, (height - vertical) / natural.height),
       );
     }
@@ -597,7 +686,13 @@ export function createEditor({
       direction > 0
         ? ZOOM_LEVELS.filter((level) => level > requested * 1.01)
         : ZOOM_LEVELS.filter((level) => level < requested / 1.01).reverse();
-    return String(levels[0] ?? (direction > 0 ? ZOOM_LEVELS.at(-1) : ZOOM_LEVELS[0]));
+    // Past the last step the zoom stays: zooming out of a page fitted below 25% used to jump
+    // up to 25%, the opposite way.
+    if (levels[0] !== undefined) return String(levels[0]);
+    const end = direction > 0 ? ZOOM_LEVELS.at(-1) : ZOOM_LEVELS[0];
+    return (direction > 0 ? requested < end : requested > end)
+      ? String(end)
+      : (pendingZoom?.mode ?? scaleMode);
   }
   /** Show the current scale mode in the menu, adding an entry for an unlisted zoom. */
   function syncZoomSelect() {
@@ -623,6 +718,7 @@ export function createEditor({
     if (!viewport || destroyed || mode === (pendingZoom?.mode ?? scaleMode)) return;
     // Claim the target before yielding. New commands supersede this request, even when
     // they return to the rendered scale while a draft or document reload is still pending.
+    const previous = pendingZoom;
     const request = (pendingZoom = { mode });
     try {
       // A display-only zoom can redraw the current PDF while an isolated edit is saving.
@@ -637,17 +733,38 @@ export function createEditor({
       )
         await idle();
       if (destroyed || pendingZoom !== request) return;
-      await finishDrafts();
-      if (destroyed || pendingZoom !== request) return;
-      const view = workspace.getBoundingClientRect();
-      const point = anchor || { x: view.left + view.width / 2, y: view.top + view.height / 2 };
-      const before = paper.getBoundingClientRect();
-      const fraction = [
-        (point.x - before.left) / (before.width || 1),
-        (point.y - before.top) / (before.height || 1),
-      ];
-      scaleMode = mode;
-      await renderPage();
+      // A selected markup or open note stays selected, as a shape does, also when this zoom
+      // follows one still drawing the page (which has taken the selection down).
+      const held = (request.held = heldSelection() || previous?.held);
+      const release = held ? properties.preserveLayout() : () => {};
+      let point, fraction;
+      try {
+        await finishDrafts();
+        if (destroyed || pendingZoom !== request) return;
+        const view = workspace.getBoundingClientRect();
+        point = anchor || { x: view.left + view.width / 2, y: view.top + view.height / 2 };
+        const before = paper.getBoundingClientRect();
+        fraction = [
+          (point.x - before.left) / (before.width || 1),
+          (point.y - before.top) / (before.height || 1),
+        ];
+        scaleMode = mode;
+        // The anchor is kept as the page is laid out at the new zoom, in the same frame, rather
+        // than once its words and fields are drawn too: a pinch's stretched picture stays until
+        // then instead of springing back to the old size first.
+        zoomPlacement = () => {
+          clearPinchScale();
+          const after = paper.getBoundingClientRect();
+          workspace.scrollLeft += after.left + fraction[0] * after.width - point.x;
+          workspace.scrollTop += after.top + fraction[1] * after.height - point.y;
+          stack.quiet();
+        };
+        await renderPage();
+        if (destroyed || pendingZoom !== request || paper.hidden) return;
+        await restoreSelection(held);
+      } finally {
+        release();
+      }
       if (destroyed || pendingZoom !== request || paper.hidden) return;
       const after = paper.getBoundingClientRect();
       workspace.scrollLeft += after.left + fraction[0] * after.width - point.x;
@@ -747,12 +864,36 @@ export function createEditor({
     canEdit: () => !!access().edit,
     onAdd: safe(() => attachFile()),
     onSave: safe(async (key, fileName) => {
+      const pageFile = pageFiles.get(key);
+      if (pageFile) {
+        const bytes = await pdf.getAttachmentContent(pageFile.fileId);
+        if (!bytes) throw new Error('This attachment could not be read.');
+        return download(bytes, fileName, 'application/octet-stream');
+      }
       const doc = await PDFDocument.load(session.bytes, { updateMetadata: false });
       const bytes = attachmentBytes(doc, key);
       if (!bytes) throw new Error('This attachment could not be read.');
       download(bytes, fileName, 'application/octet-stream');
     }),
     onRemove: safe(async (key, fileName) => {
+      const pageFile = pageFiles.get(key);
+      if (pageFile) {
+        // A file attached on a page goes with its paperclip comment.
+        requireAccess('annotate');
+        if (
+          !(await confirmAction(
+            'Remove attachment?',
+            `Remove ${fileName} and its paperclip from page ${pageFile.page + 1}? You can undo this while the PDF is open.`,
+            'Remove',
+          ))
+        )
+          return;
+        return mutate(
+          (doc) => deleteAnnotation(doc, pageFile.page, editorAnnotationId(pageFile.id)),
+          `${fileName} removed.`,
+          'annotate',
+        );
+      }
       requireAccess('edit');
       if (
         !(await confirmAction(
@@ -765,6 +906,46 @@ export function createEditor({
       await mutate((doc) => removeAttachment(doc, key) || false, `${fileName} removed.`);
     }),
   });
+  // PDF.js lists the document's own attachments; files attached to paperclip comments on the
+  // pages are listed after them, labelled with their page, so they can be saved too. Finding
+  // those reads every page's comments, so it waits until the panel is open.
+  let pageFiles = new Map();
+  function loadAttachments(next) {
+    const isCurrent = () => !destroyed && pdf === next;
+    attachments.load(
+      {
+        getAttachments: async () => {
+          const found = await next.getAttachments().catch(() => null);
+          const entries = found instanceof Map ? [...found] : Object.entries(found || {});
+          const files = new Map();
+          if (sidebarTab === 'attachments') {
+            const keys = new Set(entries.map(([key]) => key));
+            const annotations = await next
+              .getAnnotationsByType(new Set([pdfjs.AnnotationType.FILEATTACHMENT]))
+              .catch(() => null);
+            for (const a of (annotations || []).sort((x, y) => x.pageIndex - y.pageIndex)) {
+              if (!a.fileId || !a.file) continue;
+              let key = `page-file:${a.id}`;
+              while (keys.has(key)) key += '+';
+              keys.add(key);
+              files.set(key, { fileId: a.fileId, page: a.pageIndex, id: a.id });
+              const where = `Page ${a.pageIndex + 1}`;
+              entries.push([
+                key,
+                {
+                  filename: a.file.filename,
+                  description: a.file.description ? `${where} · ${a.file.description}` : where,
+                },
+              ]);
+            }
+          }
+          if (isCurrent()) pageFiles = files;
+          return new Map(entries);
+        },
+      },
+      { isCurrent },
+    );
+  }
   attachments.el.id = 'sidebar-panel-attachments';
   attachments.el.setAttribute('role', 'tabpanel');
   attachments.el.setAttribute('aria-labelledby', 'sidebar-tab-attachments');
@@ -775,6 +956,9 @@ export function createEditor({
     input.onchange = safe(async () => {
       const file = input.files?.[0];
       if (!file || destroyed) return;
+      // A file too large to attach is turned down before it is read: a video of several
+      // gigabytes would otherwise be held in memory first, and could take the tab down.
+      if (file.size > MAX_ATTACHMENT_SIZE) throw new Error('Attach files of up to 20 MB.');
       const bytes = new Uint8Array(await file.arrayBuffer());
       await mutate(
         (doc) => addAttachment(doc, { name: file.name, bytes, mimeType: file.type || undefined }),
@@ -791,13 +975,19 @@ export function createEditor({
   const layerChoices = new Map();
   const layers = createLayersPanel({
     onToggle: safe(async (id, visible) => {
+      // The choices are made again in order after each edit; the latest goes last, so it
+      // wins over earlier ones in the same radio button set.
+      layerChoices.delete(id);
       layerChoices.set(id, visible);
       const config = await documentLayers;
       config?.setVisibility(id, visible);
+      layers.sync();
       if (destroyed) return;
       await renderPage();
       stack.invalidate();
       renderThumbnails();
+      // The Layers panel stays at hand beside Organize pages, whose tiles follow it too.
+      organizer.refresh();
     }),
   });
   layers.el.id = 'sidebar-panel-layers';
@@ -817,12 +1007,11 @@ export function createEditor({
   signaturesPanel.el.setAttribute('role', 'tabpanel');
   signaturesPanel.el.setAttribute('aria-labelledby', 'sidebar-tab-signatures');
   signaturesPanel.el.hidden = true;
-  const signatureBar = createSignatureBar({
-    onOpenPanel: safe(async () => {
-      showSidebarTab('signatures');
-      if (editorRoot.classList.contains('hide-pages')) await toggleSidebar(true);
-    }),
-  });
+  async function openSignaturesPanel() {
+    showSidebarTab('signatures');
+    if (editorRoot.classList.contains('hide-pages')) await toggleSidebar(true);
+  }
+  const signatureBar = createSignatureBar({ onOpenPanel: safe(openSignaturesPanel) });
   // The accessibility check's report, in its own panel once a check has run.
   const accessibilityReport = createAccessibilityReport({
     onFix: (fix) => safe(() => fixAccessibility(fix))(),
@@ -858,9 +1047,20 @@ export function createEditor({
   }
   async function validateSignatures(announce = false) {
     const token = ++signatureCheck;
-    const hasFields = hasSignatureValue(signedBytes());
+    const source = pdf;
+    // A file rewritten after it was signed, here or by another program, can keep its
+    // signature dictionaries in compressed object streams; its form still says it is signed.
+    const raw = hasSignatureValue(signedBytes());
+    const flagged =
+      !raw &&
+      !!source &&
+      (await source.getMetadata().then(
+        ({ info }) => !!info?.IsSignaturesPresent,
+        () => false,
+      ));
+    if (token !== signatureCheck || destroyed) return;
     let reports = [];
-    if (hasFields) {
+    if (raw || flagged) {
       const { verifySignatures } = await import('./core/digital-signature.js');
       // An encrypted file's text strings (reason, field names) need the password it opened with.
       reports = await verifySignatures(signedBytes(), {
@@ -871,6 +1071,7 @@ export function createEditor({
     signatureReports = reports;
     signaturesPanel.show(reports);
     signatureBar.show(reports);
+    const hasFields = raw || reports.length > 0;
     const tab = sidebarTabs.querySelector('[data-tab="signatures"]');
     tab.hidden = !hasFields;
     if (!hasFields && sidebarTab === 'signatures') showSidebarTab('pages');
@@ -881,13 +1082,33 @@ export function createEditor({
           : 'This PDF has no certificate signatures.',
       );
   }
-  /** Editing a signed PDF rewrites it, which invalidates its signatures; ask once first. */
-  async function confirmSignedEdit() {
-    if (signedEditAccepted || !signatureReports.some((report) => report.byteRange)) return true;
+  /**
+   * Editing a signed PDF rewrites it, which invalidates its signatures; ask once first. Filling
+   * in `fields` (their names) is added to the file after what was signed, which keeps the
+   * signatures valid, unless one allows no changes or locks one of those fields.
+   */
+  async function confirmSignedEdit(fields) {
+    const signed = signatureReports.filter((report) => report.byteRange);
+    if (signedEditAccepted || !signed.length) return true;
+    const locks = (lock, name) =>
+      !!lock &&
+      (lock.action === 'All' ||
+        (lock.action === 'Include') ===
+          lock.fields.some((locked) => name === locked || name.startsWith(`${locked}.`)));
+    if (
+      fields &&
+      !signed.some(
+        (report) =>
+          report.certification?.level === 1 || fields.some((name) => locks(report.fieldLock, name)),
+      )
+    )
+      return true;
     const count = signatureReports.length;
     const ok = await confirmAction(
       'Edit a signed PDF?',
-      `This PDF has ${count === 1 ? 'a certificate signature' : `${count} certificate signatures`}. Editing it here saves a new copy of the file, and every signature in it will show as invalid. Sign again after editing if the document needs a valid signature.`,
+      fields
+        ? `${count === 1 ? 'The signature in this PDF does' : 'A signature in this PDF does'} not allow ${fields.length === 1 ? 'this field' : 'these fields'} to change. If you fill ${fields.length === 1 ? 'it' : 'them'} in, the signature will show that the document was changed after it was signed.`
+        : `This PDF has ${count === 1 ? 'a certificate signature' : `${count} certificate signatures`}. Editing it here saves a new copy of the file, and every signature in it will show as invalid. Sign again after editing if the document needs a valid signature.`,
       'Edit anyway',
     );
     if (ok) signedEditAccepted = true;
@@ -957,7 +1178,11 @@ export function createEditor({
                         tabs.length
                     ];
             if (!next) return;
-            showSidebarTab(next.dataset.tab);
+            // With the panel closed the keys only move between the tabs: a tab chosen there
+            // showed nothing, and was taken as open. Enter or Space opens the one with the focus.
+            if (editorRoot.classList.contains('hide-pages')) {
+              for (const tab of tabs) tab.tabIndex = tab === next ? 0 : -1;
+            } else showSidebarTab(next.dataset.tab);
             next.focus();
           },
         },
@@ -988,12 +1213,15 @@ export function createEditor({
       tab.tabIndex = on ? 0 : -1;
     });
     if (id === 'pages') revealThumbnail();
+    else if (id === 'attachments' && pdf) loadAttachments(pdf);
     else if (id === 'outline') outline.setCurrent(pageIndex, { reveal: true });
   }
-  // PDF.js names annotations "12R"; the editors use pdf-lib's "12 0 R".
+  // PDF.js names annotations "12R"; the editors use pdf-lib's "12 0 R". Comments written into
+  // the page's Annots directly have IDs of PDF.js's own making, paired as the page is drawn.
+  let directIds = new Map();
   function editorAnnotationId(id) {
     const m = /^(\d+)R(\d*)$/.exec(id);
-    return m ? `${m[1]} ${m[2] || 0} R` : id;
+    return m ? `${m[1]} ${m[2] || 0} R` : (directIds.get(id) ?? id);
   }
   /** Open the note or select the markup a comment points to, once its page is rendered. */
   async function applyRevealComment() {
@@ -1020,13 +1248,19 @@ export function createEditor({
   }
   async function selectComment(pending) {
     const id = editorAnnotationId(pending.id);
-    if (pending.kind === 'annotation') return annotationLayer.focus(id);
+    if (pending.kind === 'annotation') {
+      annotationChoice = null;
+      annotationLayer.focus(id);
+      // On a phone its settings open below the page and take part of its view: the comment
+      // is brought into view once they are shown, not into the space they take.
+      return annotationChoice;
+    }
     const entry =
       pending.kind === 'note'
         ? notes.find((note) => note.id === id) || notes[pending.noteOrdinal]
         : highlights.find((highlight) => highlight.id === id);
-    // A read-only markup has no edit controls on its page, so it is shown there, not selected.
-    if (!entry || (pending.kind !== 'note' && entry.readOnly)) return;
+    // A read-only markup is selected to be read, without its edit controls.
+    if (!entry) return;
     // Navigation or an earlier draft can take time. Keep a newer focus choice while
     // still selecting the requested comment. A draft may focus the overlay or rebuild
     // the comments list, restoring focus to the same comment's replacement button.
@@ -1084,17 +1318,106 @@ export function createEditor({
   // The area drawn in crop mode stays until it is applied, redrawn, or dropped.
   let cropDraft = null;
   const pageForms = createFormLayer({
-    onChange: () => updateStatus(),
-    onCommit: safe(() => finishDrafts()),
+    onChange: () => {
+      updateStatus();
+      previewFormCalculations();
+    },
+    // A value a field refuses is said above the page, at the field it names; a message over
+    // the page said it again, read out twice and covering the fields on a phone.
+    onCommit: () =>
+      finishDrafts().catch((error) => {
+        if (destroyed || (!pageForms.error.hidden && pageForms.error.textContent === error.message))
+          return;
+        toast(error.message || 'This action could not be completed.', { error: true });
+      }),
+    onTabOut: (direction) => tabToFormPage(direction),
+    // The form's own Print and Reset buttons.
+    onAction: (action) => {
+      if (busy) return;
+      if (action.kind === 'print') pageDialog(printDialog)();
+      else if (action.kind === 'signature')
+        // An empty signature field is signed; a signed one shows its signature in the panel.
+        safe(async () => {
+          const { listSignatureFields } = await import('./core/digital-signature.js');
+          const field = (await listSignatureFields(session.bytes)).find(
+            ({ name }) => name === action.name,
+          );
+          if (field?.signed) await openSignaturesPanel();
+          else await signWithCertificate({ fieldName: action.name, page: pageIndex });
+        })();
+      else
+        safe(async () => {
+          await finishDrafts();
+          // Only fields change, which a signed PDF takes after what was signed.
+          let fields;
+          try {
+            fields = editDocument ? resetFieldNames(editDocument, action) : undefined;
+          } catch {
+            fields = undefined;
+          }
+          await mutate((doc) => resetFields(doc, action), null, 'fill', { fields });
+        })();
+    },
   });
+  /**
+   * Totals and other calculated fields on the page show what the fields filled in so far work
+   * out to, as they will once saved. The document the page was drawn from is read for it.
+   */
+  function previewFormCalculations() {
+    if (!pageForms.calculates || !editDocument) return;
+    try {
+      pageForms.showCalculated(previewCalculations(editDocument, pageForms.draft.values));
+    } catch {
+      // A form that cannot be worked out shows its saved values.
+    }
+  }
+  // The pages with fields to fill, read from the PDF once the fields are first used.
+  const fillablePages = new WeakMap();
+  pageForms.root.addEventListener('focusin', () => {
+    const source = pdf;
+    if (!source || fillablePages.has(source)) return;
+    fillablePages.set(source, null);
+    const types = new Set(['text', 'checkbox', 'radiobutton', 'combobox', 'listbox']);
+    source.getFieldObjects().then(
+      (fields) =>
+        fillablePages.set(
+          source,
+          new Set(
+            [...(fields?.values() ?? [])]
+              .flat()
+              .filter((w) => types.has(w?.type) && w.editable && !w.hidden && w.page >= 0)
+              .map((w) => w.page),
+          ),
+        ),
+      () => {},
+    );
+  });
+  /** Tab past the page's last field (or before its first) goes on to the next page's fields. */
+  function tabToFormPage(direction) {
+    const pages = pdf && !busy ? fillablePages.get(pdf) : null;
+    if (!pages) return false;
+    const [target] = [...pages]
+      .filter((page) => (page - pageIndex) * direction > 0)
+      .sort((a, b) => (a - b) * direction);
+    if (target === undefined) return false;
+    safe(async () => {
+      if (await navigate(target)) pageForms.focusEdge(direction < 0);
+    })();
+    return true;
+  }
   const properties = createPropertiesPanel();
   // Comments drawn as annotations, selectable in Select.
+  // The settings of the comment being chosen, once they are shown (see onSelect below).
+  let annotationChoice = null;
   const annotationLayer = createAnnotationLayer({
     onSelect: (entry, { refresh = false } = {}) => {
       if (!entry || refresh) return showAnnotationProperties(entry);
       // Choosing a comment finishes drafts and lets go of a picture, shape, or markup, as
       // choosing any other object does. A draft that cannot be saved keeps the selection.
-      safe(() =>
+      const keep = keepChosenInView(() =>
+        annotationLayer.root.querySelector('.annotation-target.is-selected'),
+      );
+      annotationChoice = safe(() =>
         selectionProperties(async () => {
           cancelTextSelection();
           try {
@@ -1111,17 +1434,29 @@ export function createEditor({
           const chosen = annotationLayer.selected;
           if (chosen) showAnnotationProperties(chosen);
         }),
-      )();
+      )().then(keep);
     },
+    // Pressing the comment saves its Comment field first; the move or deletion waits for that.
     onMove: (entry, rect) =>
-      safe(() =>
-        mutate((doc) => editAnnotation(doc, pageIndex, entry.id, { rect }), null, 'annotate', {
-          retainScale: true,
-        }),
-      )(),
+      safe(async () => {
+        await annotationTextDraft?.();
+        const move = (doc) => editAnnotation(doc, pageIndex, entry.id, { rect });
+        await mutate(move, null, 'annotate', { retainScale: true });
+      })(),
+    // A corner dragged resizes the comment, or a callout's text box, its point staying put.
+    onResize: (entry, key, rect) =>
+      safe(async () => {
+        await annotationTextDraft?.();
+        const resize = (doc) => editAnnotation(doc, pageIndex, entry.id, { [key]: rect });
+        await mutate(resize, null, 'annotate', { retainScale: true });
+      })(),
     onDelete: (entry) => {
       // Without permission to comment, the Delete button is disabled; the key matches it.
-      if (access().annotate) safe(() => removeAnnotation(entry))();
+      if (access().annotate)
+        safe(async () => {
+          await annotationTextDraft?.();
+          await removeAnnotation(entry);
+        })();
     },
   });
   // Prepare a form: the fields of the page as boxes to place, move, size, and open.
@@ -1131,7 +1466,7 @@ export function createEditor({
   const designer = createFormDesigner({
     onMove: (field, rect) =>
       safe(() =>
-        mutate(
+        formDesignEdit(
           async (doc) =>
             (await loadForms()).moveFormWidget(doc, field.name, field.widgetIndex, rect),
           null,
@@ -1199,6 +1534,8 @@ export function createEditor({
         overlay.focus({ preventScroll: true });
     },
     preparePreview: prepareImagePreview,
+    // A tap or the keyboard selects an object; the dock that opens on a phone may cover it.
+    onSelected: () => revealSelected(),
   });
   // Hidden until the first page has its size: an unsized canvas would show as a small blank
   // rectangle while the document loads.
@@ -1233,6 +1570,7 @@ export function createEditor({
     getPdf: () => pdf,
     getZoom: () => zoom,
     getRevision: () => session.revision,
+    getPageIds: (revision) => session.pagesAt(revision),
     getLayers: () => documentLayers || undefined,
     currentIndex: () => pageIndex,
     canFollowScroll: () =>
@@ -1284,6 +1622,7 @@ export function createEditor({
     insertFile: (after) => pageDialog((version) => mergeDialog(after, version))(),
     insertPictures: (after) => pageAction(() => insertPicturePages(after))(),
     move: safe((indices, to) => movePages(indices, to)),
+    reorder: safe((order, moved) => reorderTo(order, moved)),
     open: (index) => {
       closeOrganizer();
       navigate(index);
@@ -1293,6 +1632,8 @@ export function createEditor({
   const organizer = createOrganizeView({
     getPdf: () => pdf,
     getRevision: () => session.revision,
+    getPageIds: (revision) => session.pagesAt(revision),
+    getPageLabel: (i) => pageLabel(i),
     getLayers: () => documentLayers || undefined,
     currentIndex: () => pageIndex,
     can: (permission) => !!access()[permission],
@@ -1307,6 +1648,8 @@ export function createEditor({
     if (!pdf) return;
     safe(async () => {
       await finishDrafts();
+      // Compare files fills the same place; the grid would open hidden underneath it.
+      closeComparison();
       editorRoot.classList.add('organizing');
       organizer.show();
     })();
@@ -1337,10 +1680,16 @@ export function createEditor({
   // A touch screen is tapped, not clicked (a double tap edits text as a double click does), so
   // the hints use its words there.
   const touchScreen = window.matchMedia?.('(hover: none) and (pointer: coarse)');
+  // While preparing a form, Select shows the fields as boxes to move and open.
+  const selectHint = () =>
+    preparing
+      ? 'Choose a field type to add a field. Drag fields to move them; double-click one for its properties.'
+      : 'Click to select, drag to move, or double-click text to edit.';
   const forPointer = (text) =>
     touchScreen?.matches
       ? text
           .replace(/double-click/g, 'double-tap')
+          .replace(/Double-click/g, 'Double-tap')
           .replace(/\bClick\b/g, 'Tap')
           .replace(/\bclick\b/g, 'tap')
       : text;
@@ -1386,6 +1735,7 @@ export function createEditor({
         textSize = Number(e.target.value);
         if (textEdit) {
           textEdit.size = textSize / textEdit.physicalScale;
+          textEdit.sizeControl?.sync();
           layoutTextEdit();
           updateStatus();
         }
@@ -1414,24 +1764,30 @@ export function createEditor({
     edit.run
       ? edit.bold !== edit.original.bold || edit.italic !== edit.original.italic
       : edit.bold || edit.italic;
-  /** The face a draft is previewed and measured with; the text's own unless the style changed. */
-  function draftFace(edit, run = edit.run) {
+  /**
+   * The face a draft is previewed and measured with; the text's own unless the style changed.
+   * `value`, the draft's text, is passed when faces are chosen for each of its runs: reading it
+   * walks every run, and text drawn glyph by glyph has thousands.
+   */
+  function draftFace(edit, run = edit.run, value = edit.input.value) {
     const bold = edit.run && edit.bold === edit.original.bold ? isBoldRun(run) : edit.bold;
     const italic =
       edit.run && edit.italic === edit.original.italic ? isItalicRun(run) : edit.italic;
-    const korean = koreanDraftFace(
+    const cjk = cjkDraftFace(
       run,
-      edit.input.value,
+      value,
       !edit.run || styleChanged(edit) ? textVariant(bold, italic) : undefined,
     );
-    if (korean) return korean;
+    if (cjk) return cjk;
     if (edit.run && !styleChanged(edit))
-      return {
-        weight: edit.run?.fontWeight || 'normal',
-        style: edit.run?.fontStyle || 'normal',
-        family: edit.run?.fontFamily || null,
-        ligatures: edit.run?.fontVariantLigatures || 'normal',
-      };
+      return (
+        (!edit.run.parts && fallbackDraftFace(edit.run, value)) || {
+          weight: edit.run?.fontWeight || 'normal',
+          style: edit.run?.fontStyle || 'normal',
+          family: edit.run?.fontFamily || null,
+          ligatures: edit.run?.fontVariantLigatures || 'normal',
+        }
+      );
     return {
       weight: bold ? 'bold' : 'normal',
       style: italic ? 'italic' : 'normal',
@@ -1439,19 +1795,47 @@ export function createEditor({
       ligatures: 'normal',
     };
   }
+  /**
+   * Load the CJK faces a draft previews in: only the weights its parts are drawn with, as
+   * loading both doubled what typing Chinese, Japanese, or Korean downloads.
+   */
+  function loadDraftCjkFaces(edit) {
+    const text = edit.input.value;
+    const weights = new Set(
+      (edit.run?.parts || [edit.run]).map((run) => {
+        const { weight } = draftFace(edit, run || null);
+        return weight === 'bold' || Number(weight) >= 600 ? 'bold' : 'regular';
+      }),
+    );
+    return Promise.all([...weights].map((weight) => ensureStyledFontFaces(weight, text)));
+  }
+  /**
+   * Load the Noto Sans faces a draft previews in for characters its own font lacks, and lay it
+   * out again once each has loaded: until then the browser measures a stand-in face.
+   */
+  function loadFallbackFaces(edit, variants) {
+    for (const variant of new Set(variants)) {
+      if (edit.fallbackFaces?.has(variant)) continue;
+      (edit.fallbackFaces ||= new Set()).add(variant);
+      ensureStyledFontFaces(variant).then((loaded) => {
+        if (loaded && textEdit === edit) layoutTextEdit();
+      });
+    }
+  }
   function applyDraftStyle(edit) {
-    if (hasKoreanText(edit.input.value))
-      ensureKoreanFontFaces(edit.input.value).then(() => {
+    const value = edit.input.value;
+    if (hasCjkText(value))
+      loadDraftCjkFaces(edit).then(() => {
         if (textEdit === edit) layoutTextEdit();
       });
-    const face = draftFace(edit);
+    const face = draftFace(edit, edit.run, value);
     if (!edit.run || styleChanged(edit))
       Promise.all(
         (edit.run?.parts || [edit.run]).map((run) => {
-          const face = draftFace(edit, run);
+          const face = draftFace(edit, run, value);
           return ensureStyledFontFaces(
             textVariant(face.weight === 'bold', face.style === 'italic'),
-            edit.input.value,
+            value,
           );
         }),
       ).then(() => {
@@ -1483,13 +1867,14 @@ export function createEditor({
       String(edit ? edit.strikethrough : textStrikethrough),
     );
     const textOptions = tool === 'text' || !!edit;
-    sizeInput.hidden =
-      boldButton.hidden =
+    boldButton.hidden =
       italicButton.hidden =
       underlineButton.hidden =
       strikethroughButton.hidden =
         !textOptions;
-    widthInput.hidden = !['shape', 'ink'].includes(tool);
+    // Text boxes and callouts take a size too; drawings and shapes, comments too, a width.
+    sizeInput.hidden = !textOptions && !['textbox', 'callout'].includes(tool);
+    widthInput.hidden = !['shape', 'ink', 'cshape', 'pencil'].includes(tool);
     toolOptions.hidden = (tool === 'select' || tool === 'hand') && !edit;
     centerButton.hidden = !!edit || UNPLACEABLE.includes(tool);
     if (tool === 'select') colorInput.hidden = !edit;
@@ -1644,6 +2029,7 @@ export function createEditor({
   );
   const measureRatio = el('input', {
     type: 'number',
+    class: 'input measure-ratio',
     min: 0.0001,
     step: 'any',
     value: 1,
@@ -1706,18 +2092,15 @@ export function createEditor({
   // highlighting. These settings are what new marks look like once applied.
   const redactionStyle = { fill: '#000000', overlayText: '', repeat: false };
   const redacting = () => tool === 'highlight' && markupKind.value === 'redact';
-  /** Rectangles [x1, y1, x2, y2] around the quads of a text selection. */
-  const quadRects = (quads) =>
-    quads.map((q) => {
-      const xs = [q[0], q[2], q[4], q[6]],
-        ys = [q[1], q[3], q[5], q[7]];
-      return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
-    });
   let redactionMarks = [];
+  const markNumber = (mark) => {
+    const onPage = redactionMarks.filter((other) => other.page === mark.page);
+    return onPage.length > 1 ? ` ${onPage.indexOf(mark) + 1}` : '';
+  };
   /** The marks waiting to be applied, read while the Redact tool is open. */
   async function refreshRedactionMarks() {
     if (toolsPanel.current !== 'redact' || !pdf) return;
-    const doc = await PDFDocument.load(session.bytes, { updateMetadata: false });
+    const doc = await loadPdfDocument(session.bytes, { updateMetadata: false });
     if (destroyed) return;
     redactionMarks = (await loadRedaction()).listRedactionMarks(doc);
     toolsPanel.refresh();
@@ -1785,11 +2168,16 @@ export function createEditor({
       return b;
     }),
   );
+  // The find box is a combobox: the tools its words match are offered in a list beneath it.
   const searchInput = el('input', {
     type: 'search',
     class: 'input',
     placeholder: 'Find text or tools',
     'aria-label': 'Find in PDF',
+    role: 'combobox',
+    'aria-autocomplete': 'list',
+    'aria-expanded': 'false',
+    'aria-controls': 'find-tool-list',
   });
   const searchCount = el('span', { class: 'search-count', role: 'status' });
   let searchTimer;
@@ -1798,54 +2186,221 @@ export function createEditor({
     suggestTools();
   });
   // Typing a tool's name in the find box offers the tool too, beside the matches in the PDF.
-  const toolSuggestions = el('div', {
-    class: 'find-tool-suggestions',
-    role: 'group',
+  const toolList = el('div', {
+    id: 'find-tool-list',
+    role: 'listbox',
     'aria-label': 'Matching tools',
-    hidden: true,
   });
+  const toolSuggestions = el(
+    'div',
+    { class: 'find-tool-suggestions', hidden: true },
+    el('div', { class: 'find-tool-heading', 'aria-hidden': 'true' }, 'Tools'),
+    toolList,
+  );
+  const suggestedTools = () => [...toolList.querySelectorAll('[role="option"]')];
+  /** Show the suggestions, or hide them, and say so on the find box. */
+  function showToolSuggestions(shown) {
+    toolSuggestions.hidden = !shown;
+    searchInput.setAttribute('aria-expanded', String(shown));
+    if (!shown) activateToolOption(-1);
+  }
+  /** Mark the suggestion at `index` (none for -1) as the one Enter opens. */
+  function activateToolOption(index) {
+    const options = suggestedTools();
+    options.forEach((option, i) => {
+      option.setAttribute('aria-selected', String(i === index));
+      option.classList.toggle('active', i === index);
+    });
+    if (options[index]) searchInput.setAttribute('aria-activedescendant', options[index].id);
+    else searchInput.removeAttribute('aria-activedescendant');
+  }
+  const activeToolOption = () =>
+    suggestedTools().findIndex((option) => option.classList.contains('active'));
+  /** The names and hints of a tool's commands, as the tools pane shows them. */
+  function commandWords(entry) {
+    let sections;
+    try {
+      sections = entry.sections?.() || [];
+    } catch {
+      return '';
+    }
+    return sections
+      .flatMap((section) => (section && section.search !== false && section.items) || [])
+      .map((item) => (item ? `${item.label || ''} ${item.hint || ''}` : ''))
+      .join(' ');
+  }
+  /**
+   * The tools every word is found in, those named for it first, then those holding a command of
+   * that name: "shape", "underline" or "blank page" found nothing, though Add comments and
+   * Organize pages offer them.
+   */
+  function matchingTools(words) {
+    const found = (text) => words.every((word) => word.test(text.toLowerCase()));
+    const named = (entry) => `${entry.label} ${entry.keywords || ''} ${entry.description || ''}`;
+    const tools = toolCatalog().filter((entry) => !entry.hidden);
+    const byName = tools.filter((entry) => found(named(entry)));
+    const byCommand = tools.filter(
+      (entry) => !byName.includes(entry) && found(`${named(entry)} ${commandWords(entry)}`),
+    );
+    return [...byName, ...byCommand];
+  }
+  /** Other words for menu commands, as people ask for them. */
+  const COMMAND_WORDS = {
+    Download: 'save device copy',
+    'Full screen mode': 'fullscreen presentation',
+    'Dark page colors': 'dark pages night invert',
+    'Read this page': 'read aloud speak speech listen',
+    'Read to end of document': 'read aloud speak speech listen',
+    'Outline panel': 'bookmarks table of contents',
+    'Go to page…': 'jump page number',
+  };
+  /**
+   * Menu commands every word is found in, for Find text or tools: Download, Full screen or Go
+   * to page found nothing there, though the menus have them. The side panel's own panels
+   * (attachments, layers) are offered too.
+   */
+  function matchingCommands(words) {
+    const found = (text) => words.every((word) => word.test(text.toLowerCase()));
+    const panel = (id, label, glyph, extra) => {
+      const tab = sidebarTabs.querySelector(`[data-tab="${id}"]`);
+      return (
+        tab &&
+        !tab.hidden && {
+          label,
+          glyph,
+          words: extra,
+          onSelect: safe(async () => {
+            showSidebarTab(id);
+            if (editorRoot.classList.contains('hide-pages')) await toggleSidebar(true);
+          }),
+        }
+      );
+    };
+    const seen = new Set();
+    return [
+      ...menuCommands([...fileItems(), ...editItems(), ...viewItems(), ...pageItems()]),
+      panel('attachments', 'Attachments panel', 'Paperclip', 'attached files paperclip'),
+      panel('layers', 'Layers panel', 'Layers', 'optional content'),
+    ].filter((command) => {
+      if (!command?.onSelect || command.label === 'Find in PDF' || seen.has(command.label))
+        return false;
+      seen.add(command.label);
+      return found(`${command.label} ${command.words || COMMAND_WORDS[command.label] || ''}`);
+    });
+  }
   function suggestTools() {
     const query = searchInput.value.trim().toLowerCase();
-    const matches =
-      query.length < 2
-        ? []
-        : toolCatalog()
-            .filter(
-              (entry) =>
-                !entry.hidden &&
-                `${entry.label} ${entry.keywords || ''} ${entry.description || ''}`
-                  .toLowerCase()
-                  .includes(query),
-            )
-            .slice(0, 5);
-    toolSuggestions.hidden = !matches.length;
-    toolSuggestions.replaceChildren(
-      ...(matches.length ? [el('div', { class: 'find-tool-heading' }, 'Tools')] : []),
-      ...matches.map((entry) =>
+    // Words are matched from their start, as typed: "rot" finds the tool that rotates pages,
+    // not Protect a PDF, which merely contains the letters. Each word is looked for on its own,
+    // so "delete page" or "edit text" finds a tool whose words are not side by side.
+    const words = query
+      .split(/\s+/)
+      .map(
+        (word) =>
+          new RegExp(`(?:^|[^\\p{L}\\p{N}])${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'u'),
+      );
+    const matches = query.length < 2 ? [] : matchingTools(words).slice(0, 5);
+    const commands =
+      query.length < 2 ? [] : matchingCommands(words).slice(0, Math.max(2, 7 - matches.length));
+    toolList.replaceChildren(
+      ...matches.map((entry, i) =>
         el(
           'button',
           {
             type: 'button',
             class: 'find-tool-item',
+            id: `find-tool-option-${i}`,
+            role: 'option',
+            'aria-selected': 'false',
             'aria-label': `Open tool: ${entry.label}`,
+            // A tool this PDF does not allow is offered as the pane shows it, dimmed: choosing
+            // it used to close the find bar and do nothing.
+            disabled: !toolsPanel.allows(entry.id),
             onclick: safe(async () => {
               closeSearch();
               if (entry.run && !entry.sections) return toolsPanel.open(entry.id);
               toolsPanel.open(entry.id);
-              if (editorRoot.classList.contains('hide-tools')) await toggleToolsPanel(true);
+              // A tool with a view of its own (Organize pages) shows it; where the pane would
+              // cover that view, the pane stays aside, as when the tool is chosen in the pane.
+              const covers = window.matchMedia('(max-width: 1000px)').matches;
+              if (editorRoot.classList.contains('hide-tools') && !(entry.takesView && covers))
+                await toggleToolsPanel(true);
             }),
           },
           toolIcon(entry.icon || entry.id, 18),
           el('span', {}, entry.label),
         ),
       ),
+      commands.length
+        ? el('div', { class: 'find-tool-heading', 'aria-hidden': 'true' }, 'Commands')
+        : null,
+      ...commands.map((command, i) =>
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'find-tool-item',
+            id: `find-tool-option-${matches.length + i}`,
+            role: 'option',
+            'aria-selected': 'false',
+            'aria-label': command.label,
+            disabled: !!command.disabled,
+            onclick: () => {
+              closeSearch();
+              command.onSelect();
+            },
+          },
+          icon(command.glyph || 'ChevronRight', 18),
+          el('span', {}, command.label),
+        ),
+      ),
     );
+    // The Tools heading stands over tools alone.
+    toolSuggestions.querySelector('.find-tool-heading').hidden = !matches.length;
+    activateToolOption(-1);
+    showToolSuggestions(matches.length + commands.length > 0);
   }
+  // Reached with Tab, the suggestions take the arrow keys too; Escape goes back to the words.
+  toolList.addEventListener('keydown', (e) => {
+    const options = suggestedTools();
+    const at = options.indexOf(document.activeElement);
+    if (at < 0) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const next = at + (e.key === 'ArrowDown' ? 1 : -1);
+      (next < 0 ? searchInput : options[next % options.length]).focus();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      searchInput.focus();
+    }
+  });
   searchInput.addEventListener('keydown', (e) => {
     if (e.isComposing) return;
-    if (e.key === 'Enter') {
+    const options = toolSuggestions.hidden ? [] : suggestedTools();
+    const active = activeToolOption();
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && options.length && !e.altKey) {
+      // The arrow keys move through the suggested tools, as in a combobox; the focus stays here.
+      e.preventDefault();
+      const step = e.key === 'ArrowDown' ? 1 : -1;
+      activateToolOption(
+        active < 0
+          ? step > 0
+            ? 0
+            : options.length - 1
+          : (active + step + options.length) % options.length,
+      );
+    } else if (e.key === 'Enter' && active >= 0 && !e.shiftKey) {
+      e.preventDefault();
+      options[active].click();
+    } else if (e.key === 'Enter') {
       e.preventDefault();
       jumpMatch(e.shiftKey ? -1 : 1);
+    } else if (e.key === 'Escape' && active >= 0) {
+      // A first Escape leaves the suggestions, as in a combobox; the next closes the find bar.
+      e.preventDefault();
+      e.stopPropagation();
+      activateToolOption(-1);
     } else if (e.key === 'Escape') {
       e.preventDefault();
       // Escape closes the find bar and nothing else: the window handler would otherwise also
@@ -1856,7 +2411,7 @@ export function createEditor({
   });
   function closeSearch() {
     searchBar.hidden = true;
-    toolSuggestions.hidden = true;
+    showToolSuggestions(false);
     searchInput.value = '';
     resetSearch();
     workspace.focus();
@@ -1983,6 +2538,9 @@ export function createEditor({
   }
   async function toggleToolsPanel(show = editorRoot.classList.contains('hide-tools')) {
     const hadFocus = toolsPane.contains(document.activeElement);
+    // On a phone both panels lie over the page, and the tools pane covered most of the side
+    // panel; one overlay at a time, as with popovers.
+    if (show && window.matchMedia('(max-width: 760px)').matches) hideSidebar();
     editorRoot.classList.toggle('hide-tools', !show);
     if (!show && hadFocus) workspace.focus({ preventScroll: true });
     syncTopTabs();
@@ -2104,7 +2662,9 @@ export function createEditor({
             'div',
             { class: 'header-right' },
             menuButton,
+            appsButton(),
             iconButton('Settings', 'Settings2', settings),
+            userMenuSlot(),
           ),
         ),
       ),
@@ -2126,8 +2686,8 @@ export function createEditor({
             safe(() => downloadPdf()),
             {
               class: 'icon-btn download-btn',
-              // On the Puter desktop the shortcut saves to another folder instead.
-              ...(!P.isApp() && { title: withShortcut('Download', 'Mod+Shift+S') }),
+              // When Puter opened the app the shortcut saves to another folder instead.
+              ...(!P.launchedByPuter() && { title: withShortcut('Download', 'Mod+Shift+S') }),
             },
           ),
           iconButton(
@@ -2193,7 +2753,9 @@ export function createEditor({
       access().copy ||
       destroyed ||
       event.target === searchInput ||
-      ['owner-password', 'unlock-password'].includes(event.target?.id)
+      ['owner-password', 'unlock-password'].includes(event.target?.id) ||
+      // The app's own drag sources (Organize pages' tiles) move pages; they carry no content.
+      (event.type === 'dragstart' && event.target.closest?.('[draggable="true"]'))
     )
       return;
     event.preventDefault();
@@ -2215,6 +2777,7 @@ export function createEditor({
       textEdit &&
       (textEdit.positionControl?.pending ||
         textEdit.widthControl?.pending ||
+        textEdit.sizeControl?.pending ||
         drawnText(textEdit, textEdit.input.value) !== (textEdit.run?.text || '') ||
         (textEdit.run?.parts &&
           JSON.stringify(drawnSegments(textEdit, textEdit.input.segments())) !==
@@ -2228,7 +2791,13 @@ export function createEditor({
             textEdit.offset.some((n) => Math.abs(n) > 1e-8)))),
     );
   }
+  // Rewriting text that has not changed still replaces it, and Chrome then closes the typing
+  // step of an open text draft: Undo there took back one character at a time.
+  const setText = (node, text) => {
+    if (node.textContent !== text) node.textContent = text;
+  };
   function updateStatus() {
+    syncTextTouch();
     if (destroyed) return;
     // A brief refresh must still block duplicate actions, without flashing every control
     // gray. Keep each button's resting appearance until the new page is ready; buttons
@@ -2240,7 +2809,10 @@ export function createEditor({
           '.editor-header button, .statusbar button, .quick-tools button, .right-rail button',
         )
         .forEach((button) => {
-          button.classList.toggle('busy-enabled', refreshing && !button.disabled);
+          button.classList.toggle(
+            'busy-enabled',
+            refreshing && !button.disabled && button.getAttribute('aria-disabled') !== 'true',
+          );
         });
       editorRoot.classList.toggle('refreshing', refreshing);
     }
@@ -2253,50 +2825,59 @@ export function createEditor({
     textTargets.querySelectorAll('button').forEach((button) => {
       button.disabled = busy || !pageReady;
     });
-    zoomInButton.disabled = busy || !pdf || zoom >= ZOOM_LEVELS.at(-1) - 1e-9;
-    zoomOutButton.disabled = busy || !pdf || zoom <= ZOOM_LEVELS[0] + 1e-9;
-    nameButton.querySelector('span').textContent = name.replace(/\.pdf$/i, '');
+    setStepOff(zoomInButton, busy || !pdf || zoom >= ZOOM_LEVELS.at(-1) - 1e-9);
+    setStepOff(zoomOutButton, busy || !pdf || zoom <= ZOOM_LEVELS[0] + 1e-9);
+    setText(nameButton.querySelector('span'), name.replace(/\.pdf$/i, ''));
     nameButton.setAttribute('aria-label', `Rename ${name}`);
     // The name is clipped on narrow screens, so the tooltip carries it in full.
     nameButton.title = name;
-    pageForms.setBusy(busy || !pageReady || !access().fill);
+    pageForms.setBusy(busy || !pageReady, { locked: !access().fill });
     pageImages.setBusy(busy || !pageReady || !access().edit);
     const pendingText =
       pendingTextEdit() || pendingNoteEdit() || pageForms.draft.dirty || pageImages.dirty;
     const unsaved = session.dirty || pendingText || protectionDirty;
-    document.title = `${unsaved ? '* ' : ''}${shownTitle || name} · PDF Editor`;
+    const title = `${unsaved ? '* ' : ''}${shownTitle || name} · PDF Editor`;
+    if (document.title !== title) document.title = title;
     // The desktop window shows the file, marked while it has unsaved changes, as its neighbours do.
     P.setWindowTitle(`${unsaved ? '● ' : ''}${name}`);
     protectionBadge.hidden = !protection;
     if (tool === 'select' && !access().owner)
-      hint.textContent =
-        'This PDF has document permissions. Select Protected to view them or unlock editing.';
+      setText(
+        hint,
+        'This PDF has document permissions. Select Protected to view them or unlock editing.',
+      );
     protectionBadge.disabled = busy;
     protectionBadge.title = access().owner
       ? 'Protected. Change or remove the password and restrictions.'
       : 'View permissions or unlock editing with the permissions password.';
     document.body.classList.toggle('pdf-restricted-print', !access().printHighQuality);
-    printNotice.textContent = access().print
-      ? 'Use File → Print in PDF Editor to print this document at its allowed resolution.'
-      : 'Printing is not allowed by this PDF’s permissions.';
-    saveStatus.textContent = activity
-      ? activity
-      : saving
-        ? 'Saving…'
-        : initializing
-          ? 'Opening PDF…'
-          : unsaved
-            ? 'Unsaved changes'
-            : path && cloudRevision === session.revision
-              ? 'Saved to Puter'
-              : downloadedRevision === session.revision
-                ? 'Downloaded'
-                : 'Local file';
+    setText(
+      printNotice,
+      access().print
+        ? 'Use File → Print in PDF Editor to print this document at its allowed resolution.'
+        : 'Printing is not allowed by this PDF’s permissions.',
+    );
+    setText(
+      saveStatus,
+      activity
+        ? activity
+        : saving
+          ? 'Saving…'
+          : initializing
+            ? 'Opening PDF…'
+            : unsaved
+              ? 'Unsaved changes'
+              : path && cloudRevision === session.revision
+                ? 'Saved to Puter'
+                : downloadedRevision === session.revision
+                  ? 'Downloaded'
+                  : 'Local file',
+    );
     saveStatus.title = saveStatus.textContent;
     saveButton.disabled = saving || busy;
     // Without a session the button says what saving needs first.
     const saveLabel = signedOut() ? 'Sign in to save' : path ? 'Save' : 'Save to Puter';
-    saveButton.querySelector('span').textContent = saveLabel;
+    setText(saveButton.querySelector('span'), saveLabel);
     saveButton.setAttribute('aria-label', saveLabel);
     saveButton.title = withShortcut(saveLabel, 'Mod+S');
     nameButton.disabled = busy || saving;
@@ -2308,27 +2889,33 @@ export function createEditor({
     };
     highlightTargets.querySelectorAll('button').forEach(setMarkupDisabled);
     properties.root.querySelectorAll('[data-markup-mutation]').forEach(setMarkupDisabled);
-    undoButton.disabled =
-      busy || (!session.past.length && !pendingText && !pageForms.draft.past.length);
-    redoButton.disabled =
+    setStepOff(
+      undoButton,
+      busy || (!session.past.length && !pendingText && !pageForms.draft.past.length),
+    );
+    setStepOff(
+      redoButton,
       busy ||
-      pendingTextEdit() ||
-      pendingNoteEdit() ||
-      pageImages.dirty ||
-      (!pageForms.draft.future.length && (pageForms.draft.dirty || !session.future.length));
+        pendingTextEdit() ||
+        pendingNoteEdit() ||
+        pageImages.dirty ||
+        (!pageForms.draft.future.length && (pageForms.draft.dirty || !session.future.length)),
+    );
     if (pdf) {
       if (!pageInputDirty) pageInput.value = String(pageIndex + 1);
       pageInput.max = String(pdf.numPages);
-      pageTotal.textContent = `/ ${pdf.numPages}`;
-      statusPage.textContent = `${pdf.numPages} ${pdf.numPages === 1 ? 'page' : 'pages'}`;
+      setText(pageTotal, `/ ${pdf.numPages}`);
+      setText(statusPage, `${pdf.numPages} ${pdf.numPages === 1 ? 'page' : 'pages'}`);
     }
     const destination = clampPageIndex(pendingNavigation?.index ?? pageIndex);
     // Side by side, the buttons turn pairs: the other page of the pair on view is in sight.
-    const turn = (index) => (stack.twoUp ? Math.floor(index / 2) : index);
-    prevButton.disabled = !pageCount || turn(destination) === 0;
-    nextButton.disabled = !pageCount || turn(destination) >= turn(pageCount - 1);
+    const turn = (index) => (stack.twoUp ? stack.pairOf(index) : index);
+    setStepOff(prevButton, !pageCount || turn(destination) === 0);
+    setStepOff(nextButton, !pageCount || turn(destination) >= turn(pageCount - 1));
     editorRoot.setAttribute('aria-busy', String(busy));
-    if (organizer.visible && organizer.busy !== busy) organizer.updateState();
+    // A page chosen elsewhere while organizing (a thumbnail, a find result) moves the grid's mark.
+    if (organizer.visible && (organizer.busy !== busy || organizer.current !== pageIndex))
+      organizer.updateState();
     // The tools pane's commands follow the busy state; redraw only when it changes.
     if (toolsBusy !== busy) {
       toolsBusy = busy;
@@ -2342,6 +2929,7 @@ export function createEditor({
     textRunCache.clear();
     imageRunCache.clear();
     searchTextCache.clear();
+    const keptMatch = currentMatch();
     resetSearch();
     pageRenderGeneration++;
     pageReady = false;
@@ -2377,11 +2965,33 @@ export function createEditor({
       const task = loadPdf(session.bytes.slice());
       loadingTask = task;
       const next = await task.promise;
+      // Read before the pages are shown, so their thumbnails and caption name them at once.
+      const labels = await next.getPageLabels().catch(() => null);
       if (destroyed || token !== generation) {
         await task.destroy();
         return;
       }
       pdf = next;
+      pageLabels =
+        labels?.length === next.numPages && labels.some((label, i) => label !== String(i + 1))
+          ? labels
+          : null;
+      // A PDF that asks to be shown by its title is named by the title it has now: details,
+      // an accessibility fix, removing hidden information, or undo can each change it.
+      // Undo, redo, or an edit can add or take away the PDF/A claim too; opening reads it
+      // from the file itself (see applyInitialView).
+      const changed = !initializing;
+      Promise.all([next.getViewerPreferences(), next.getMetadata()])
+        .then(([prefs, { info, metadata }]) => {
+          if (destroyed || pdf !== next) return;
+          shownTitle = (prefs?.get('DisplayDocTitle') && String(info?.Title ?? '').trim()) || null;
+          if (changed) {
+            pdfaClaim = pdfaClaimOf(metadata?.getRaw?.());
+            showStandardsBar();
+          }
+          updateStatus();
+        })
+        .catch(() => {});
       // One layer configuration per document, shared by every picture of its pages, so the
       // Layers panel's switches apply everywhere.
       documentLayers = next.getOptionalContentConfig({ intent: 'display' }).then((config) => {
@@ -2395,7 +3005,13 @@ export function createEditor({
       pageIndex = Math.min(pageIndex, pdf.numPages - 1);
       const rebuilt = stack.count !== pageCount;
       if (rebuilt) stack.rebuild(pageCount);
-      stack.loadSizes(next);
+      // Fit width and fit page follow the largest page, whose size can arrive after the
+      // current page has been fitted; the zoom then catches up, as it does after a resize.
+      stack.loadSizes(next, session.geometry).then(() => {
+        if (destroyed || pdf !== next) return;
+        fitSizesStale = true;
+        refitPage();
+      });
       renderThumbnails();
       toolsPanel.refresh();
       organizer.refresh();
@@ -2404,10 +3020,17 @@ export function createEditor({
       outline.load(next, { isCurrent }).then((hasOutline) => {
         if (destroyed || pdf !== next) return;
         sidebarTabs.querySelector('[data-tab="outline"]').hidden = !hasOutline;
-        if (!hasOutline && sidebarTab === 'outline') showSidebarTab('pages');
+        if (!hasOutline && sidebarTab === 'outline') {
+          // The last bookmark removed takes the tab and the focus with it; the keyboard goes
+          // on from the Pages tab that takes its place rather than from the top of the app.
+          const lost = !document.activeElement || document.activeElement === document.body;
+          showSidebarTab('pages');
+          if (lost && !editorRoot.classList.contains('hide-pages'))
+            sidebarTabs.querySelector('[data-tab="pages"]').focus({ preventScroll: true });
+        }
         if (hasOutline) outline.setCurrent(pageIndex);
       });
-      attachments.load(next, { isCurrent });
+      loadAttachments(next);
       validateSignatures().catch(() => {});
       documentLayers
         .then((config) => {
@@ -2435,7 +3058,7 @@ export function createEditor({
       // Pages added or removed move the others; the current page comes back into view.
       if (rebuilt && !destroyed && pdf === next) stack.scrollTo(pageIndex);
       if (!destroyed && pdf === next) stack.refresh();
-      if (searchInput.value.trim()) scheduleSearch();
+      if (searchInput.value.trim()) scheduleSearch(0, false, keptMatch);
     } finally {
       // The draft is removed by finishTextEdit in this same microtask turn.
       retainedFonts.forEach((face) => document.fonts.delete(face));
@@ -2454,9 +3077,13 @@ export function createEditor({
     if (Math.abs(shift) > 1e-6) paper.style.left = `${shift}px`;
   }
   let pageRenderGeneration = 0;
+  /** What a zoom does once the page is laid out at its new scale (see setZoom). */
+  let zoomPlacement = null;
   async function renderPage(retainedScale = null) {
     if (!pdf || destroyed) return;
     const token = ++pageRenderGeneration;
+    const placed = zoomPlacement;
+    zoomPlacement = null;
     pageReady = false;
     commentThreads = null;
     textTargets.replaceChildren();
@@ -2467,7 +3094,10 @@ export function createEditor({
     closeNoteEditor();
     noteTargets.replaceChildren();
     gesture = null;
-    discardCropDraft();
+    // A crop area drawn on this page stays through a zoom or a turned phone, drawn again at the
+    // new size; another page lets go of it.
+    const keptCrop = tool === 'crop' && cropDraft?.page === pageIndex ? cropDraft : null;
+    if (!keptCrop) discardCropDraft();
     if (!committingDrawing) clearOverlay();
     paper.setAttribute('aria-busy', 'true');
     updateStatus();
@@ -2491,6 +3121,7 @@ export function createEditor({
       if (!textCheckpoint && !keepScale) {
         renderedWorkspaceWidth = workspace.clientWidth;
         renderedWorkspaceHeight = workspace.clientHeight;
+        fitSizesStale = false;
         zoom = computeZoom(natural);
       }
       syncZoomSelect();
@@ -2523,12 +3154,49 @@ export function createEditor({
         layers,
       ]);
       if (token !== pageRenderGeneration || destroyed) return;
+      directIds = new Map();
+      const pairs = (a) =>
+        COMMENT_KINDS[a.subtype] || a.subtype === 'Link' || a.subtype === 'Redact';
+      if (annotations.some((a) => pairs(a) && !/^\d+R\d*$/.test(a.id))) {
+        const doc =
+          editDocument || (await loadPdfDocument(session.bytes, { updateMetadata: false }));
+        if (token !== pageRenderGeneration || destroyed) return;
+        editDocument = doc;
+        directIds = directAnnotationIds(doc.getPage(pageIndex), annotations);
+      }
       const hiddenAnnotations = new Set();
       const visibleAnnotations = annotations.filter((annotation) => {
         if (annotationLayerVisible(annotation, layerConfig)) return true;
         hiddenAnnotations.add(editorAnnotationId(annotation.id));
         return false;
       });
+      // PDF.js draws nothing for a redaction mark without an appearance stream, as other tools
+      // may write them; such marks are outlined as the app's own marks are, so they are seen.
+      const bareRedactions = new Set(
+        visibleAnnotations
+          .filter((a) => a.subtype === 'Redact' && !a.hasAppearance && !(a.annotationFlags & 34))
+          // One written straight into /Annots has a PDF.js ID of its own; the marks use its place.
+          .map((a) => (/^\d+R\d*$/.test(a.id) ? a.id : directIds.get(a.id))),
+      );
+      if (bareRedactions.size) {
+        const doc =
+          editDocument || (await PDFDocument.load(session.bytes, { updateMetadata: false }));
+        const { pageRedactionOutlines } = await loadRedaction();
+        if (token !== pageRenderGeneration || destroyed) return;
+        editDocument = doc;
+        const context = rendered.getContext('2d');
+        context.setTransform(ratio, 0, 0, ratio, 0, 0);
+        context.lineWidth = nextViewport.scale;
+        for (const mark of pageRedactionOutlines(doc, pageIndex)) {
+          if (!bareRedactions.has(mark.id)) continue;
+          context.strokeStyle = mark.outline;
+          for (const [x1, y1, x2, y2] of mark.rects) {
+            const [a, b] = nextViewport.convertToViewportPoint(x1 + 0.5, y1 + 0.5);
+            const [c, d] = nextViewport.convertToViewportPoint(x2 - 0.5, y2 - 0.5);
+            context.strokeRect(Math.min(a, c), Math.min(b, d), Math.abs(c - a), Math.abs(d - b));
+          }
+        }
+      }
       viewport = nextViewport;
       pagePixelRatio = ratio;
       stack.place(paper, pageIndex);
@@ -2537,25 +3205,39 @@ export function createEditor({
       paper.style.height = `${viewport.height}px`;
       paper.hidden = false;
       snapPaper();
+      placed?.();
       paper.style.setProperty('--scale-factor', zoom);
       paper.style.setProperty('--user-unit', page.userUnit || 1);
       const overlayRatio = Math.min(1, ratio);
       overlay.width = Math.max(1, Math.floor(viewport.width * overlayRatio));
       overlay.height = Math.max(1, Math.floor(viewport.height * overlayRatio));
+      if (keptCrop && cropDraft === keptCrop) {
+        const { x, y, width, height } = keptCrop.rect;
+        const [ax, ay] = viewport.convertToViewportPoint(x, y),
+          [bx, by] = viewport.convertToViewportPoint(x + width, y + height);
+        keptCrop.screen = normalizeRect({ x: ax, y: ay }, { x: bx, y: by });
+        drawCropDraft();
+      }
       // PDF.js validates `url`; `unsafeUrl` is whatever the file said, so it is checked here
       // before it can be opened. A link whose address is refused stays listed so it
       // can still be edited or removed, but it opens nothing.
+      // Every link is listed, so one that opens another file, starts a program, or runs a
+      // script can still be corrected or removed; "next page" and the like are followed.
       links = visibleAnnotations
-        .filter((a) => a.subtype === 'Link' && (a.url || a.unsafeUrl || a.dest))
+        .filter((a) => a.subtype === 'Link')
         .map((a) => {
           const url = a.url || safeLinkUrl(a.unsafeUrl);
+          const action = !url && !a.dest && namedPage(a.action, 0) != null ? a.action : null;
           return {
-            id: a.id,
+            id: directIds.get(a.id) ?? a.id,
             rect: a.rect,
+            // A link over words that wrap onto another line (QuadPoints) covers only those words.
+            quads: a.quadPoints?.length >= 8 ? Array.from(a.quadPoints) : null,
             url,
             address: a.unsafeUrl || a.url || '',
             dest: a.dest,
-            blocked: !url && !a.dest && !!a.unsafeUrl,
+            action,
+            blocked: !url && !a.dest && !action,
             readOnly: !!(a.annotationFlags & 64),
             locked: !!(a.annotationFlags & 128),
           };
@@ -2589,7 +3271,7 @@ export function createEditor({
       let buttonSelections;
       if (ambiguousButtons.size) {
         const doc =
-          editDocument || (await PDFDocument.load(session.bytes, { updateMetadata: false }));
+          editDocument || (await loadPdfDocument(session.bytes, { updateMetadata: false }));
         if (token !== pageRenderGeneration || destroyed) return;
         editDocument = doc;
         buttonSelections = formButtonSelections(doc, ambiguousButtons);
@@ -2610,7 +3292,7 @@ export function createEditor({
       let radioChoices;
       if (radios.length && (editDocument || sharedRadio)) {
         const doc =
-          editDocument || (await PDFDocument.load(session.bytes, { updateMetadata: false }));
+          editDocument || (await loadPdfDocument(session.bytes, { updateMetadata: false }));
         if (token !== pageRenderGeneration || destroyed) return;
         editDocument = doc;
         radioChoices = radioButtonChoices(doc);
@@ -2625,10 +3307,26 @@ export function createEditor({
         )
       ) {
         const doc =
-          editDocument || (await PDFDocument.load(session.bytes, { updateMetadata: false }));
+          editDocument || (await loadPdfDocument(session.bytes, { updateMetadata: false }));
         if (token !== pageRenderGeneration || destroyed) return;
         editDocument = doc;
         listSelections = sharedChoiceSelections(doc);
+      }
+      // The page's tab order (/Tabs), which PDF.js does not report, for a page with fields to
+      // visit. The document is loaded already to edit in Select; a form that may only be
+      // filled in is read for it.
+      let tabs, structureOrder;
+      if (annotations.filter((a) => a.fieldName && a.fieldType !== 'Sig').length > 1) {
+        const doc =
+          editDocument || (await loadPdfDocument(session.bytes, { updateMetadata: false }));
+        if (token !== pageRenderGeneration || destroyed) return;
+        editDocument = doc;
+        tabs = doc.getPage(pageIndex).node.lookup(PDFName.of('Tabs'))?.asString?.().slice(1);
+        // In structure order (/Tabs /S), fields are visited as the tags read them.
+        if (tabs === 'S') {
+          structureOrder = structureAnnotations(await page.getStructTree().catch(() => null));
+          if (token !== pageRenderGeneration || destroyed) return;
+        }
       }
       pageForms.render(
         annotations,
@@ -2639,15 +3337,17 @@ export function createEditor({
         tooltips,
         radioChoices,
         listSelections,
+        tabs,
+        structureOrder,
       );
-      pageForms.setBusy(busy || !pageReady || !access().fill);
+      pageForms.setBusy(busy || !pageReady, { locked: !access().fill });
       pageForms.setEnabled(tool === 'select' && !preparing);
       highlights = [];
       if (
         visibleAnnotations.some((a) => ['Highlight', 'Underline', 'StrikeOut'].includes(a.subtype))
       ) {
         const doc =
-          editDocument || (await PDFDocument.load(session.bytes, { updateMetadata: false }));
+          editDocument || (await loadPdfDocument(session.bytes, { updateMetadata: false }));
         if (token !== pageRenderGeneration || destroyed) return;
         editDocument = doc;
         highlights = listHighlights(doc, pageIndex).filter(
@@ -2658,7 +3358,7 @@ export function createEditor({
       notes = [];
       if (visibleAnnotations.some((a) => a.subtype === 'Text')) {
         const doc =
-          editDocument || (await PDFDocument.load(session.bytes, { updateMetadata: false }));
+          editDocument || (await loadPdfDocument(session.bytes, { updateMetadata: false }));
         if (token !== pageRenderGeneration || destroyed) return;
         editDocument = doc;
         notes = listNotes(doc, pageIndex).filter((entry) => !hiddenAnnotations.has(entry.id));
@@ -2667,7 +3367,7 @@ export function createEditor({
       let annotationEntries = [];
       if (visibleAnnotations.some((a) => ANNOTATION_KINDS.has(a.subtype))) {
         const doc =
-          editDocument || (await PDFDocument.load(session.bytes, { updateMetadata: false }));
+          editDocument || (await loadPdfDocument(session.bytes, { updateMetadata: false }));
         if (token !== pageRenderGeneration || destroyed) return;
         editDocument = doc;
         try {
@@ -2689,14 +3389,18 @@ export function createEditor({
       );
       pageImages.setEnabled(tool === 'select' && access().edit);
       pageReady = true;
-      accessibleText.textContent = access().accessibility
-        ? content.items.map((i) => i.str || '').join(' ')
-        : '';
+      // Words as Read aloud speaks them: a word split between fonts ("Im" in bold, "portant")
+      // or hyphenated at a line end is one word, not two.
+      accessibleText.textContent = access().accessibility ? pageSpeechText(content.items) : '';
       textContainer.setAttribute('aria-hidden', String(!access().accessibility));
       markSearch();
       // A comment chosen from the list opens once the page is ready to show its editor.
       if (revealComment) applyRevealComment().catch(() => {});
-      pageCaption.textContent = `Page ${pageIndex + 1} of ${pdf.numPages}`;
+      // A labelled page is named by its label first, as PDF readers show it: "Page iv (4 of 120)".
+      const label = pageLabel(pageIndex);
+      pageCaption.textContent = label
+        ? `Page ${label} (${pageIndex + 1} of ${pdf.numPages})`
+        : `Page ${pageIndex + 1} of ${pdf.numPages}`;
       outline.setCurrent(pageIndex);
       thumbnails
         .querySelectorAll('.thumbnail')
@@ -2712,7 +3416,10 @@ export function createEditor({
       if (announcer.textContent !== pageCaption.textContent)
         announcer.textContent = pageCaption.textContent;
       updateStatus();
-      setTimeout(() => stack.recheck(), 0);
+      setTimeout(() => {
+        stack.recheck();
+        if (fitSizesStale) refitPage();
+      }, 0);
       if (preparing) refreshDesigner().catch(() => {});
     } catch (e) {
       if (e.name !== 'RenderingCancelledException' && token === pageRenderGeneration && !destroyed)
@@ -2731,7 +3438,7 @@ export function createEditor({
     let runs = [];
     try {
       const [doc, layers] = await Promise.all([
-        editDocument || PDFDocument.load(session.bytes, { updateMetadata: false }),
+        editDocument || loadPdfDocument(session.bytes, { updateMetadata: false }),
         documentLayers || pdf.getOptionalContentConfig({ intent: 'display' }),
       ]);
       if (token !== pageRenderGeneration || destroyed) return false;
@@ -2751,8 +3458,7 @@ export function createEditor({
     if (imageRunCache.has(pageIndex)) return true;
     let images = [];
     try {
-      const doc =
-        editDocument || (await PDFDocument.load(session.bytes, { updateMetadata: false }));
+      const doc = editDocument || (await loadPdfDocument(session.bytes, { updateMetadata: false }));
       if (token !== pageRenderGeneration || destroyed) return false;
       editDocument = doc;
       images = inspectImages(doc, pageIndex).map((entry, i) => ({
@@ -2760,7 +3466,7 @@ export function createEditor({
         kind: 'image',
         labelIndex: i,
       }));
-      const counts = { shape: 0, drawing: 0 };
+      const counts = { shape: 0, drawing: 0, signature: 0, stamp: 0 };
       const paths = inspectPaths(doc, pageIndex).map((entry, i) => ({
         ...entry,
         ordinal: images.length + i,
@@ -2782,10 +3488,25 @@ export function createEditor({
     return true;
   }
   let revealedThumbnail = -1;
+  // A page moved from its thumbnail's menu: the keyboard goes with it ({ from, to }).
+  let movedThumbnail = null;
   /** Keep the current page's thumbnail inside the panel's scroll viewport. */
   function revealThumbnail() {
     if (editorRoot.classList.contains('hide-pages')) return;
-    thumbnails.children[pageIndex]?.scrollIntoView({ block: 'nearest' });
+    const item = thumbnails.children[pageIndex];
+    // The list scrolls itself rather than through scrollIntoView, which also moved the browser's
+    // starting point for Tab: a keyboard's first Tab in a PDF just opened went to the thumbnails,
+    // past the skip link, the menus and the tools.
+    if (item) {
+      const list = thumbnails.getBoundingClientRect(),
+        box = item.getBoundingClientRect();
+      if (box.top < list.top) thumbnails.scrollTop -= list.top - box.top;
+      else if (box.bottom > list.bottom)
+        thumbnails.scrollTop += Math.min(box.bottom - list.bottom, box.top - list.top);
+      if (box.left < list.left) thumbnails.scrollLeft -= list.left - box.left;
+      else if (box.right > list.right)
+        thumbnails.scrollLeft += Math.min(box.right - list.right, box.left - list.left);
+    }
     revealedThumbnail = pageIndex;
   }
   function renderThumbnails() {
@@ -2798,7 +3519,23 @@ export function createEditor({
           menu: focused.classList.contains('thumb-menu'),
         }
       : null;
+    if (restore && movedThumbnail?.from === restore.index) restore.index = movedThumbnail.to;
+    // A drawn thumbnail stands in until its page is drawn again: the picture of the same page
+    // object, which a page moved, or with pages added or removed before it, keeps. Taken by
+    // place, a deleted page's picture showed in the next page's place until that was redrawn.
     const canvases = [...thumbnails.querySelectorAll('.thumb-paper canvas')];
+    const pageRefs = session.pages?.length === pdf.numPages ? session.pages : null;
+    const drawn = new Map();
+    if (pageRefs)
+      for (const canvas of canvases)
+        if (canvas.dataset.page && !drawn.has(canvas.dataset.page))
+          drawn.set(canvas.dataset.page, canvas);
+    const standIn = (i) => {
+      if (!pageRefs) return canvases.length === pdf.numPages ? canvases[i] : null;
+      const canvas = drawn.get(pageRefs[i]);
+      drawn.delete(pageRefs[i]);
+      return canvas;
+    };
     thumbnails.replaceChildren();
     const stop = Number.isInteger(restore?.index)
       ? Math.min(restore.index, pdf.numPages - 1)
@@ -2841,6 +3578,7 @@ export function createEditor({
                 }).promise;
                 if (destroyed || pdf !== thisPdf || !c.isConnected) return;
                 paintCanvas(c, rendered, v);
+                if (page.ref) c.dataset.page = `${page.ref.num} ${page.ref.gen}`;
               } finally {
                 rendered.width = rendered.height = 0;
               }
@@ -2860,7 +3598,9 @@ export function createEditor({
           type: 'button',
           class: 'thumbnail',
           'data-index': i,
-          'aria-label': `Go to page ${i + 1}`,
+          'aria-label': pageLabel(i)
+            ? `Go to page ${i + 1} (${pageLabel(i)})`
+            : `Go to page ${i + 1}`,
           'aria-current': i === pageIndex ? 'page' : 'false',
           tabindex: i === stop && !restore?.menu ? 0 : -1,
           onclick: () => {
@@ -2869,8 +3609,8 @@ export function createEditor({
             navigate(i);
           },
         },
-        el('div', { class: 'thumb-paper' }, canvases[i] || el('canvas', { 'aria-hidden': 'true' })),
-        el('span', {}, String(i + 1)),
+        el('div', { class: 'thumb-paper' }, standIn(i) || el('canvas', { 'aria-hidden': 'true' })),
+        el('span', {}, pageLabel(i) ?? String(i + 1)),
       );
       // Each page has its own menu, on a button beside it and on a right click.
       const menuButton = iconButton(
@@ -2939,11 +3679,27 @@ export function createEditor({
   );
   thumbnails.addEventListener('keydown', (e) => {
     const target = e.target.closest?.('.thumbnail, .thumb-menu');
-    if (!target || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (!target || e.altKey || e.ctrlKey || e.metaKey) return;
     const item = target.closest('.thumb-item'),
       items = thumbnails.children,
       index = Number(item.dataset.index),
       menu = target.classList.contains('thumb-menu');
+    if (e.shiftKey && e.key === 'F10' && !menu) {
+      // The keyboard's way to the page's menu, as a right click opens it: macOS browsers send
+      // no context menu event for Shift+F10, and Mac keyboards have no menu key.
+      e.preventDefault();
+      const box = target.getBoundingClientRect();
+      openMenu({
+        anchor: item.querySelector('.thumb-menu'),
+        items: pageItems(index),
+        label: `Page ${index + 1}`,
+        x: box.left + 16,
+        y: box.bottom,
+        minWidth: 230,
+      });
+      return;
+    }
+    if (e.shiftKey) return;
     let next;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp')
       next = items[index + (e.key === 'ArrowDown' ? 1 : -1)]?.querySelector(
@@ -2971,9 +3727,9 @@ export function createEditor({
     // other page of the pair on view is already in sight.
     if (stack.twoUp) {
       // From the first or last pair there is none to turn to.
-      const pair = Math.floor(from / 2) + direction;
-      if (pair < 0 || pair > Math.floor((pageCount - 1) / 2)) return false;
-      return navigate(pair * 2);
+      const pair = stack.pairOf(from) + direction;
+      if (pair < 0 || pair > stack.pairOf(pageCount - 1)) return false;
+      return navigate(stack.firstOfPair(pair));
     }
     return navigate(from + direction);
   }
@@ -3048,13 +3804,26 @@ export function createEditor({
         return;
       }
     const hadFocus = sidebar.contains(document.activeElement);
+    if (
+      show &&
+      window.matchMedia('(max-width: 760px)').matches &&
+      !editorRoot.classList.contains('hide-tools')
+    )
+      toggleToolsPanel(false);
     editorRoot.classList.toggle('hide-pages', !show);
     pagesButton.setAttribute('aria-expanded', String(show));
+    // The tab of the panel shown takes the keyboard's stop again, wherever the arrow keys moved
+    // it while the panel was closed.
+    if (show)
+      for (const tab of sidebarTabs.querySelectorAll('[role="tab"]'))
+        tab.tabIndex = tab.dataset.tab === sidebarTab ? 0 : -1;
     // A control inside a panel that just closed would leave focus on nothing; hand it back to
     // the toggle that opens the panel again.
     if (!show && hadFocus) pagesButton.focus({ preventScroll: true });
-    // A hidden panel could not scroll, so an opening one catches up with the current page.
-    if (show) revealThumbnail();
+    // A hidden panel could not scroll, so an opening one catches up with the current page:
+    // its thumbnail, or its bookmark when the Outline tab is the one open.
+    if (show && sidebarTab === 'outline') outline.setCurrent(pageIndex, { reveal: true });
+    else if (show) revealThumbnail();
     snapPaper();
     // Only a fit-width page whose workspace changed size needs another render: on narrow
     // screens the panel overlays the page, and a fixed zoom keeps its geometry either way.
@@ -3102,9 +3871,27 @@ export function createEditor({
       stack.refresh();
     }
   }
+  const COVER_PAGE_KEY = 'pdf-editor:cover-page';
+  function setCoverPage(on, { remember = true } = {}) {
+    stack.setCover(on);
+    if (remember)
+      try {
+        if (on) localStorage.setItem(COVER_PAGE_KEY, 'on');
+        else localStorage.removeItem(COVER_PAGE_KEY);
+      } catch {
+        /* The preference is optional. */
+      }
+    if (pdf && stack.twoUp) {
+      safe(() => renderPage())();
+      stack.scrollTo(pageIndex);
+      stack.refresh();
+      updateStatus();
+    }
+  }
   try {
     const stored = localStorage.getItem(PAGE_DISPLAY_KEY);
     if (PAGE_DISPLAYS[stored]) setPageDisplay(stored, { remember: false });
+    if (localStorage.getItem(COVER_PAGE_KEY)) setCoverPage(true, { remember: false });
   } catch {
     /* The preference is optional. */
   }
@@ -3143,7 +3930,7 @@ export function createEditor({
     !textEdit &&
     !noteEdit &&
     !e.target.isContentEditable &&
-    !/input|textarea|select|button/i.test(e.target.tagName) &&
+    !/input|textarea|select|button|puter-user-menu/i.test(e.target.tagName) &&
     !document.querySelector('dialog[open]');
   const onSpace = (e) => {
     if (e.code !== 'Space') return;
@@ -3197,15 +3984,29 @@ export function createEditor({
   // Below desktop widths the tools pane overlays the page, so it starts closed there.
   if (window.matchMedia('(max-width: 1000px)').matches) editorRoot.classList.add('hide-tools');
   syncTopTabs();
+  // A window narrowed past those widths while open (a tablet turned upright, a window snapped
+  // to half the screen) closes the panels that would now lie over the page, as they start
+  // closed there; otherwise the two together left only a sliver of the page in view.
+  const overlaidTools = window.matchMedia('(max-width: 1000px)'),
+    overlaidPages = window.matchMedia('(max-width: 760px)');
+  const onOverlaidTools = (e) => {
+    if (e.matches && !editorRoot.classList.contains('hide-tools')) toggleToolsPanel(false);
+  };
+  const onOverlaidPages = (e) => {
+    if (e.matches && !editorRoot.classList.contains('hide-pages')) hideSidebar();
+  };
+  overlaidTools.addEventListener('change', onOverlaidTools);
+  overlaidPages.addEventListener('change', onOverlaidPages);
   async function mutate(
     operation,
     message,
     permission = 'edit',
-    { signal, canCommit, onCommit, retainScale = false } = {},
+    { signal, canCommit, onCommit, retainScale = false, fields } = {},
   ) {
     if (busy || destroyed) return;
     requireAccess(...(Array.isArray(permission) ? permission : [permission]));
-    if (!(await confirmSignedEdit()) || busy || destroyed) return;
+    // `fields`: the edit fills in these fields and nothing else.
+    if (!(await confirmSignedEdit(fields)) || busy || destroyed) return;
     const retainedScale = retainScale
       ? { page: pageIndex, mode: scaleMode, request: pendingZoom }
       : null;
@@ -3213,6 +4014,8 @@ export function createEditor({
     updateStatus();
     try {
       const previousPage = pageIndex;
+      const place = pagePlace();
+      pageOnViewRemoved = false;
       try {
         if (
           (await session.change(operation, {
@@ -3220,6 +4023,7 @@ export function createEditor({
             canCommit,
             streamProtection: protection?.original,
             saveOptions: pdfaClaim?.part === 1 ? { useObjectStreams: false } : undefined,
+            incremental: !!fields,
           })) === false
         )
           return;
@@ -3228,7 +4032,13 @@ export function createEditor({
         throw error;
       }
       onCommit?.();
+      rememberPageStep(previousPage);
       await reload(retainedScale);
+      // A page moved with the page on view, or by pages added or removed before it, takes the
+      // view along, the page staying where it was on screen. A page taking the place of the
+      // one deleted is shown from its top.
+      if (previousPage !== pageIndex) restorePagePlace(pageOnViewRemoved ? null : place);
+      settledNavigation = navigationGeneration;
       if (message && !destroyed) toast(message);
     } finally {
       busy = false;
@@ -3237,7 +4047,7 @@ export function createEditor({
     }
   }
   /** Keep a dialog edit local until it succeeds; closing the dialog abandons pending work. */
-  async function mutateDialog(dialog, operation, message, permission = 'edit') {
+  async function mutateDialog(dialog, operation, message, permission = 'edit', { fields } = {}) {
     if (busy || destroyed || !dialog.open) return false;
     let committed = false;
     const controller = new AbortController();
@@ -3247,12 +4057,16 @@ export function createEditor({
     const controls = [
       ...dialog.querySelectorAll('input, select, textarea, .dialog-actions .primary'),
     ].map((control) => ({ control, disabled: control.disabled }));
+    // Disabling the focused control drops the focus; a dialog left open (the edit failed, a
+    // header too wide, say) gives it back so the keyboard is still where it was.
+    const focused = dialog.contains(document.activeElement) ? document.activeElement : null;
     controls.forEach(({ control }) => {
       control.disabled = true;
     });
     dialog.setAttribute('aria-busy', 'true');
     try {
       await mutate(operation, message, permission, {
+        fields,
         signal: controller.signal,
         // Native close events are queued; the open flag changes synchronously.
         canCommit: () => dialog.open && !destroyed,
@@ -3273,8 +4087,46 @@ export function createEditor({
       controls.forEach(({ control, disabled }) => {
         control.disabled = disabled;
       });
+      if (
+        dialog.open &&
+        focused?.isConnected &&
+        !focused.disabled &&
+        !dialog.contains(document.activeElement)
+      )
+        focused.focus();
     }
     return committed;
+  }
+  /** Where the page being worked on sits in the view, while it is in sight. */
+  function pagePlace() {
+    if (!stack.continuous || paper.hidden || !paper.isConnected) return null;
+    const box = paper.getBoundingClientRect(),
+      view = workspace.getBoundingClientRect();
+    return box.bottom > view.top && box.top < view.bottom ? box.top : null;
+  }
+  /** Bring the page being worked on, moved to another place, back to `place` in the view. */
+  function restorePagePlace(place) {
+    if (destroyed) return;
+    if (place == null || !stack.continuous || paper.hidden) return stack.scrollTo(pageIndex);
+    workspace.scrollTop += paper.getBoundingClientRect().top - place;
+    stack.quiet();
+  }
+  /**
+   * The page each edit moved the reader from and to, by the revision it made. A page added,
+   * deleted, or moved before or at the page on view takes the reader along to the same page;
+   * undoing or redoing it does the same, as long as the reader has not moved on since.
+   */
+  const pageSteps = new Map();
+  // Whether the edit under way deletes the page on view.
+  let pageOnViewRemoved = false;
+  // The navigation count when the last edit or history step settled: a page chosen since, even
+  // the same one again, means the reader has moved on.
+  let settledNavigation = -1;
+  function rememberPageStep(before) {
+    if (before === pageIndex) return;
+    pageSteps.set(session.revision, { before, after: pageIndex, same: !pageOnViewRemoved });
+    // The history keeps 25 steps; older ones can no longer be undone.
+    for (const key of pageSteps.keys()) if (pageSteps.size > 50) pageSteps.delete(key);
   }
   let historyTail = Promise.resolve(),
     pendingHistory = 0;
@@ -3297,16 +4149,24 @@ export function createEditor({
       pageImages.cancel();
       return;
     }
+    // The draft held the focus when undone from the keyboard; the page takes it then. A pressed
+    // Undo button keeps it, also once it has nothing more to undo (see setStepOff).
+    const focusPage = () => {
+      if (document.activeElement !== undoButton || undoButton.disabled) overlay.focus();
+    };
+    // Arrow-key moves still waiting to be saved are saved, then undone (and can be redone),
+    // as when the keys have rested; any other change to the text is discarded as a draft.
+    if (action === 'undo' && textKeysWaiting()) await finishTextEdit();
     if (action === 'undo' && pendingTextEdit()) {
       await finishTextEdit(false);
-      overlay.focus();
+      focusPage();
       return;
     }
     // A note being typed is undone by discarding the draft, as text is; committing it first
     // would only put the unwanted note on the redo stack.
     if (action === 'undo' && pendingNoteEdit()) {
       closeNoteEditor();
-      overlay.focus();
+      focusPage();
       return;
     }
     // The Redo button is disabled while a draft is pending; the shortcut must match it
@@ -3315,19 +4175,34 @@ export function createEditor({
     if (pageForms[action]()) return;
     if (pageForms.draft.dirty) return;
     await finishDrafts();
+    const undone = session.revision;
     if (session[action]()) {
+      const step = pageSteps.get(action === 'undo' ? undone : session.revision);
+      const [from, to] =
+        action === 'undo' ? [step?.after, step?.before] : [step?.before, step?.after];
+      const follow = step && pageIndex === from && navigationGeneration === settledNavigation;
+      const place = follow && step.same ? pagePlace() : null;
+      if (follow) pageIndex = to;
       // Pressed from the keyboard, the button is disabled while the PDF is redrawn, which drops
       // the focus; it takes it back for the next press unless the focus has moved meanwhile.
       const pressed = [undoButton, redoButton].find((b) => b === document.activeElement);
+      // A selected picture's or shape's handle goes with the redrawn page; the page keeps the
+      // focus then, as it does when a draft is undone.
+      const onObject = pageImages.controls.contains(document.activeElement);
       busy = true;
       updateStatus();
       try {
         await reload();
+        // The page goes back to its place in the PDF, and stays where it was on screen.
+        if (follow) restorePagePlace(place);
+        settledNavigation = navigationGeneration;
       } finally {
         busy = false;
         updateStatus();
         if (pressed && !pressed.disabled && document.activeElement === document.body)
           pressed.focus({ preventScroll: true });
+        else if (onObject && !destroyed && document.activeElement === document.body)
+          overlay.focus({ preventScroll: true });
       }
     }
   }
@@ -3344,6 +4219,7 @@ export function createEditor({
     toolButtons.forEach((b, id) => b.setAttribute('aria-pressed', String(id === tool)));
     const passive = tool === 'select' || tool === 'hand';
     overlay.classList.toggle('active', !passive);
+    overlay.classList.toggle('tap-to-place', tool === 'text' || tool === 'note');
     overlay.tabIndex = passive ? -1 : 0;
     textTargets.hidden = !['text', 'select'].includes(tool);
     textTargets.classList.toggle('select-text-objects', tool === 'select');
@@ -3372,7 +4248,7 @@ export function createEditor({
     markupKind.hidden = tool !== 'highlight' || markupKind.value === 'redact';
     highlightButton.hidden = tool !== 'highlight' || highlightArea();
     hint.textContent = {
-      select: 'Click to select, drag to move, or double-click text to edit.',
+      select: selectHint(),
       text: 'Click existing text to edit, or click an empty area to add text.',
       highlight: 'Select text, then choose Highlight selection. Use Area for scanned pages.',
       ink: 'Draw on the page with a mouse, pen, or touch.',
@@ -3381,14 +4257,14 @@ export function createEditor({
       crop: 'Drag over the part of the page to keep, then choose which pages to crop.',
       link: 'Drag over the text or area that should open a web address or another page.',
       hand: 'Drag to move through the pages. Hold Space with any tool to do the same.',
-      certsign: 'Drag a box where the signature should appear.',
+      certsign: 'Drag a box where the signature should appear, or click an empty signature field.',
       textbox: 'Drag a box for the text comment, or click to place one.',
       callout: 'Drag from the spot the comment points at to where its box goes.',
-      cshape: 'Drag to draw the shape as a comment. Hold Shift to keep it regular.',
+      cshape: 'Drag to draw a shape. Hold Shift to keep it regular.',
       pencil: 'Draw on the page; each stroke becomes a comment you can move or delete.',
       measure: measureHint(),
       field:
-        'Drag a box where the field goes. Drag fields to move them; double-click one for its properties.',
+        'Drag a box where the field goes, or click to place one. Drag fields to move them; double-click one for its properties.',
     }[tool];
     hint.textContent = forPointer(hint.textContent);
     syncStyleButtons();
@@ -3434,9 +4310,14 @@ export function createEditor({
     overlay.classList.toggle('active', area);
     overlay.tabIndex = area ? 0 : -1;
     highlightButton.hidden = area;
-    hint.textContent = area
-      ? 'Drag over an area to highlight it.'
-      : 'Select text, then choose Highlight selection. Use Area for scanned pages.';
+    // Redaction marks share this tool; their hint names their own command.
+    hint.textContent = redacting()
+      ? area
+        ? 'Drag over an area to mark it for redaction.'
+        : 'Select text, then choose Mark selection for redaction. Choose Area to drag over pictures or any part of the page.'
+      : area
+        ? 'Drag over an area to highlight it.'
+        : 'Select text, then choose Highlight selection. Use Area for scanned pages.';
     if (area) {
       if (highlightSelection || highlightCaptureTimer) window.getSelection()?.removeAllRanges();
       clearHighlightSelection();
@@ -3488,20 +4369,19 @@ export function createEditor({
     if (!highlightSelection || busy || !pageReady) return;
     const selection = highlightSelection;
     await mutate(
-      async (doc) =>
-        markupKind.value === 'redact'
-          ? (await loadRedaction()).addRedactionMarks(
-              doc,
-              pageIndex,
-              quadRects(selection.quads),
-              redactionStyle,
-            )
-          : addHighlight(doc, pageIndex, {
-              ...selection,
-              hex: color,
-              kind: markupKind.value,
-              author: getUser()?.username || '',
-            }),
+      async (doc) => {
+        if (markupKind.value !== 'redact')
+          return addHighlight(doc, pageIndex, {
+            ...selection,
+            hex: color,
+            kind: markupKind.value,
+            author: getUser()?.username || '',
+          });
+        // On the selected glyphs: the selection's line boxes can reach into the next line.
+        const { addRedactionMarks, selectionRedactionRects } = await loadRedaction();
+        const rects = await selectionRedactionRects(doc, pageIndex, selection.quads);
+        return addRedactionMarks(doc, pageIndex, rects, redactionStyle);
+      },
       null,
       markupKind.value === 'redact' ? 'edit' : 'annotate',
     );
@@ -3534,14 +4414,40 @@ export function createEditor({
   document.addEventListener('pointermove', followTextDrag, true);
   document.addEventListener('pointerup', endTextDrag, true);
   document.addEventListener('pointercancel', endTextDrag, true);
+  /** Delete a markup, from its Delete button or the Delete key; `control` takes focus back. */
+  async function deleteHighlight(entry, control) {
+    try {
+      await finishDrafts();
+      await mutate(
+        (doc) => editHighlight(doc, pageIndex, entry.id, { remove: true }),
+        null,
+        'annotate',
+      );
+    } catch (error) {
+      if (!destroyed && control.isConnected && document.activeElement === document.body)
+        control.focus({ preventScroll: true });
+      throw error;
+    }
+    if (!destroyed && document.activeElement === document.body) overlay.focus();
+  }
+  /** The Delete and Backspace keys delete a markup, as they delete other comments. */
+  const deleteHighlightKey = (entry) => (e) => {
+    if (!['Delete', 'Backspace'].includes(e.key) || e.repeat || !access().annotate) return;
+    // A locked or read-only markup stays, as its absent Delete button says.
+    if (entry.readOnly) return;
+    e.preventDefault();
+    const control = e.currentTarget;
+    safe(() => deleteHighlight(entry, control))();
+  };
   function renderHighlightTargets() {
     highlightTargets.hidden = tool !== 'select';
     highlightTargets.replaceChildren();
     properties.clear('highlight');
     if (tool !== 'select' || !viewport) return;
     for (const entry of highlights) {
-      if (entry.readOnly) continue;
       const label = MARKUP_KINDS[entry.kind].label;
+      // A locked or read-only markup opens to be read, with its thread, as a locked note does.
+      const editable = !entry.readOnly && access().annotate;
       entry.quads.forEach((quad, i) => {
         const points = [];
         for (let j = 0; j < 8; j += 2)
@@ -3555,12 +4461,20 @@ export function createEditor({
         const target = el('button', {
           class: 'highlight-target',
           type: 'button',
-          'aria-label': `Edit ${label}${entry.text ? ': ' + entry.text.slice(0, 80) : ''}${i ? ` (part ${i + 1})` : ''}`,
+          'aria-label': `${editable ? 'Edit' : 'Read'} ${label}${entry.text ? ': ' + entry.text.slice(0, 80) : ''}${i ? ` (part ${i + 1})` : ''}`,
           'aria-pressed': selectedHighlight?.id === entry.id,
           'data-highlight-id': entry.id,
-          disabled: !access().annotate,
-          onclick: safe(() =>
-            selectionProperties(async () => {
+          // One Tab stop for each markup: one across many lines was a stop for every line.
+          ...(i > 0 && { tabindex: -1 }),
+          onkeydown: deleteHighlightKey(entry),
+          onclick: safe(async () => {
+            const keep = keepChosenInView(
+              () =>
+                highlightTargets.querySelectorAll(`[data-highlight-id="${CSS.escape(entry.id)}"]`)[
+                  i
+                ],
+            );
+            await selectionProperties(async () => {
               if (busy || !pageReady) return;
               const focusFrom = document.activeElement;
               cancelTextSelection();
@@ -3575,8 +4489,9 @@ export function createEditor({
                 properties.root
                   .querySelector('.highlight-edit-panel input')
                   ?.focus({ preventScroll: true });
-            }),
-          ),
+            });
+            keep();
+          }),
         });
         Object.assign(target.style, {
           left: `${x}px`,
@@ -3588,15 +4503,17 @@ export function createEditor({
         highlightTargets.append(target);
       });
     }
-    if (!selectedHighlight || !access().annotate) return;
+    if (!selectedHighlight) return;
     const entry = selectedHighlight,
       label = MARKUP_KINDS[entry.kind].label,
       Label = label[0].toUpperCase() + label.slice(1);
+    const editable = !entry.readOnly && access().annotate;
     const picker = el('input', {
       type: 'color',
       value: entry.hex,
       'aria-label': `${Label} color`,
       'data-markup-mutation': '',
+      onkeydown: deleteHighlightKey(entry),
       onchange: safe((e) =>
         selectionProperties(async () => {
           if (busy || !pageReady) return;
@@ -3636,30 +4553,20 @@ export function createEditor({
     });
     const panel = el(
       'div',
-      { class: 'highlight-edit-panel', role: 'group', 'aria-label': `Edit ${label}` },
-      picker,
-      button(
-        `Delete ${label}`,
-        'Trash2',
-        safe(async (e) => {
-          const remove = e.currentTarget;
-          try {
-            await finishDrafts();
-            await mutate(
-              (doc) => editHighlight(doc, pageIndex, entry.id, { remove: true }),
-              null,
-              'annotate',
-            );
-          } catch (error) {
-            if (!destroyed && remove.isConnected && document.activeElement === document.body)
-              remove.focus({ preventScroll: true });
-            throw error;
-          }
-          if (!destroyed && document.activeElement === document.body) overlay.focus();
-        }),
-        'text-btn',
-        { 'data-markup-mutation': '' },
-      ),
+      {
+        class: 'highlight-edit-panel',
+        role: 'group',
+        'aria-label': `${editable ? 'Edit' : 'Read'} ${label}`,
+      },
+      editable && picker,
+      editable &&
+        button(
+          `Delete ${label}`,
+          'Trash2',
+          safe((e) => deleteHighlight(entry, e.currentTarget)),
+          'text-btn',
+          { 'data-markup-mutation': '' },
+        ),
       iconButton(`Close ${label} editor`, 'X', closeHighlightEditor),
     );
     // Its replies and review status, as every other comment shows them.
@@ -3669,18 +4576,29 @@ export function createEditor({
       commentThread(found, (operation, message, control) =>
         changeHighlightThread(entry, operation, message, control),
       );
+    // Who marked it, when, and what they wrote: a markup's words were shown nowhere in full.
+    const date = found?.modified ?? found?.created;
+    const meta = [
+      found?.author,
+      date?.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    const words = entry.text.trim();
     properties.show(
       'highlight',
       Label,
-      thread
+      thread || meta || words
         ? el(
             'div',
             { class: 'annotation-props' },
+            meta ? el('p', { class: 'muted annotation-meta' }, meta) : null,
+            words ? el('p', { class: 'markup-comment', dir: 'auto' }, words) : null,
             panel,
-            thread.status,
-            thread.replies,
-            thread.replyText,
-            el('div', { class: 'annotation-actions' }, thread.replyButton),
+            thread && thread.status,
+            thread && thread.replies,
+            thread && thread.replyText,
+            thread && el('div', { class: 'annotation-actions' }, thread.replyButton),
           )
         : panel,
     );
@@ -3688,12 +4606,66 @@ export function createEditor({
   /** Reply to the selected markup or set its status, keeping it selected afterwards. */
   async function changeHighlightThread(entry, operation, message, control) {
     await finishDrafts();
+    // One written into the page's Annots directly takes a new ID when a reply first points at
+    // it; its place in the list stays.
+    const ordinal = entry.id.startsWith('direct:')
+      ? highlights.findIndex((h) => h.id === entry.id)
+      : -1;
     await mutate((doc) => operation(doc, entry.id), message, 'annotate', { retainScale: true });
     if (destroyed || tool !== 'select' || selectedHighlight) return;
-    selectedHighlight = highlights.find((h) => h.id === entry.id) || null;
+    selectedHighlight = highlights.find((h) => h.id === entry.id) || highlights[ordinal] || null;
     if (!selectedHighlight) return;
     renderHighlightTargets();
     properties.root.querySelector(`[aria-label="${control}"]`)?.focus({ preventScroll: true });
+  }
+  /** The selected markup's or note's panel as left, for a redraw of the page that clears it. */
+  function heldSelection() {
+    const kind = selectedHighlight ? 'highlight' : noteEdit?.entry ? 'note' : null;
+    if (!kind) return null;
+    const active = document.activeElement;
+    const held = properties.root.contains(active) ? active : null;
+    const targets = kind === 'note' ? noteTargets : highlightTargets;
+    return {
+      kind,
+      id: kind === 'note' ? noteEdit.entry.id : selectedHighlight.id,
+      page: pageIndex,
+      reply: properties.root.querySelector('[aria-label="Reply text"]')?.value ?? '',
+      label: held?.getAttribute('aria-label'),
+      // Or its place on the page, when that has the keyboard.
+      target: targets.contains(active) ? [...targets.children].indexOf(active) : -1,
+      range:
+        typeof held?.selectionStart === 'number'
+          ? [held.selectionStart, held.selectionEnd, held.selectionDirection]
+          : null,
+    };
+  }
+  /** Select the markup or note again after a zoom, with the reply being typed and the keyboard. */
+  async function restoreSelection(held) {
+    if (!held || destroyed || pageIndex !== held.page || selectedHighlight || noteEdit) return;
+    if (held.kind === 'note') {
+      const entry = notes.find((note) => note.id === held.id);
+      if (!entry || !['select', 'note'].includes(tool)) return;
+      await openNoteEditor({ entry, canFocus: () => false });
+      if (destroyed || noteEdit?.entry?.id !== held.id) return;
+    } else {
+      if (tool !== 'select') return;
+      selectedHighlight = highlights.find((h) => h.id === held.id) || null;
+      if (!selectedHighlight) return;
+      renderHighlightTargets();
+    }
+    const reply = properties.root.querySelector('[aria-label="Reply text"]');
+    if (reply && held.reply) reply.value = held.reply;
+    // Saving the note's words handed the keyboard to the page meanwhile.
+    if (!canFocusSelection(null)) return;
+    const targets = held.kind === 'note' ? noteTargets : highlightTargets;
+    if (held.target >= 0) targets.children[held.target]?.focus({ preventScroll: true });
+    if (!held.label) return;
+    const control = [...properties.root.querySelectorAll('[aria-label]')].find(
+      (node) => node.getAttribute('aria-label') === held.label,
+    );
+    control?.focus({ preventScroll: true });
+    if (held.range && typeof control?.selectionStart === 'number')
+      control.setSelectionRange(...held.range);
   }
   function closeHighlightEditor() {
     const id = selectedHighlight?.id;
@@ -3762,41 +4734,82 @@ export function createEditor({
     const unit = screenUnit();
     return normalizeRect(pdfPoint(p), pdfPoint({ x: p.x + width * unit, y: p.y + height * unit }));
   };
+  /** readerRect, moved back as far as it takes to fit on the page: a click by the edge. */
+  const readerRectOnPage = (p, width, height) => {
+    const unit = screenUnit();
+    const fit = (at, size, room) => Math.max(0, Math.min(at, room - size * unit));
+    return readerRect(
+      { x: fit(p.x, width, viewport.width), y: fit(p.y, height, viewport.height) },
+      width,
+      height,
+    );
+  };
+  /** Add text where the Text tool was pressed, or let go of the text being edited. */
+  function placeText(e) {
+    if (busy || !pageReady || gesture || tool !== 'text') return;
+    if (textEdit) {
+      safe(deselectObjects)();
+      return;
+    }
+    const overText = textLayer?.textDivs.some((node) => {
+      const r = node.getBoundingClientRect();
+      return (
+        node.textContent.trim() &&
+        e.clientX >= r.left &&
+        e.clientX <= r.right &&
+        e.clientY >= r.top &&
+        e.clientY <= r.bottom
+      );
+    });
+    if (overText) {
+      toast('This text cannot yet be edited. Choose an empty area to add text.');
+      return;
+    }
+    const p = screenPoint(e);
+    safe(() => textDialog(p))();
+  }
+  /** Add a note where the Note tool was pressed, or let go of the note being edited. */
+  function placeNote(e) {
+    if (busy || !pageReady || gesture || tool !== 'note') return;
+    if (noteEdit) {
+      safe(deselectObjects)();
+      return;
+    }
+    const p = screenPoint(e);
+    safe(() => openNoteEditor({ point: p }))();
+  }
+  /** The tools that put something where the page is pressed, and what each puts there. */
+  const placeOnPress = { text: placeText, note: placeNote };
+  // With the Text and Note tools a finger scrolls or zooms the page, as it does in Select mode;
+  // a tap (a finger lifted where it came down, which a scroll cancels) adds the text or note.
+  let textTouch = null,
+    placeTap = null;
+  overlay.addEventListener('pointerup', (e) => {
+    const touch = textTouch;
+    if (touch?.pointerId !== e.pointerId) return;
+    textTouch = null;
+    if (Math.hypot(e.clientX - touch.clientX, e.clientY - touch.clientY) < 10) placeTap = touch;
+  });
+  overlay.addEventListener('pointercancel', (e) => {
+    if (textTouch?.pointerId === e.pointerId) textTouch = null;
+  });
+  // The tap's click comes after the focus its press gave the page; what it adds then takes it.
+  overlay.addEventListener('click', () => {
+    const tap = placeTap;
+    placeTap = null;
+    if (tap) placeOnPress[tool]?.(tap);
+  });
   overlay.addEventListener('pointerdown', (e) => {
+    textTouch = placeTap = null;
     if (busy || !pageReady || gesture || !e.isPrimary || tool === 'select' || e.button !== 0)
       return;
+    if (placeOnPress[tool] && e.pointerType === 'touch') {
+      textTouch = e;
+      return;
+    }
     e.preventDefault();
+    if (placeOnPress[tool]) return placeOnPress[tool](e);
     const p = screenPoint(e);
-    if (tool === 'note') {
-      if (noteEdit) {
-        safe(deselectObjects)();
-        return;
-      }
-      safe(() => openNoteEditor({ point: p }))();
-      return;
-    }
-    if (tool === 'text') {
-      if (textEdit) {
-        safe(deselectObjects)();
-        return;
-      }
-      const overText = textLayer?.textDivs.some((node) => {
-        const r = node.getBoundingClientRect();
-        return (
-          node.textContent.trim() &&
-          e.clientX >= r.left &&
-          e.clientX <= r.right &&
-          e.clientY >= r.top &&
-          e.clientY <= r.bottom
-        );
-      });
-      if (overText) {
-        toast('This text cannot yet be edited. Choose an empty area to add text.');
-        return;
-      }
-      safe(() => textDialog(p))();
-      return;
-    }
     if (tool === 'crop') discardCropDraft();
     if (tool === 'measure' && measureMode.value !== 'distance') {
       // Corners clicked on another page are no part of this one.
@@ -3970,12 +4983,34 @@ export function createEditor({
       } else if (g.type === 'field') {
         clearOverlay();
         const end = screenPoint(e);
-        if (Math.hypot(end.x - g.start.x, end.y - g.start.y) < 8) return;
-        await createField(normalizeRect(pdfPoint(g.start), pdfPoint(end)), g.page);
+        if (Math.hypot(end.x - g.start.x, end.y - g.start.y) >= 8)
+          await createField(normalizeRect(pdfPoint(g.start), pdfPoint(end)), g.page);
+        else {
+          // A click places a field of the usual size there, as a drag sizes one: a box
+          // centered on the point, other fields starting at it, and all on the page.
+          // The usual size is in points; a page with large units (UserUnit) needs fewer of them.
+          const [width, height] = (
+            ['checkbox', 'radio'].includes(fieldType) ? [14, 14] : [160, 22]
+          ).map((points) => points / viewport.userUnit);
+          const unit = screenUnit();
+          const centered = width === height;
+          const at = (value, size, room) =>
+            Math.max(0, Math.min(value - (centered ? size / 2 : 0), room - size));
+          const start = {
+            x: at(g.start.x, width * unit, viewport.width),
+            y: at(g.start.y, height * unit, viewport.height),
+          };
+          await createField(readerRect(start, width, height), g.page);
+        }
       } else if (g.type === 'certsign') {
         clearOverlay();
         const end = screenPoint(e);
-        if (Math.hypot(end.x - g.start.x, end.y - g.start.y) < 8) return;
+        if (Math.hypot(end.x - g.start.x, end.y - g.start.y) < 8) {
+          // A click on a signature field the form left empty signs that field.
+          const empty = await emptySignatureField(g.page, pdfPoint(end));
+          if (empty) await signWithCertificate({ fieldName: empty.name, page: g.page });
+          return;
+        }
         await signWithCertificate({
           rect: normalizeRect(pdfPoint(g.start), pdfPoint(end)),
           page: g.page,
@@ -4052,6 +5087,11 @@ export function createEditor({
       return url;
     }
   };
+  /** The page a named navigation action ("NextPage" and the like) goes to from `from`. */
+  function namedPage(action, from) {
+    const last = pageCount - 1;
+    return { FirstPage: 0, LastPage: last, NextPage: from + 1, PrevPage: from - 1 }[action] ?? null;
+  }
   async function followLink(link) {
     if (link.readOnly) return;
     if (link.url) {
@@ -4059,7 +5099,16 @@ export function createEditor({
       return;
     }
     if (link.blocked) {
-      toast('This link has an address that cannot be opened here.');
+      toast(
+        link.address
+          ? 'This link has an address that cannot be opened here.'
+          : 'This link opens something that cannot be opened here.',
+      );
+      return;
+    }
+    if (link.action) {
+      const to = namedPage(link.action, pageIndex);
+      if (to >= 0 && to < pageCount && to !== pageIndex) await navigate(to);
       return;
     }
     // Resolving a named destination or page reference can wait on the PDF worker.
@@ -4121,6 +5170,21 @@ export function createEditor({
       },
     ].filter(Boolean);
   }
+  /** Where a named page action ("NextPage" and the like) goes, in words. */
+  const NAMED_PAGES = {
+    FirstPage: 'the first page',
+    LastPage: 'the last page',
+    NextPage: 'the next page',
+    PrevPage: 'the previous page',
+  };
+  // The page each destination of the PDF on view leads to, found once for its links' names.
+  let linkPages = { pdf: null, pages: new Map() };
+  function linkPage(dest) {
+    if (linkPages.pdf !== pdf) linkPages = { pdf, pages: new Map() };
+    const key = JSON.stringify(dest);
+    if (!linkPages.pages.has(key)) linkPages.pages.set(key, destinationPage(pdf, dest));
+    return linkPages.pages.get(key);
+  }
   /** Link targets edit on activation; following a destination is always an explicit action. */
   function renderLinkTargets() {
     linkTargets.replaceChildren();
@@ -4140,8 +5204,12 @@ export function createEditor({
         'aria-label': link.url
           ? `Link to ${linkLabel(link.url)}`
           : link.blocked
-            ? 'Link with an unsupported address'
-            : 'Link to another page',
+            ? link.address
+              ? 'Link with an unsupported address'
+              : 'Link with an unsupported action'
+            : link.action
+              ? `Link to ${NAMED_PAGES[link.action]}`
+              : 'Link to another page',
         'aria-haspopup': canEditLink(link) ? 'dialog' : 'menu',
         onclick: safe(() => {
           if (busy) return;
@@ -4150,6 +5218,19 @@ export function createEditor({
         }),
       });
       target.dataset.linkId = link.id;
+      // A screen reader names the page a link leads to, as a reader's tooltip shows it, once
+      // the destination is found; one that leads nowhere keeps the general name.
+      if (link.dest && !link.url)
+        linkPage(link.dest).then((to) => {
+          // A labelled page is named by its label first, as the page caption names it.
+          if (to != null && target.isConnected)
+            target.setAttribute(
+              'aria-label',
+              pageLabel(to)
+                ? `Link to page ${pageLabel(to)} (${to + 1})`
+                : `Link to page ${to + 1}`,
+            );
+        });
       target.addEventListener('contextmenu', (e) => {
         e.preventDefault();
         openMenu({
@@ -4160,12 +5241,36 @@ export function createEditor({
           y: e.clientY,
         });
       });
+      const left = Math.min(a[0], b[0]),
+        top = Math.min(a[1], b[1]);
       Object.assign(target.style, {
-        left: `${Math.min(a[0], b[0])}px`,
-        top: `${Math.min(a[1], b[1])}px`,
+        left: `${left}px`,
+        top: `${top}px`,
         width: `${width}px`,
         height: `${height}px`,
       });
+      // A link over words that wrap (QuadPoints, a box for each line) takes the pointer only
+      // over those words: its rectangle spans the lines, and with them other words and links.
+      if (link.quads) {
+        target.classList.add('is-parted');
+        for (let i = 0; i + 8 <= link.quads.length; i += 8) {
+          const xs = [],
+            ys = [];
+          for (let j = i; j < i + 8; j += 2) {
+            const [x, y] = viewport.convertToViewportPoint(link.quads[j], link.quads[j + 1]);
+            xs.push(x);
+            ys.push(y);
+          }
+          const part = el('span', { class: 'link-part', 'aria-hidden': 'true' });
+          Object.assign(part.style, {
+            left: `${Math.min(...xs) - left}px`,
+            top: `${Math.min(...ys) - top}px`,
+            width: `${Math.max(...xs) - Math.min(...xs)}px`,
+            height: `${Math.max(...ys) - Math.min(...ys)}px`,
+          });
+          target.append(part);
+        }
+      }
       linkTargets.append(target);
     }
   }
@@ -4200,7 +5305,11 @@ export function createEditor({
     editingLink = operation;
     try {
       await deselectObjects();
-      const destination = link.dest ? await destinationPage(pdf, link.dest) : null;
+      const destination = link.dest
+        ? await destinationPage(pdf, link.dest)
+        : link.action
+          ? Math.min(pageCount - 1, Math.max(0, namedPage(link.action, sourcePage)))
+          : null;
       if (!canOpenDialog(version) || sourcePage !== pageIndex) return;
       const initial = { url: link.url || link.address || '', page: destination };
       // Safari does not focus buttons on pointer activation. Give the dialog a
@@ -4211,6 +5320,12 @@ export function createEditor({
       operation.closed = linkDialog(initial, link, (dialog) => (operation.dialog = dialog));
       const choice = await operation.closed;
       if (!choice || destroyed) return;
+      if (choice.remove) {
+        await mutate((doc) => removeLink(doc, sourcePage, link.id), 'Link removed.', 'annotate');
+        if (!destroyed && document.activeElement === document.body)
+          overlay.focus({ preventScroll: true });
+        return;
+      }
       // Opening, cancelling, or saving an unchanged link must not create history or
       // replace an existing page destination's precise position and zoom.
       if (choice.page != null ? choice.page === initial.page : choice.url === initial.url) return;
@@ -4317,6 +5432,20 @@ export function createEditor({
             }),
           ),
         );
+      // Also here, not only in the link's right-click menu: a phone or a keyboard on a Mac
+      // has no way to open that menu, and the link could not be removed.
+      if (link)
+        actions.unshift(
+          button(
+            'Remove link',
+            'Unlink',
+            () => {
+              result = { remove: true };
+              dialog.close();
+            },
+            'btn danger',
+          ),
+        );
       const dialog = modal(initial ? 'Edit link' : 'Add link', form, actions);
       dialog.addEventListener('close', () => resolve(result), { once: true });
       onOpen?.(dialog);
@@ -4342,12 +5471,16 @@ export function createEditor({
     cropDraft = null;
     properties.clear('crop');
   }
-  /** Show the kept area with the choice of cropping this page or all of them. */
-  function renderCropDraft() {
-    if (!cropDraft || cropDraft.page !== pageIndex || !viewport) return;
+  /** Dim the page around the kept area. */
+  function drawCropDraft() {
     const ctx = clearOverlay();
     ctx.setTransform(overlay.width / viewport.width, 0, 0, overlay.height / viewport.height, 0, 0);
     drawCropPreview(ctx, cropDraft.screen);
+  }
+  /** Show the kept area with the choice of cropping this page or all of them. */
+  function renderCropDraft() {
+    if (!cropDraft || cropDraft.page !== pageIndex || !viewport) return;
+    drawCropDraft();
     const panel = el(
       'div',
       { class: 'crop-panel', role: 'group', 'aria-label': 'Crop area' },
@@ -4400,7 +5533,8 @@ export function createEditor({
         row: labeled(`crop-${key}`, `${key[0].toUpperCase()}${key.slice(1)} (pt)`, input),
       };
     });
-    const choices = pageChoices('crop-pages', pdf.numPages);
+    // Every page can be chosen at once, as the crop area offers; the current page stays first.
+    const choices = pageChoices('crop-pages', pdf.numPages, { all: true, start: 'current' });
     const form = el(
       'form',
       { class: 'stack' },
@@ -4607,6 +5741,7 @@ export function createEditor({
     else edit.input.contentEditable = String(editing);
     edit.input.setAttribute('aria-readonly', String(!editing));
     edit.input.tabIndex = editing ? 0 : -1;
+    syncTextTouch();
     layoutTextEdit();
     if (focus && editing) {
       edit.input.focus({ preventScroll: true });
@@ -4614,6 +5749,102 @@ export function createEditor({
       else edit.input.select();
     } else if (focus) edit.positionControl.handle.focus({ preventScroll: true });
     syncStyleButtons();
+  }
+  /**
+   * Finds `edit`'s text once it is saved and the page indexed again: the editable run with its
+   * words (spaces aside, as wrapping moves them) nearest where it was.
+   */
+  function savedTextRun(edit) {
+    const text = drawnText(edit, edit.input.value).replace(/\s/g, '');
+    const anchor = edit.run
+      ? [edit.run.transform[4] + edit.offset[0], edit.run.transform[5] + edit.offset[1]]
+      : [edit.point.x, edit.point.y];
+    return () => {
+      const candidates = textRuns.filter(
+        (run) => run.editable && run.text.replace(/\s/g, '') === text,
+      );
+      candidates.sort(
+        (a, b) =>
+          Math.hypot(a.transform[4] - anchor[0], a.transform[5] - anchor[1]) -
+          Math.hypot(b.transform[4] - anchor[0], b.transform[5] - anchor[1]),
+      );
+      return candidates[0];
+    };
+  }
+  /**
+   * Save the text from the keyboard (Ctrl/⌘ Enter). The keyboard carries on from the saved
+   * text's own target, as it does when the edit is cancelled, rather than from the page's start.
+   */
+  async function finishTextFromKeyboard() {
+    const edit = textEdit;
+    if (!edit) return;
+    const saved = savedTextRun(edit);
+    await finishTextEdit();
+    if (destroyed || textEdit || ![document.body, overlay].includes(document.activeElement)) return;
+    const run = saved();
+    const target = run && textTargetOf.get(run);
+    if (target?.isConnected) target.focus({ preventScroll: true });
+  }
+  /**
+   * Show `size` (points) in the Text size list. The list offers the usual sizes and this one: the
+   * odd sizes of text selected before (9.26 pt, 13.55 pt…) leave it rather than pile up.
+   */
+  function showTextSize(size) {
+    for (const option of sizeInput.querySelectorAll('option[data-text-size]'))
+      if (Number(option.value) !== size) option.remove();
+    if (![...sizeInput.options].some((option) => Number(option.value) === size)) {
+      const larger = [...sizeInput.options].find((option) => Number(option.value) > size);
+      sizeInput.insertBefore(
+        el('option', { value: size, 'data-text-size': '' }, `${size} pt`),
+        larger || null,
+      );
+    }
+    sizeInput.value = String(size);
+  }
+  /**
+   * A field in the text's properties that takes any size typed, such as 14 pt, where the Text
+   * size list offers only the usual ones. Both show the size the text has.
+   */
+  function textSizeControl(edit) {
+    const current = () => Number((edit.size * edit.physicalScale).toFixed(2));
+    const field = el('input', {
+      type: 'number',
+      step: 'any',
+      required: true,
+      // Text smaller or larger than the usual range still opens as it is.
+      min: String(Math.min(1, current())),
+      max: String(Math.max(1000, current())),
+      'aria-label': 'Font size in points',
+      title: 'Type any size in points, such as 14.',
+    });
+    let shown;
+    const sync = () => {
+      if (document.activeElement === field) return;
+      shown = String(current());
+      field.value = shown;
+    };
+    field.oninput = updateStatus;
+    field.onchange = () => {
+      if (!field.checkValidity() || textEdit !== edit) return;
+      textSize = Number(field.value);
+      edit.size = textSize / edit.physicalScale;
+      showTextSize(textSize);
+      shown = field.value;
+      layoutTextEdit();
+      updateStatus();
+    };
+    sync();
+    return {
+      root: el('div', { class: 'text-position-controls' }, el('label', {}, 'Size', field, 'pt')),
+      sync,
+      get pending() {
+        return field.value !== shown;
+      },
+      validate: () => {
+        if (!field.reportValidity())
+          throw new Error(`Choose a text size from ${field.min} to ${field.max} pt.`);
+      },
+    };
   }
   async function checkpointText(edit) {
     // Typing remains one native undo session. Object drags are individual document edits.
@@ -4624,10 +5855,7 @@ export function createEditor({
     const focusedHandle = edit.handles.contains(document.activeElement)
       ? document.activeElement.getAttribute('aria-label')
       : null;
-    const text = drawnText(edit, edit.input.value).replace(/\s/g, '');
-    const anchor = edit.run
-      ? [edit.run.transform[4] + edit.offset[0], edit.run.transform[5] + edit.offset[1]]
-      : [edit.point.x, edit.point.y];
+    const saved = savedTextRun(edit);
     textCheckpoint = edit;
     try {
       await finishTextEdit();
@@ -4640,18 +5868,11 @@ export function createEditor({
         tool !== selectedTool
       )
         return;
-      const candidates = textRuns.filter(
-        (run) => run.editable && run.text.replace(/\s/g, '') === text,
-      );
-      candidates.sort(
-        (a, b) =>
-          Math.hypot(a.transform[4] - anchor[0], a.transform[5] - anchor[1]) -
-          Math.hypot(b.transform[4] - anchor[0], b.transform[5] - anchor[1]),
-      );
-      if (candidates[0]) {
+      const run = saved();
+      if (run) {
         const focus =
           document.activeElement === document.body || document.activeElement === overlay;
-        const restored = await textDialog(null, candidates[0], {
+        const restored = await textDialog(null, run, {
           editing: false,
           reveal: false,
           focus,
@@ -4686,27 +5907,50 @@ export function createEditor({
     pageImages.refresh();
     if (gesture) updateDrawingGesture(gesture.event);
   });
+  /** Whether a press lets go of the text, note, markup or object selected or edited beside it. */
+  const pressesAway = (e) =>
+    e.button === 0 &&
+    e.isPrimary &&
+    (!busy || finishingText || !!pageImages.selected) &&
+    !e.target.closest(
+      '.text-target, .text-edit-handles, .page-text-input, .image-target, .path-target, .image-controls button, .note-target, .highlight-target, .form-widget, .link-target, .drawing-overlay.active',
+    ) &&
+    !!(
+      textEdit ||
+      finishingText ||
+      noteEdit ||
+      pageImages.selected ||
+      pageImages.active ||
+      selectedHighlight ||
+      textPointer
+    );
+  // A finger put down beside the selection may be starting to scroll or pinch the page rather
+  // than tapping away from it: what is selected or being typed stays until the finger lifts from
+  // a tap. Letting go at once closed a note or a text edit (and its keyboard) whenever the page
+  // was scrolled, and a pinch then found the editor busy saving and did not zoom.
+  let touchAway = null;
+  workspace.addEventListener('pointerup', (e) => {
+    const tap = touchAway;
+    if (tap?.id !== e.pointerId) return;
+    touchAway = null;
+    if (Math.hypot(e.clientX - tap.x, e.clientY - tap.y) < 10) letGo(e);
+  });
+  workspace.addEventListener('pointercancel', (e) => {
+    if (touchAway?.id === e.pointerId) touchAway = null;
+  });
   workspace.addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'touch') return letGo(e);
+    // A second finger makes it a pinch.
+    if (!e.isPrimary) return void (touchAway = null);
+    touchAway = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    // The field being typed in keeps the focus, and the keyboard, meanwhile.
+    if (pressesAway(e)) e.preventDefault();
+  });
+  function letGo(e) {
     // A press anywhere else lets go of a selected comment.
     if (annotationLayer.selected && !e.target.closest('.annotation-target'))
       annotationLayer.clear();
-    if (e.button !== 0 || !e.isPrimary || (busy && !finishingText && !pageImages.selected)) return;
-    if (
-      e.target.closest(
-        '.text-target, .text-edit-handles, .page-text-input, .image-target, .path-target, .image-controls button, .note-target, .highlight-target, .form-widget, .link-target, .drawing-overlay.active',
-      )
-    )
-      return;
-    if (
-      !textEdit &&
-      !finishingText &&
-      !noteEdit &&
-      !pageImages.selected &&
-      !pageImages.active &&
-      !selectedHighlight &&
-      !textPointer
-    )
-      return;
+    if (!pressesAway(e)) return;
     e.preventDefault();
     safe(async () => {
       const priorFocus = document.activeElement;
@@ -4718,9 +5962,43 @@ export function createEditor({
       )
         workspace.focus({ preventScroll: true });
     })();
-  });
+  }
+  // Each run's target, so the keyboard can return to the text it was editing.
+  let textTargetOf = new WeakMap();
+  // A finger on text not yet selected scrolls or zooms the page, as it does anywhere else on
+  // it; a tap selects the text (the run is kept here for the click), and a finger then moves
+  // it. Only the selected text's target takes a finger's drag (see .text-movable).
+  function syncTextTouch() {
+    const target =
+      tool === 'select' && textEdit && !textEdit.editing ? textTargetOf.get(textEdit.run) : null;
+    if (target === movableTextTarget) return;
+    movableTextTarget?.classList.remove('text-movable');
+    target?.classList.add('text-movable');
+    movableTextTarget = target;
+  }
+  /**
+   * Cancel the text draft from the keyboard. Like a picture or shape, the text hands the
+   * keyboard back to its own target, so Tab and Enter carry on from there; new text, or text
+   * whose target is gone, leaves it on the page (`fallback`).
+   */
+  function leaveTextEdit(fallback) {
+    const run = textEdit?.run;
+    const done = finishTextEdit(false);
+    fallback.focus({ preventScroll: true });
+    safe(async () => {
+      await done;
+      const target = run && textTargetOf.get(run);
+      if (
+        target?.isConnected &&
+        [document.body, workspace, overlay].includes(document.activeElement)
+      )
+        target.focus({ preventScroll: true });
+    })();
+  }
   function renderTextTargets() {
     textTargets.replaceChildren();
+    textTargetOf = new WeakMap();
+    movableTextTarget = null;
     textTargets.hidden = !['text', 'select'].includes(tool) || !access().edit;
     textTargets.classList.toggle('select-text-objects', tool === 'select');
     if (!access().edit) return;
@@ -4734,6 +6012,23 @@ export function createEditor({
         'aria-label': `Edit text: ${readingOrder(run.text)?.text ?? run.text}`,
         title: 'Edit text',
         onclick: safe(async (e) => {
+          const tapped = touchedText === run;
+          touchedText = null;
+          if (tool === 'select' && tapped) {
+            // The second tap of a double tap types in the text, even while the first one is
+            // still saving the text selected before.
+            if (textTap?.run === run && e.detail > 1) textTap.editing = e;
+            if (e.detail !== 1) return;
+            const request = (textTap = { run, editing: null });
+            try {
+              const edit = await textDialog(null, run, { editing: false, reveal: false });
+              if (edit && request.editing && textTap === request)
+                setTextEditing(edit, true, request.editing);
+            } finally {
+              if (textTap === request) textTap = null;
+            }
+            return;
+          }
           if (tool !== 'text' && e.detail) return;
           const point = e.detail ? textPointerPoint(e) : null;
           const edit = await textDialog(null, run, {
@@ -4747,7 +6042,15 @@ export function createEditor({
           }
         }),
       });
-      target.addEventListener('pointerdown', (e) => beginTextSelection(e, run));
+      textTargetOf.set(run, target);
+      target.addEventListener('pointerdown', (e) => {
+        touchedText = null;
+        if (e.pointerType === 'touch' && tool === 'select' && target !== movableTextTarget) {
+          if (e.isPrimary && e.button === 0) touchedText = run;
+          return;
+        }
+        beginTextSelection(e, run);
+      });
       Object.assign(target.style, {
         left: `${box.x}px`,
         top: `${box.y}px`,
@@ -4757,10 +6060,18 @@ export function createEditor({
       });
       textTargets.append(target);
     }
+    syncTextTouch();
   }
   let finishingForms;
-  async function finishDrafts(skipImages = false) {
+  /** Saves the words typed into the selected comment's Comment field, which saves on change. */
+  let annotationTextDraft = null;
+  async function finishDrafts(skipImages = false, { noteMoving = false } = {}) {
     await annotationLayer.finish();
+    // A note's move is saved first (it saves the other drafts, without waiting for itself).
+    if (!noteMoving && (noteNudge || noteMove)) await saveNoteNudge();
+    // A save or download from the keyboard leaves the field focused, so its change is not yet
+    // saved; the words typed go out with the PDF too.
+    await annotationTextDraft?.();
     if (!skipImages) await pageImages.finish();
     await finishTextEdit();
     await finishNoteEdit();
@@ -4779,11 +6090,21 @@ export function createEditor({
     pageForms.draft.base = new Map([...snapshot.base, ...snapshot.changes]);
     finishingForms = (async () => {
       try {
-        await mutate((doc) => fillFields(doc, values), null, 'fill');
+        // Declining to edit a signed PDF leaves the values typed as a draft: not in the PDF,
+        // and not taken for saved either (Undo would then undo the signing instead).
+        if (!(await confirmSignedEdit(Object.keys(values)))) {
+          pageForms.restore(snapshot);
+          updateStatus();
+          return;
+        }
+        await mutate((doc) => fillFields(doc, values), null, 'fill', {
+          fields: Object.keys(values),
+        });
         pageForms.clearError();
       } catch (error) {
         pageForms.restore(snapshot);
         pageForms.showError(error.message, {
+          field: error.field,
           focus:
             document.activeElement === document.body ||
             document.activeElement === priorFocus ||
@@ -4817,13 +6138,18 @@ export function createEditor({
       if (edit.panel.contains(field) && field.matches('input')) field.blur();
       edit.positionControl.validate();
       edit.widthControl?.validate();
-      if (hasKoreanText(edit.input.value)) {
-        await ensureKoreanFontFaces(edit.input.value);
+      edit.sizeControl?.validate();
+      if (hasCjkText(edit.input.value)) {
+        await loadDraftCjkFaces(edit);
         if (textEdit !== edit) return;
         layoutTextEdit();
       }
     }
-    let value = drawnText(edit, edit.input.value);
+    // New text is saved line by line as it wrapped at the page edge.
+    let value = drawnText(
+      edit,
+      edit.run || !apply ? edit.input.value : wrappedTextareaValue(edit.input),
+    );
     let segments = drawnSegments(edit, edit.input.segments?.());
     const paragraphChanged =
       edit.run?.paragraph &&
@@ -4883,6 +6209,8 @@ export function createEditor({
                       width: edit.width / edit.physicalScale / edit.widthScale,
                       leading: edit.run.paragraph.leading,
                       softBreaks: flow.softBreaks,
+                      indent: edit.run.paragraph.indent,
+                      align: edit.run.paragraph.align,
                     }
                   : undefined,
                 size: edit.size,
@@ -4931,15 +6259,24 @@ export function createEditor({
     }
     // Return lost focus to the page. External output actions manage their own focus
     // recovery, and a control reached while saving must keep its focus.
-    if (
-      !destroyed &&
-      document.activeElement === document.body &&
-      (edit.input.contains(priorFocus) ||
-        edit.panel.contains(priorFocus) ||
-        edit.handles.contains(priorFocus) ||
-        (!saving && !downloading))
-    )
-      overlay.focus({ preventScroll: true });
+    const inDraft = [edit.input, edit.panel, edit.handles].some((part) =>
+      part.contains(priorFocus),
+    );
+    if (!destroyed && document.activeElement === document.body) {
+      // A control pressed outside the draft (a tool, say) was turned off while the edit saved,
+      // which dropped its focus; it takes the focus back, as it keeps it with no draft open.
+      if (
+        !inDraft &&
+        !saving &&
+        !downloading &&
+        priorFocus instanceof HTMLButtonElement &&
+        priorFocus.isConnected &&
+        !priorFocus.disabled &&
+        editorRoot.contains(priorFocus)
+      )
+        priorFocus.focus({ preventScroll: true });
+      else if (inDraft || (!saving && !downloading)) overlay.focus({ preventScroll: true });
+    }
   }
   function textDialog(...args) {
     return selectionProperties(() => openTextEditor(...args));
@@ -4989,7 +6326,8 @@ export function createEditor({
           'aria-label': run ? 'Edit text' : 'Text to add',
           placeholder: run ? '' : 'Type your text',
           spellcheck: true,
-          wrap: 'off',
+          // New text wraps at the page edge rather than running off the page.
+          wrap: run ? 'off' : 'soft',
         });
     if (reading) {
       // Lay the line out in its own direction, still starting where the PDF's glyphs start.
@@ -5027,11 +6365,10 @@ export function createEditor({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        finishTextEdit(false);
-        overlay.focus();
+        leaveTextEdit(overlay);
       } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
-        safe(() => finishTextEdit())();
+        safe(finishTextFromKeyboard)();
       }
     });
     const error = el('p', { class: 'text-edit-error', role: 'alert', hidden: true });
@@ -5083,6 +6420,8 @@ export function createEditor({
     const edit = textEdit;
     applyDraftStyle(edit);
     syncStyleButtons();
+    edit.sizeControl = textSizeControl(edit);
+    panel.prepend(edit.sizeControl.root);
     if (run?.paragraph) {
       edit.widthScale =
         Math.hypot(run.transform[0], run.transform[1]) /
@@ -5133,11 +6472,12 @@ export function createEditor({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        finishTextEdit(false);
-        overlay.focus();
+        // A move still being saved (arrow keys just pressed) must not select the text again.
+        cancelTextSelection();
+        leaveTextEdit(overlay);
       } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
-        safe(() => finishTextEdit())();
+        safe(finishTextFromKeyboard)();
       } else if (
         e.target === edit.positionControl.handle &&
         (e.key === 'Enter' || e.key === 'F2')
@@ -5173,14 +6513,7 @@ export function createEditor({
     startTextPreview(edit);
     if (run) {
       const physicalSize = Number((textEdit.size * textEdit.physicalScale).toFixed(2));
-      if (![...sizeInput.options].some((option) => Number(option.value) === physicalSize)) {
-        const larger = [...sizeInput.options].find((option) => Number(option.value) > physicalSize);
-        sizeInput.insertBefore(
-          el('option', { value: physicalSize }, `${physicalSize} pt`),
-          larger || null,
-        );
-      }
-      sizeInput.value = String(physicalSize);
+      showTextSize(physicalSize);
       textSize = physicalSize;
       colorInput.value = /^#[0-9a-f]{6}$/i.test(textEdit.hex) ? textEdit.hex : '#111111';
       color = colorInput.value;
@@ -5258,6 +6591,9 @@ export function createEditor({
       ),
     );
     const paragraphWidth = edit.run?.paragraph && (edit.width / edit.widthScale) * zoom;
+    // An indented paragraph's first line starts further in than its others.
+    if (edit.run?.paragraph?.indent)
+      edit.input.style.textIndent = `${edit.run.paragraph.indent * edit.physicalScale * zoom}px`;
     edit.widthControl?.sync(Math.max(24, (availableWidth / zoom) * edit.widthScale));
     const characterWidths = new Map();
     const characterWidth = (char) => {
@@ -5294,11 +6630,17 @@ export function createEditor({
           .join(' ') || 'none',
       transform: box.transform,
     });
-    edit.input.updateStyle?.(
-      edit.hex,
-      box.size,
-      styleChanged(edit) ? (run) => draftFace(edit, run) : undefined,
-    );
+    // New text wrapped at the page edge grows a row for each line it wraps onto.
+    if (!edit.run && edit.input.scrollHeight > edit.input.clientHeight)
+      edit.input.style.height = `${edit.input.scrollHeight}px`;
+    const value = styleChanged(edit) ? edit.input.value : null;
+    const fallbacks =
+      edit.input.updateStyle?.(
+        edit.hex,
+        box.size,
+        styleChanged(edit) ? (run) => draftFace(edit, run, value) : undefined,
+      ) || [];
+    loadFallbackFaces(edit, face.variant ? [...fallbacks, face.variant] : fallbacks);
     const richLayout = edit.input.measureLayout?.();
     if (richLayout) {
       const shift = box.size * edit.run.ascent - richLayout.baseline;
@@ -5358,7 +6700,11 @@ export function createEditor({
     }
     if (tool === 'certsign') {
       if (busy || !pageReady) return;
-      await signWithCertificate({ rect: centered(200, 60), page: pageIndex });
+      // The page's empty signature field is the place to sign, when the form has one.
+      const page = pageIndex;
+      const empty = await emptySignatureField(page);
+      if (empty) await signWithCertificate({ fieldName: empty.name, page });
+      else await signWithCertificate({ rect: centered(200, 60), page });
       return;
     }
     if (tool === 'link') {
@@ -5555,6 +6901,7 @@ export function createEditor({
           entry.ordinal,
           document.activeElement === document.body || document.activeElement === priorFocus,
         );
+      revealPlaced();
     });
     input.click();
   }
@@ -5564,8 +6911,198 @@ export function createEditor({
     !noteEdit.entry?.readOnly &&
     (noteEdit.textarea.value.trim() !== (noteEdit.entry?.text || '') ||
       (!!noteEdit.entry && noteEdit.color.value !== noteEdit.entry.hex));
+  // A note dragged or nudged with the arrow keys, as a PDF offset not yet saved, and the move
+  // being saved. Nudges are shown at once and saved as one move once the keys rest.
+  let noteNudge = null,
+    noteNudgeTimer = 0,
+    noteMove = null,
+    noteDrag = null,
+    noteDragged = false;
+  /** A screen offset on the page as a PDF offset, and back, for any page rotation. */
+  function pageOffset(dx, dy, toScreen = false) {
+    const convert = (x, y) =>
+      toScreen ? viewport.convertToViewportPoint(x, y) : viewport.convertToPdfPoint(x, y);
+    const [ax, ay] = convert(0, 0),
+      [bx, by] = convert(dx, dy);
+    return [bx - ax, by - ay];
+  }
+  function showNoteNudge(target, [dx, dy]) {
+    target.style.transform = dx || dy ? `translate(${dx}px, ${dy}px)` : '';
+  }
+  /** Save the note's pending move, after any move still being saved. */
+  function saveNoteNudge() {
+    clearTimeout(noteNudgeTimer);
+    if (!noteNudge) return noteMove;
+    const { id, ox, oy } = noteNudge;
+    noteNudge = null;
+    const run = (noteMove ?? Promise.resolve())
+      .then(safe(() => moveNote(id, ox, oy)))
+      .finally(() => {
+        if (noteMove === run) noteMove = null;
+      });
+    noteMove = run;
+    return run;
+  }
+  async function moveNote(id, ox, oy) {
+    const reopen = noteEdit?.entry?.id === id;
+    const focused = document.activeElement?.dataset?.noteId === id;
+    await finishDrafts(false, { noteMoving: true });
+    const entry = notes.find((note) => note.id === id);
+    if (destroyed || !entry || !access().annotate) return renderNoteTargets();
+    try {
+      await mutate(
+        (doc) => editNote(doc, pageIndex, id, { x: entry.x + ox, y: entry.y + oy }),
+        null,
+        'annotate',
+        { retainScale: true },
+      );
+    } finally {
+      // A move that was not made shows the note back where it is.
+      if (!destroyed) renderNoteTargets();
+    }
+    if (destroyed || tool === 'hand') return;
+    const moved = notes.find((note) => note.id === id);
+    // Not waited for: the editor waits for the drafts, this move among them.
+    if (reopen && moved) safe(() => openNoteEditor({ entry: moved, canFocus: () => false }))();
+    if (focused && document.activeElement === document.body)
+      [...noteTargets.children]
+        .find((node) => node.dataset.noteId === id)
+        ?.focus({
+          preventScroll: true,
+        });
+  }
+  /** Drag a note, or nudge it with the arrow keys (Shift for ten points), as shapes move. */
+  function makeNoteMovable(target, entry, box) {
+    target.classList.add('is-movable');
+    const id = entry.id;
+    // Kept on the page: a note dragged off it could not be reached again.
+    const clamp = (dx, dy) => [
+      Math.min(Math.max(dx, -box.left), viewport.width - box.left - box.width),
+      Math.min(Math.max(dy, -box.top), viewport.height - box.top - box.height),
+    ];
+    // Escape during a drag puts the note back; releasing the pointer then neither moves nor
+    // opens it.
+    const escapeDrag = (e) => {
+      if (e.key !== 'Escape' || e.isComposing || noteDrag?.id !== id) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (target.hasPointerCapture(noteDrag.pointer))
+        target.releasePointerCapture(noteDrag.pointer);
+      noteDrag = null;
+      window.removeEventListener('keydown', escapeDrag, true);
+      showNoteNudge(target, [0, 0]);
+      noteDragged = true;
+      window.addEventListener('pointerup', () => setTimeout(() => (noteDragged = false), 0), {
+        capture: true,
+        once: true,
+      });
+    };
+    target.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || busy || !pageReady) return;
+      saveNoteNudge();
+      noteDrag = {
+        id,
+        pointer: e.pointerId,
+        x: e.clientX,
+        y: e.clientY,
+        moved: false,
+        stop: () => window.removeEventListener('keydown', escapeDrag, true),
+      };
+      target.setPointerCapture(e.pointerId);
+      window.addEventListener('keydown', escapeDrag, true);
+    });
+    target.addEventListener('pointermove', (e) => {
+      if (noteDrag?.id !== id || noteDrag.pointer !== e.pointerId) return;
+      const [dx, dy] = clamp(e.clientX - noteDrag.x, e.clientY - noteDrag.y);
+      if (!noteDrag.moved && Math.hypot(dx, dy) < 3) return;
+      noteDrag.moved = true;
+      noteDrag.offset = [dx, dy];
+      showNoteNudge(target, [dx, dy]);
+    });
+    target.addEventListener('pointerup', (e) => {
+      if (noteDrag?.id !== id || noteDrag.pointer !== e.pointerId) return;
+      const done = noteDrag;
+      noteDrag = null;
+      window.removeEventListener('keydown', escapeDrag, true);
+      if (!done.moved) return;
+      // The click that ends a drag does not open the note.
+      noteDragged = true;
+      setTimeout(() => (noteDragged = false), 0);
+      const [ox, oy] = pageOffset(...done.offset);
+      noteNudge = { id, ox, oy };
+      saveNoteNudge();
+    });
+    target.addEventListener('pointercancel', () => {
+      if (noteDrag?.id !== id) return;
+      noteDrag = null;
+      window.removeEventListener('keydown', escapeDrag, true);
+      showNoteNudge(target, [0, 0]);
+    });
+    target.addEventListener('keydown', (e) => {
+      // Delete and Backspace delete the note, as they delete other comments.
+      if ((e.key === 'Delete' || e.key === 'Backspace') && !e.repeat) {
+        e.preventDefault();
+        if (noteNudge?.id === id) {
+          noteNudge = null;
+          clearTimeout(noteNudgeTimer);
+        }
+        safe(async () => {
+          if (busy || !pageReady) return;
+          if (noteEdit?.entry?.id === id) return finishNoteEdit(true);
+          const ordinal = notes.findIndex((note) => note.id === id);
+          await finishDrafts();
+          const current = notes.find((note) => note.id === id) || notes[ordinal];
+          if (!current || destroyed) return;
+          await mutate(
+            (doc) => editNote(doc, pageIndex, current.id, { remove: true }),
+            null,
+            'annotate',
+          );
+          if (!destroyed && document.activeElement === document.body)
+            overlay.focus({ preventScroll: true });
+        })();
+        return;
+      }
+      if (!e.key.startsWith('Arrow') || e.altKey || e.ctrlKey || e.metaKey) return;
+      e.preventDefault();
+      if (noteNudge && noteNudge.id !== id) saveNoteNudge();
+      noteNudge ??= { id, ox: 0, oy: 0 };
+      // The way the key points on screen, a point (ten with Shift) on the page at any zoom.
+      const [ux, uy] = pageOffset(
+        { ArrowLeft: -1, ArrowRight: 1 }[e.key] || 0,
+        { ArrowUp: -1, ArrowDown: 1 }[e.key] || 0,
+      );
+      const step = (e.shiftKey ? 10 : 1) / (Math.hypot(ux, uy) || 1);
+      const [ox, oy] = [ux * step, uy * step];
+      const [sx, sy] = pageOffset(noteNudge.ox + ox, noteNudge.oy + oy, true);
+      const [cx, cy] = clamp(sx, sy);
+      [noteNudge.ox, noteNudge.oy] = pageOffset(cx, cy);
+      showNoteNudge(target, [cx, cy]);
+      clearTimeout(noteNudgeTimer);
+    });
+    target.addEventListener('keyup', (e) => {
+      if (!e.key.startsWith('Arrow') || noteNudge?.id !== id) return;
+      clearTimeout(noteNudgeTimer);
+      noteNudgeTimer = setTimeout(saveNoteNudge, 180);
+    });
+    // Leaving the note saves its nudges after the same rest; a save or another edit (which
+    // finishes the drafts) saves them at once. Saving on the spot would disable a button
+    // pressed meanwhile before its click.
+    target.addEventListener('blur', () => {
+      if (noteNudge?.id !== id) return;
+      clearTimeout(noteNudgeTimer);
+      noteNudgeTimer = setTimeout(saveNoteNudge, 180);
+    });
+    // Nudges not yet saved stay in view when the page is drawn again.
+    if (noteNudge?.id === id)
+      showNoteNudge(target, clamp(...pageOffset(noteNudge.ox, noteNudge.oy, true)));
+  }
   /** Clickable icons for the page's notes, shown in Select and with the Note tool. */
   function renderNoteTargets() {
+    // A drag cannot go on across a redraw (a zoom, say): its target and pointer capture are
+    // gone. Left behind, it took the next Escape and the next click on the note.
+    noteDrag?.stop();
+    noteDrag = null;
     noteTargets.replaceChildren();
     noteTargets.hidden = !['select', 'note'].includes(tool);
     if (!viewport) return;
@@ -5583,9 +7120,12 @@ export function createEditor({
         title: entry.text.slice(0, 200),
         'aria-pressed': noteEdit?.entry?.id === entry.id,
         'data-note-id': entry.id,
-        onclick: safe(() =>
-          selectionProperties(async () => {
-            if (busy || !pageReady) return;
+        onclick: safe(async () => {
+          const keep = keepChosenInView(() =>
+            noteTargets.querySelector(`[data-note-id="${CSS.escape(entry.id)}"]`),
+          );
+          await selectionProperties(async () => {
+            if (busy || !pageReady || noteDragged) return;
             if (noteEdit?.entry?.id === entry.id) return;
             const focusFrom = document.activeElement;
             cancelTextSelection();
@@ -5599,8 +7139,9 @@ export function createEditor({
               entry: notes.find((note) => note.id === entry.id) || notes[ordinal],
               canFocus: () => canFocusSelection(focusFrom),
             });
-          }),
-        ),
+          });
+          keep();
+        }),
       });
       Object.assign(target.style, {
         left: `${left}px`,
@@ -5615,6 +7156,13 @@ export function createEditor({
         target.style.setProperty('--note-ink', contrastInk(entry.hex));
         target.append(icon('StickyNote', 16, { plain: true }));
       }
+      if (!entry.readOnly && !entry.propertiesLocked && access().annotate)
+        makeNoteMovable(target, entry, {
+          left,
+          top,
+          width: Math.abs(corners[1][0] - corners[0][0]),
+          height: Math.abs(corners[1][1] - corners[0][1]),
+        });
       noteTargets.append(target);
     }
   }
@@ -5635,6 +7183,9 @@ export function createEditor({
     renderHighlightTargets();
     const textarea = el('textarea', {
       class: 'input note-text',
+      // Each comment field and comment shown takes its direction from its own words, so
+      // Hebrew or Arabic reads right to left with its punctuation at the right end.
+      dir: 'auto',
       rows: 4,
       maxlength: 5000,
       placeholder: 'Write a note',
@@ -5720,7 +7271,7 @@ export function createEditor({
     textarea.addEventListener('input', updateStatus);
     // A new icon hangs right and down from the click as the page is shown, turned or not.
     const size = NOTE_SIZE / viewport.userUnit;
-    const corner = entry ? null : readerRect(point, size, size);
+    const corner = entry ? null : readerRectOnPage(point, size, size);
     noteEdit = {
       entry,
       point: entry ? { x: entry.x, y: entry.y } : { x: corner.x, y: corner.y + corner.height },
@@ -5825,6 +7376,21 @@ export function createEditor({
     if (!remove) toolColors.note = hex;
     returnFocus();
   }
+  /**
+   * A new signature's or stamp's box in PDF units: `share` of the page across, kept between
+   * `least` and `most` points but always well inside a small page, `ratio` as tall as wide.
+   */
+  function placedMarkSize(share, least, most, ratio) {
+    const across = viewport.width / zoom,
+      down = viewport.height / zoom;
+    const width = Math.min(
+      most,
+      Math.max(least, across * share),
+      across * 0.9,
+      (down * 0.9) / ratio,
+    );
+    return { width: width / viewport.userUnit, height: (width * ratio) / viewport.userUnit };
+  }
   /** Ask for a signature and place it in the middle of the page, selected and ready to drag. */
   async function insertSignature() {
     const version = beginDialogRequest();
@@ -5836,9 +7402,7 @@ export function createEditor({
     if (!choice || destroyed || busy || !pageReady) return;
     const { signature, hex, outline } = choice;
     // About a third of the page across, in the middle, upright however the page is rotated.
-    const pointsAcross = viewport.width / (zoom * viewport.userUnit);
-    const width = Math.min(320, Math.max(120, pointsAcross * 0.35)),
-      height = width * 0.4;
+    const { width, height } = placedMarkSize(0.35, 120, 320, 0.4);
     const center = pdfPoint({ x: viewport.width / 2, y: viewport.height / 2 });
     const target = { x: center.x - width / 2, y: center.y - height / 2, width, height };
     const rotation = viewport.rotation,
@@ -5861,8 +7425,8 @@ export function createEditor({
     revealPlaced();
   }
   /**
-   * A signature or stamp lands in the middle of the page, which on a phone can be below what
-   * is in view once the selection's properties dock opens; the view follows it there.
+   * A picture, signature or stamp lands in the middle of the page, which on a phone can be below
+   * what is in view once the selection's properties dock opens; the view follows it there.
    */
   function revealPlaced() {
     const frame = editorRoot.querySelector('.image-move');
@@ -5879,6 +7443,25 @@ export function createEditor({
       height: box.height + 2 * margin,
     });
   }
+  /**
+   * An object selected by a tap or the keyboard, scrolled into view only when part of it is
+   * hidden (behind the phone's properties dock, say), and then only as far as it needs to be.
+   */
+  function revealSelected() {
+    const frame = editorRoot.querySelector('.image-move');
+    if (!frame) return;
+    const box = frame.getBoundingClientRect(),
+      view = workspace.getBoundingClientRect(),
+      margin = 16;
+    const shift = (start, end, low, high) =>
+      start < low
+        ? start - margin - low
+        : end > high
+          ? Math.min(end + margin - high, start - margin - low)
+          : 0;
+    workspace.scrollTop += shift(box.top, box.bottom, view.top, view.bottom);
+    workspace.scrollLeft += shift(box.left, box.right, view.left, view.right);
+  }
   /** A stamp lands centered like a signature and is selected for moving and resizing. */
   async function insertStamp() {
     const version = beginDialogRequest();
@@ -5886,9 +7469,7 @@ export function createEditor({
     if (busy || !pageReady) return;
     await finishDrafts();
     if (!canOpenDialog(version) || busy || !pageReady) return;
-    const pointsAcross = viewport.width / (zoom * viewport.userUnit);
-    const width = Math.min(260, Math.max(110, pointsAcross * 0.32)),
-      height = width * 0.45;
+    const { width, height } = placedMarkSize(0.32, 110, 260, 0.45);
     const choice = await stampDialog({ ...dialogOptions, size: { width, height } });
     if (!choice || destroyed || busy || !pageReady) return;
     const center = pdfPoint({ x: viewport.width / 2, y: viewport.height / 2 });
@@ -5919,7 +7500,7 @@ export function createEditor({
    */
   async function workingDocument(version = dialogVersion()) {
     const revision = session.revision;
-    const doc = editDocument || (await PDFDocument.load(session.bytes, { updateMetadata: false }));
+    const doc = editDocument || (await loadPdfDocument(session.bytes, { updateMetadata: false }));
     if (!canOpenDialog(version) || busy || session.revision !== revision) return null;
     editDocument = doc;
     return doc;
@@ -5931,9 +7512,23 @@ export function createEditor({
     await finishDrafts();
     const doc = await workingDocument(version);
     if (!doc) return;
-    const fields = listFields(doc);
-    if (!fields.length) {
-      toast('This PDF has no fillable fields. Use Text to write on the page.');
+    // Push buttons hold nothing to fill in.
+    const fields = listFields(doc).filter((field) => !field.button);
+    if (!fields.some((field) => field.type !== 'unsupported')) {
+      // An XFA form keeps its fields in XFA alone, which only Adobe's readers fill in; what
+      // its pages show here is usually a note to that effect.
+      const xfa = await pdf
+        .getMetadata()
+        .then(({ info }) => !!info?.IsXFAPresent)
+        .catch(() => false);
+      if (!canOpenDialog(version)) return;
+      toast(
+        xfa
+          ? 'This PDF is an XFA form, which can be filled in only in Adobe Acrobat or Adobe Reader. Use Text to write on the page.'
+          : fields.some((field) => field.signature)
+            ? 'This PDF has no fields to fill in. Sign its signature fields with Sign with a certificate.'
+            : 'This PDF has no fillable fields. Use Text to write on the page.',
+      );
       return;
     }
     const controls = new Map();
@@ -5957,7 +7552,9 @@ export function createEditor({
           el(
             'p',
             { class: 'muted' },
-            `${field.tooltip || field.name}: this field type is not editable here.`,
+            field.signature
+              ? `${field.tooltip || field.name}: a signature field. Sign it with Sign with a certificate.`
+              : `${field.tooltip || field.name}: this field type is not editable here.`,
           ),
         );
         return;
@@ -6025,6 +7622,7 @@ export function createEditor({
           type: field.multiline ? null : field.password ? 'password' : 'text',
           class: 'input',
           maxlength: field.maxLength,
+          placeholder: field.placeholder,
           disabled: field.readOnly,
           autocomplete: field.password ? 'off' : null,
           spellcheck: String(field.spellcheck),
@@ -6069,7 +7667,24 @@ export function createEditor({
             .map((o) => o.value);
         else values[key] = control.value;
       });
-      await mutateDialog(d, (doc) => fillFields(doc, values), 'Form saved.', 'fill');
+      try {
+        await mutateDialog(d, (doc) => fillFields(doc, values), 'Form saved.', 'fill', {
+          fields: Object.keys(values),
+        });
+      } catch (error) {
+        // A value refused for its field: the message shows, then the field takes the focus.
+        const refused = d.open && controls.get(error?.field)?.control;
+        if (!refused) throw error;
+        // The message goes under the field it names: at the end of a long form it was out of
+        // sight while the field took the focus.
+        refused.closest('.field, .checkbox-row')?.after(d.querySelector('.dialog-error'));
+        toast(error.message, { error: true });
+        refused.setAttribute('aria-invalid', 'true');
+        refused.addEventListener('input', () => refused.removeAttribute('aria-invalid'), {
+          once: true,
+        });
+        refused.focus();
+      }
     });
     form.onsubmit = (e) => {
       e.preventDefault();
@@ -6248,8 +7863,9 @@ export function createEditor({
       } catch (error) {
         // An existing file that cannot be written (shared to view only, its folder gone) need
         // not cost the changes: offer to keep them as a new file in the app's own folder.
-        // Without a connection a new file could not be written either.
-        if (!targetPath || !current() || P.isConnectionFailure(error)) throw saveFailure(error);
+        // Without a connection, or on a full drive, a new file could not be written either.
+        if (!targetPath || !current() || P.isConnectionFailure(error) || P.isStorageFull(error))
+          throw saveFailure(error);
         if (!(await offerCopy(error)) || !current()) return;
         targetPath = null;
         item = await waitFor(() => P.saveFile(targetName, bytes, null), signal).catch((e) => {
@@ -6319,9 +7935,12 @@ export function createEditor({
       }
       if (destroyed) return;
       download(bytes, name);
-      session.markSaved(revision);
       downloadedRevision = revision;
-      if (protection === savedProtection) protectionDirty = false;
+      // For a file kept in Puter a download is a copy: the Puter file still lacks the changes.
+      if (!path) {
+        session.markSaved(revision);
+        if (protection === savedProtection) protectionDirty = false;
+      }
       toast(protection ? 'Password-protected PDF downloaded.' : 'PDF downloaded.');
     } finally {
       downloading = false;
@@ -6366,10 +7985,12 @@ export function createEditor({
     if (!canOpenDialog(request.version)) return;
     const next = await protectDialog(protection, dialogOptions);
     if (next === undefined || destroyed) return;
-    setProtection(next);
+    await setProtection(next);
   }
-  function setProtection(next) {
+  async function setProtection(next) {
     requireAccess('owner');
+    // Adding, changing, or removing a password rewrites the whole file, as an edit does.
+    if (!(await confirmSignedEdit()) || destroyed) return;
     protection = next;
     protectionDirty = true;
     updateStatus();
@@ -6478,6 +8099,8 @@ export function createEditor({
         group: 'Create & Edit',
         featured: true,
         description: 'Save the PDF, or its pages, in another format.',
+        keywords:
+          'convert word docx excel xlsx spreadsheet powerpoint pptx slides rtf html txt png jpeg jpg',
         sections: () => [
           {
             title: 'Export to',
@@ -6526,6 +8149,7 @@ export function createEditor({
         group: 'Create & Edit',
         featured: true,
         description: 'Change text and images, or add new content to the pages.',
+        keywords: 'link hyperlink url',
         permission: 'edit',
         sections: () => [
           {
@@ -6681,7 +8305,8 @@ export function createEditor({
         label: 'Organize pages',
         group: 'Create & Edit',
         featured: true,
-        keywords: 'rotate delete move reorder insert extract duplicate split pages',
+        keywords:
+          'rotate delete remove move reorder rearrange insert extract duplicate split pages',
         description:
           'Select pages in the grid, then rotate, move, insert, extract, or delete them. Drag pages to reorder.',
         enter: () => openOrganizer(),
@@ -6712,6 +8337,16 @@ export function createEditor({
                   disabled: busy,
                   onSelect: run(() => organizeActions.rotate(chosen, -90)),
                 },
+                ...[
+                  [-1, 'earlier', 'ArrowLeft'],
+                  [1, 'later', 'ArrowRight'],
+                ].map(([delta, word, glyph]) => ({
+                  label: `Move ${chosen.length === 1 ? 'page' : 'pages'} ${word}`,
+                  glyph,
+                  permission: 'assemble',
+                  disabled: busy || !organizer.canMove(delta),
+                  onSelect: () => organizer.move(delta),
+                })),
                 {
                   label: chosen.length === 1 ? 'Duplicate page' : 'Duplicate pages',
                   glyph: 'Copy',
@@ -6795,6 +8430,7 @@ export function createEditor({
         group: 'Review',
         featured: true,
         description: 'Leave notes, highlight text, and mark up pages.',
+        keywords: 'annotate markup draw drawing ink freehand strikethrough',
         permission: 'annotate',
         enter: () => {
           showSidebarTab('comments');
@@ -6964,8 +8600,9 @@ export function createEditor({
         featured: true,
         permission: 'edit',
         keywords: 'form fields fillable acroform text field checkbox radio dropdown',
-        description:
-          'Add fillable fields: choose a field type, then drag a box on the page. Double-click a field for its properties.',
+        description: forPointer(
+          'Add fillable fields: choose a field type, then drag a box on the page or click to place one. Double-click a field for its properties.',
+        ),
         enter: () => setPreparing(true),
         leave: () => {
           setPreparing(false);
@@ -7014,35 +8651,29 @@ export function createEditor({
                   glyph: 'ListChecks',
                   permission: 'edit',
                   disabled: noDocument() || !formFields.length,
-                  onSelect: () =>
-                    safe(() =>
-                      mutate(async (doc) => {
-                        const { setFieldTabOrder } = await loadForms();
-                        doc.getPageIndices().forEach((i) => setFieldTabOrder(doc, i, 'row'));
-                      }, 'Fields are visited row by row.'),
-                    )(),
+                  onSelect: () => safe(() => orderFieldTabs('row'))(),
                 },
                 {
                   label: 'Tab order: by columns',
                   glyph: 'ListChecks',
                   permission: 'edit',
                   disabled: noDocument() || !formFields.length,
-                  onSelect: () =>
-                    safe(() =>
-                      mutate(async (doc) => {
-                        const { setFieldTabOrder } = await loadForms();
-                        doc.getPageIndices().forEach((i) => setFieldTabOrder(doc, i, 'column'));
-                      }, 'Fields are visited column by column.'),
-                    )(),
+                  onSelect: () => safe(() => orderFieldTabs('column'))(),
                 },
               ],
             },
             {
+              // The PDF's own field names are not the tool's commands, for Find text or tools.
+              search: false,
               title: onPage.length
                 ? `Fields on page ${pageIndex + 1} (${formFields.length} in all)`
                 : `No fields on page ${pageIndex + 1}`,
               items: onPage.slice(0, 60).map((field) => ({
-                label: `${field.name}`,
+                // The buttons of a radio group share its name; their export values tell them apart.
+                label:
+                  field.type === 'radio' && field.props?.exportValue
+                    ? `${field.name}: ${field.props.exportValue}`
+                    : field.name,
                 hint: fieldTypeLabel(field.type),
                 glyph: 'Pencil',
                 permission: 'edit',
@@ -7147,6 +8778,7 @@ export function createEditor({
         group: 'Protect & Standardize',
         featured: true,
         description: 'Require a password to open the PDF, or limit what others can do with it.',
+        keywords: 'encrypt encryption lock unlock remove password permissions restrict secure',
         sections: () => [
           {
             title: 'Password',
@@ -7163,7 +8795,7 @@ export function createEditor({
                 disabled: busy,
                 onSelect: () =>
                   safe(async () => {
-                    if (access().owner || (await unlockOwner())) setProtection(null);
+                    if (access().owner || (await unlockOwner())) await setProtection(null);
                   })(),
               },
             ],
@@ -7226,7 +8858,8 @@ export function createEditor({
               ? `${redactionMarks.length} ${redactionMarks.length === 1 ? 'mark' : 'marks'} to apply`
               : 'No marks yet',
             items: redactionMarks.slice(0, 50).map((mark) => ({
-              label: `Remove mark on page ${mark.page + 1}${mark.overlayText ? ` (${mark.overlayText})` : ''}`,
+              // Several marks on one page are numbered, so each has a name of its own.
+              label: `Remove mark${markNumber(mark)} on page ${mark.page + 1}${mark.overlayText ? ` (${mark.overlayText})` : ''}`,
               glyph: 'X',
               permission: 'edit',
               disabled: busy,
@@ -7268,6 +8901,7 @@ export function createEditor({
         featured: true,
         permission: 'edit',
         description: 'Make the file smaller by shrinking its pictures.',
+        keywords: 'reduce file size optimize',
         run: () => pageDialog(reduceSizeDialog)(),
       },
       {
@@ -7465,6 +9099,7 @@ export function createEditor({
         id: 'document-properties',
         label: 'Document properties',
         group: 'Protect & Standardize',
+        keywords: 'metadata title author subject info details',
         run: () => pageDialog(detailsDialog)(),
       },
     ];
@@ -7472,9 +9107,10 @@ export function createEditor({
   // Menus are built as they open, so every disabled and checked state is current.
   function fileItems(folded) {
     const cloud = saving || busy;
-    // On the Puter desktop the shortcuts belong to the cloud, where its files are: Open
-    // browses Puter and Save As chooses a Puter folder. Elsewhere they use this device.
-    const desktop = P.isApp() && !!onOpenCloud;
+    // When Puter opened the app (a desktop window, or a tab from the dashboard) the shortcuts
+    // belong to the cloud, where its files are: Open browses Puter and Save As chooses a Puter
+    // folder. Elsewhere they use this device.
+    const desktop = P.launchedByPuter() && !!onOpenCloud;
     return [
       { label: 'New blank PDF', icon: 'FilePlus2', onSelect: onNew },
       desktop
@@ -7571,7 +9207,7 @@ export function createEditor({
         icon: 'LockOpen',
         disabled: busy,
         onSelect: safe(async () => {
-          if (access().owner || (await unlockOwner())) setProtection(null);
+          if (access().owner || (await unlockOwner())) await setProtection(null);
         }),
       },
       { separator: true },
@@ -7588,19 +9224,23 @@ export function createEditor({
     ];
   }
   function editItems() {
+    // Undo waits its turn behind an edit being saved, as its shortcut does: a menu opened
+    // meanwhile (a move just made with the arrow keys saves as the menu takes the focus)
+    // still offers it.
+    const undoQueues = busy && !!(session.past.length || finishingText);
     return [
       {
         label: 'Undo',
         icon: 'Undo2',
         shortcut: 'Mod+Z',
-        disabled: undoButton.disabled,
+        disabled: stepOff(undoButton) && !undoQueues,
         onSelect: safe(() => history('undo')),
       },
       {
         label: 'Redo',
         icon: 'Redo2',
         shortcut: 'Mod+Shift+Z',
-        disabled: redoButton.disabled,
+        disabled: stepOff(redoButton),
         onSelect: safe(() => history('redo')),
       },
       { separator: true },
@@ -7618,6 +9258,7 @@ export function createEditor({
       {
         label: 'Go to page…',
         icon: 'Hash',
+        shortcut: 'Mod+Alt+G',
         disabled: !pdf || pdf.numPages < 2 || busy,
         onSelect: safe(goToPage),
       },
@@ -7656,14 +9297,14 @@ export function createEditor({
         label: 'Zoom in',
         icon: 'ZoomIn',
         shortcut: 'Mod+Plus',
-        disabled: zoomInButton.disabled,
+        disabled: stepOff(zoomInButton),
         onSelect: safe(() => setZoom(zoomStep(1))),
       },
       {
         label: 'Zoom out',
         icon: 'ZoomOut',
         shortcut: 'Mod+Minus',
-        disabled: zoomOutButton.disabled,
+        disabled: stepOff(zoomOutButton),
         onSelect: safe(() => setZoom(zoomStep(-1))),
       },
       { separator: true },
@@ -7675,11 +9316,23 @@ export function createEditor({
           ['single', 'Single page'],
           ['two-continuous', 'Two-page scrolling'],
           ['two', 'Two-page'],
-        ].map(([display, label]) => ({
-          label,
-          checked: pageDisplay() === display,
-          onSelect: () => setPageDisplay(display),
-        })),
+        ]
+          .map(([display, label]) => ({
+            label,
+            checked: pageDisplay() === display,
+            onSelect: () => setPageDisplay(display),
+          }))
+          .concat([
+            { separator: true },
+            {
+              // Side by side, page 1 alone, as a book's cover, so the pages after it face as
+              // printed: 2 and 3, 4 and 5.
+              label: 'Show cover page',
+              checked: stack.cover,
+              disabled: !stack.twoUp,
+              onSelect: () => setCoverPage(!stack.cover),
+            },
+          ]),
       },
       { label: 'Read out loud', icon: 'Volume2', items: readingItems() },
       {
@@ -7744,14 +9397,14 @@ export function createEditor({
         label: 'Previous page',
         icon: 'ChevronLeft',
         shortcut: 'Alt+←',
-        disabled: prevButton.disabled,
+        disabled: stepOff(prevButton),
         onSelect: () => navigateBy(-1),
       },
       {
         label: 'Next page',
         icon: 'ChevronRight',
         shortcut: 'Alt+→',
-        disabled: nextButton.disabled,
+        disabled: stepOff(nextButton),
         onSelect: () => navigateBy(1),
       },
       { separator: true },
@@ -7832,12 +9485,23 @@ export function createEditor({
         onSelect: pageDialog(async () => {
           const title = await promptText('Add bookmark', 'Bookmark name', `Page ${index + 1}`);
           if (title == null || destroyed) return;
+          let added = false;
           await mutate(
-            (doc) => addBookmark(doc, { title, pageIndex: index }),
+            (doc) => {
+              addBookmark(doc, { title, pageIndex: index });
+              added = true;
+            },
             'Bookmark added. Find it in the Outline tab.',
             'assemble',
           );
-          if (!destroyed && !editorRoot.classList.contains('hide-pages')) showSidebarTab('outline');
+          if (!added || destroyed || editorRoot.classList.contains('hide-pages')) return;
+          // The thumbnail whose menu added the bookmark goes with its panel; the Outline tab,
+          // there now that the PDF has a bookmark, takes the focus instead of the page body.
+          const fromThumbnail = thumbnails.contains(document.activeElement);
+          showSidebarTab('outline');
+          const tab = sidebarTabs.querySelector('[data-tab="outline"]');
+          tab.hidden = false;
+          if (fromThumbnail) tab.focus({ preventScroll: true });
         }),
       },
       { separator: true },
@@ -8063,6 +9727,7 @@ export function createEditor({
     return mutate(
       (doc) => {
         movePage(doc, from, to);
+        movedThumbnail = { from, to };
         pageIndex =
           from === current
             ? to
@@ -8074,19 +9739,46 @@ export function createEditor({
       },
       null,
       'assemble',
-    );
+    ).finally(() => (movedThumbnail = null));
   }
   /**
    * Sign with a certificate: choose a digital ID, then append a signature to the PDF as it is
    * now. A rectangle gives a visible signature on that page; none gives an invisible one.
    */
-  async function signWithCertificate({ rect = null, page = pageIndex, certify = false } = {}) {
+  /**
+   * The page's unsigned, visible signature field under `point` (PDF user space), or with no
+   * point its first one; null when there is none.
+   */
+  async function emptySignatureField(page, point = null) {
+    const { listSignatureFields } = await import('./core/digital-signature.js');
+    const fields = (await listSignatureFields(session.bytes)).filter(
+      (field) => !field.signed && !field.invisible && field.page === page,
+    );
+    if (!point) return fields[0] ?? null;
+    return (
+      fields.find(
+        ({ rect: [x0, y0, x1, y1] }) =>
+          point.x >= x0 && point.x <= x1 && point.y >= y0 && point.y <= y1,
+      ) ?? null
+    );
+  }
+  async function signWithCertificate({
+    rect = null,
+    page = pageIndex,
+    certify = false,
+    fieldName,
+  } = {}) {
     requireAccess('fill');
     if (protection)
       throw new Error(
         'Remove the password before signing with a certificate. Encrypting the file again would invalidate the signature.',
       );
     await finishDrafts();
+    // What signing would refuse is refused before a digital ID and the details are asked for.
+    if (certify && signatureReports.length)
+      throw new Error('A document can be certified only before anyone has signed it.');
+    if (signatureReports.some((report) => report.certification?.level === 1))
+      throw new Error('This document is certified and allows no changes, so it cannot be signed.');
     const chosen = await chooseDigitalId(digitalIds, dialogOptions);
     if (!chosen || destroyed) return;
     if (!digitalIds.includes(chosen)) digitalIds.unshift(chosen);
@@ -8100,6 +9792,7 @@ export function createEditor({
       const signed = await signPdf(session.bytes, chosen.identity, {
         page,
         rect,
+        fieldName,
         reason: details.reason,
         location: details.location,
         contactInfo: details.contactInfo,
@@ -8144,6 +9837,7 @@ export function createEditor({
     await mutate(
       (doc) => {
         deleteDocumentPages(doc, list);
+        if (list.includes(pageIndex)) pageOnViewRemoved = true;
         for (const index of list) if (index < pageIndex) pageIndex--;
         pageIndex = Math.min(pageIndex, doc.getPageCount() - 1);
       },
@@ -8157,13 +9851,17 @@ export function createEditor({
     const count = pdf.numPages;
     const rest = [...Array(count).keys()].filter((i) => !moving.includes(i));
     const order = [...rest.slice(0, to), ...moving, ...rest.slice(to)];
+    return reorderTo(order, moving.length);
+  }
+  /** Put the pages in `order`, having moved `moved` of them. */
+  function reorderTo(order, moved) {
     if (order.every((i, k) => i === k)) return;
     return mutate(
       (doc) => {
         reorderPages(doc, order);
         pageIndex = order.indexOf(pageIndex);
       },
-      moving.length === 1 ? 'Page moved.' : `${moving.length} pages moved.`,
+      moved === 1 ? 'Page moved.' : `${moved} pages moved.`,
       'assemble',
     );
   }
@@ -8176,13 +9874,22 @@ export function createEditor({
     if (destroyed) return;
     const bytes = await exportBytes(extracted, savedProtection);
     if (destroyed) return;
-    const label = formatPageRange(list);
-    download(bytes, exportName(list.length === 1 ? ` page ${list[0] + 1}` : ` pages ${label}`));
-    toast(
-      list.length === 1
-        ? `Page ${list[0] + 1} downloaded as a new PDF.`
-        : `Pages ${label} downloaded as a new PDF.`,
-    );
+    const { file, message } = extractedPages(list);
+    download(bytes, file);
+    toast(message);
+  }
+  /**
+   * The file name and message for downloaded pages: their numbers, or their count when the
+   * numbers of scattered pages would not fit a file name.
+   */
+  function extractedPages(indices) {
+    const label = formatPageRange(indices);
+    const suffix = indices.length === 1 ? ` page ${label}` : ` pages ${label}`;
+    const short = suffix.length <= 64;
+    return {
+      file: exportName(short ? suffix : ` ${indices.length} pages`),
+      message: `${short ? `${indices.length === 1 ? 'Page' : 'Pages'} ${label}` : `${indices.length} pages`} downloaded as a new PDF.`,
+    };
   }
   async function deletePageAt(index) {
     requireAccess('assemble');
@@ -8198,6 +9905,7 @@ export function createEditor({
     await mutate(
       (doc) => {
         deletePage(doc, index);
+        if (index === pageIndex) pageOnViewRemoved = true;
         if (index < pageIndex) pageIndex--;
       },
       null,
@@ -8238,7 +9946,8 @@ export function createEditor({
   /** Find words or patterns on every page and mark the chosen matches for redaction. */
   async function findRedactDialog() {
     requireAccess('edit');
-    const { REDACTION_PATTERNS, findTextRects, addRedactionMarks } = await loadRedaction();
+    const { REDACTION_PATTERNS, findTextRects, findAnnotationTextRects, addRedactionMarks } =
+      await loadRedaction();
     const query = el('input', { class: 'input', autocomplete: 'off', maxlength: 200 });
     const whole = el('input', { type: 'checkbox', id: 'redact-whole' });
     const patternBoxes = Object.entries(REDACTION_PATTERNS).map(([key, pattern]) => ({
@@ -8250,6 +9959,9 @@ export function createEditor({
     const status = el('p', { class: 'muted', role: 'status' });
     let found = [];
     const search = safe(async () => {
+      // Enter submits the form even while the Search button is disabled; a second search
+      // would add its matches to the first one's list.
+      if (searchButton.disabled) return;
       const text = query.value.trim();
       const patterns = patternBoxes.filter((entry) => entry.box.checked);
       if (!text && !patterns.length) throw new Error('Enter text or choose a pattern to find.');
@@ -8267,12 +9979,21 @@ export function createEditor({
             ...patterns.map((entry) => REDACTION_PATTERNS[entry.key]),
           ];
           const report = {};
+          // Text found by both the typed words and a pattern (or two patterns) is listed once.
+          const seen = new Set();
+          // Every search of the page reads its glyphs once.
+          const cache = new Map();
           for (const q of queries)
-            for (const match of await findTextRects(doc, page, q, {
-              wholeWord: whole.checked,
-              report,
-            }))
+            for (const match of [
+              ...(await findTextRects(doc, page, q, { wholeWord: whole.checked, report, cache })),
+              // What was typed into form fields and comments is not in the page's own text.
+              ...findAnnotationTextRects(doc, page, q, { wholeWord: whole.checked }),
+            ]) {
+              const key = JSON.stringify(match.rects);
+              if (seen.has(key)) continue;
+              seen.add(key);
               found.push({ page, ...match });
+            }
           if (report.unsearchable) unsearchable.push(page);
         }
         status.textContent = [
@@ -8372,13 +10093,21 @@ export function createEditor({
       id: 'redact-repeat',
       checked: redactionStyle.repeat,
     });
-    const save = () => {
+    const save = safe(async () => {
+      // Applied marks draw overlay text in Helvetica; other characters would be left out.
+      const missing = (await loadRedaction()).overlayTextUnsupported(overlay.value);
+      if (missing.length) {
+        overlay.focus();
+        throw new Error(
+          `Overlay text cannot show ${missing.slice(0, 5).join(' ')}. Use Latin letters, digits, and punctuation.`,
+        );
+      }
       redactionStyle.fill = fill.value;
       redactionStyle.overlayText = overlay.value;
       redactionStyle.repeat = repeat.checked;
       d.close();
       toast('New redaction marks use these settings.');
-    };
+    });
     const form = el(
       'form',
       { class: 'stack' },
@@ -8413,13 +10142,11 @@ export function createEditor({
           for (const index of indices) {
             const page = doc.getPage(index);
             // The whole page, including what its crop box hides but the file still holds.
+            // A box may list its corners either way round ([612 792 0 0]).
             const boxes = [page.getMediaBox(), page.getCropBox()];
-            const area = [
-              Math.min(...boxes.map((box) => box.x)),
-              Math.min(...boxes.map((box) => box.y)),
-              Math.max(...boxes.map((box) => box.x + box.width)),
-              Math.max(...boxes.map((box) => box.y + box.height)),
-            ];
+            const xs = boxes.flatMap((box) => [box.x, box.x + box.width]),
+              ys = boxes.flatMap((box) => [box.y, box.y + box.height]);
+            const area = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
             addRedactionMarks(doc, index, [area], redactionStyle);
           }
         },
@@ -8455,14 +10182,20 @@ export function createEditor({
         null,
       );
       if (!committed || !report || destroyed) return;
+      const count = (n, word) => n && `${n} ${word}${n === 1 ? '' : 's'}`;
       const removed = [
-        report.text && `${report.text} characters`,
-        report.images.redacted + report.images.removed &&
-          `${report.images.redacted + report.images.removed} ${report.images.redacted + report.images.removed === 1 ? 'image' : 'images'}`,
-        report.paths && `${report.paths} drawings`,
-        report.annotations && `${report.annotations} annotations`,
+        count(report.text, 'character'),
+        count(report.images.removed, 'image'),
+        count(report.paths, 'drawing'),
+        count(report.annotations, 'annotation'),
       ].filter(Boolean);
-      const summary = `Redactions applied${removed.length ? `: removed ${removed.join(', ')}` : ''}. Save or download to keep the redacted file.`;
+      // A picture under part of a mark keeps the rest: it was not removed.
+      const done = [
+        removed.length && `removed ${removed.join(', ')}`,
+        report.images.redacted &&
+          `erased the marked part of ${count(report.images.redacted, 'image')}`,
+      ].filter(Boolean);
+      const summary = `Redactions applied${done.length ? `: ${done.join('; ')}` : ''}. Save or download to keep the redacted file.`;
       const warnings = [...new Set([...report.warnings, ...(sanitized?.warnings || [])])];
       if (!warnings.length) return toast(summary);
       // What could not be handled as usual must not pass by in a brief message: someone could
@@ -8495,7 +10228,8 @@ export function createEditor({
           el(
             'span',
             {},
-            'Also remove hidden information (metadata, scripts, attachments, hidden text and layers)',
+            // Everything it takes, links and recognized text above all, which readers miss.
+            'Also remove hidden information (metadata, scripts, attachments, links to websites and files, hidden text including recognized OCR text, and hidden layers)',
           ),
           sanitize,
         ),
@@ -8511,9 +10245,9 @@ export function createEditor({
   /** Remove hidden information, choosing which kinds. */
   async function sanitizeDialog() {
     requireAccess('edit');
-    const { sanitizeDocument, SANITIZE_DEFAULTS } = await loadSanitize();
+    const { sanitizeDocument, sanitizedCount, SANITIZE_DEFAULTS } = await loadSanitize();
     const LABELS = {
-      metadata: 'Document metadata (author, title, XMP)',
+      metadata: 'Metadata (author, title, XMP, and the camera, time, and location in photos)',
       privateData: 'Private data of other applications',
       javascript: 'Scripts',
       actions: 'Links and actions that open other files or sites',
@@ -8539,11 +10273,35 @@ export function createEditor({
       }),
     }));
     const apply = safe(async () => {
+      if (!boxes.some((entry) => entry.box.checked))
+        throw new Error('Choose at least one kind of information to remove.');
       const options = Object.fromEntries(boxes.map((entry) => [entry.key, entry.box.checked]));
-      await mutateDialog(
+      let report = null;
+      const committed = await mutateDialog(
         d,
-        (doc) => sanitizeDocument(doc, options),
-        'Hidden information removed. Save or download to keep the cleaned file.',
+        async (doc) => {
+          report = await sanitizeDocument(doc, options);
+          // Nothing found leaves the file as it was: no undo step, no unsaved changes.
+          if (!sanitizedCount(report)) return false;
+        },
+        null,
+      );
+      if (!report || destroyed || (!committed && sanitizedCount(report))) return;
+      const summary = committed
+        ? 'Hidden information removed. Save or download to keep the cleaned file.'
+        : 'No hidden information of the chosen kinds was found.';
+      if (!report.warnings.length) return toast(summary);
+      // Content that could not be examined may still hide what was asked to go.
+      const notice = modal(
+        'Check the cleaned PDF',
+        el(
+          'div',
+          { class: 'stack' },
+          el('p', {}, summary),
+          el('p', {}, 'Not everything could be examined. Check these before you share the file:'),
+          el('ul', {}, ...[...new Set(report.warnings)].map((warning) => el('li', {}, warning))),
+        ),
+        [button('OK', null, () => notice.close(), 'btn primary')],
       );
     });
     const d = modal(
@@ -8570,7 +10328,11 @@ export function createEditor({
    */
   function combineDialog() {
     const entries = [];
-    const includeCurrent = el('input', { type: 'checkbox', id: 'combine-current', checked: true });
+    const includeCurrent = el('input', {
+      type: 'checkbox',
+      id: 'combine-current',
+      checked: !untouchedBlank(),
+    });
     const list = el('ol', { class: 'combine-list', 'aria-label': 'Files to combine' });
     const empty = el('p', { class: 'muted' }, 'Add PDFs or pictures to combine them.');
     // Rows are drawn again after each change; `focus` names the row and button ([up, down,
@@ -8771,7 +10533,7 @@ export function createEditor({
       class: 'input',
       placeholder: 'e.g. 1-3, 5',
       'aria-label': 'Pages of the other PDF',
-      inputmode: 'numeric',
+      // No number pad: a phone's has no "-" or "," for ranges and lists.
       autocomplete: 'off',
     });
     const choice = (group, value, label, checked) =>
@@ -8867,6 +10629,7 @@ export function createEditor({
       type: 'number',
       class: 'input',
       id: 'go-to-page',
+      inputmode: 'numeric',
       min: 1,
       max: pdf.numPages,
       value: pageIndex + 1,
@@ -8896,13 +10659,17 @@ export function createEditor({
     input.select();
   }
   /** A radio list of page choices shared by the print and extract dialogs. */
-  function pageChoices(group, count, { all = group === 'print-pages' } = {}) {
+  function pageChoices(
+    group,
+    count,
+    { all = group === 'print-pages', start = all ? 'all' : 'current' } = {},
+  ) {
     const rangeInput = el('input', {
       type: 'text',
       class: 'input',
       placeholder: 'e.g. 1-3, 5',
       'aria-label': 'Page range',
-      inputmode: 'numeric',
+      // No number pad: a phone's has no "-" or "," for ranges and lists.
       autocomplete: 'off',
     });
     const choice = (value, label, checked) =>
@@ -8919,8 +10686,15 @@ export function createEditor({
     const list = el(
       'div',
       { class: 'choice-list', role: 'radiogroup', 'aria-label': 'Pages to include' },
-      all && choice('all', `All pages (${count})`, true),
-      choice('current', `Current page (${pageIndex + 1})`, !all),
+      all && choice('all', `All pages (${count})`, start === 'all'),
+      // A labelled page is named by its label first, as the page caption names it.
+      choice(
+        'current',
+        pageLabel(pageIndex)
+          ? `Current page ${pageLabel(pageIndex)} (${pageIndex + 1})`
+          : `Current page (${pageIndex + 1})`,
+        start === 'current',
+      ),
       el('div', { class: 'choice-with-input' }, rangeChoice, rangeInput),
     );
     return {
@@ -8965,6 +10739,7 @@ export function createEditor({
       maxlength: 200,
       autocomplete: 'off',
       required: true,
+      oninput: () => text.removeAttribute('aria-invalid'),
     });
     const layout = selectInput(
       'watermark-layout',
@@ -8980,10 +10755,19 @@ export function createEditor({
       'medium',
     );
     const colorPick = el('input', { type: 'color', value: '#000000' });
-    const opacity = el('input', { type: 'range', min: 5, max: 100, step: 5, value: 25 });
+    // Said as a percentage, as it is shown: a bare "25" meant nothing to a screen reader.
+    const opacity = el('input', {
+      type: 'range',
+      min: 5,
+      max: 100,
+      step: 5,
+      value: 25,
+      'aria-valuetext': '25%',
+    });
     const opacityValue = el('output', { for: 'watermark-opacity' }, '25%');
     opacity.oninput = () => {
       opacityValue.textContent = `${opacity.value}%`;
+      opacity.setAttribute('aria-valuetext', opacityValue.textContent);
     };
     const choices = pageChoices('watermark-pages', pdf.numPages, { all: true });
     const form = el(
@@ -9004,6 +10788,8 @@ export function createEditor({
     const apply = safe(async () => {
       if (!text.value.trim()) {
         toast('Enter the watermark text.', { error: true });
+        // Marked as refused, for screen readers too, until it is typed in.
+        text.setAttribute('aria-invalid', 'true');
         text.focus();
         return;
       }
@@ -9109,9 +10895,10 @@ export function createEditor({
         { class: 'muted' },
         'Write into any of the six places. {page}, {pages}, {date}, {title}, {file}, and {bates} are filled in for each page.',
       ),
+      // Three across, as the places sit on the page: left, center, and right.
       el(
         'div',
-        { class: 'field-grid' },
+        { class: 'field-grid header-slots' },
         ...HEADER_SLOTS.map((slot) => labeled(`header-${slot}`, labels[slot], inputs[slot])),
       ),
       el('div', { class: 'field-grid' }, labeled('header-size', 'Size (pt)', size)),
@@ -9122,6 +10909,7 @@ export function createEditor({
     const apply = safe(async () => {
       const indices = choices.indices();
       const slots = Object.fromEntries(HEADER_SLOTS.map((slot) => [slot, inputs[slot].value]));
+      const numbered = Object.values(slots).some((text) => /\{bates\}/i.test(text));
       await mutateDialog(
         d,
         (doc) =>
@@ -9130,7 +10918,7 @@ export function createEditor({
             size: size.value,
             title: details.title || '',
             file: name.replace(/\.pdf$/i, ''),
-            bates: Object.values(slots).some((text) => /\{bates\}/i.test(text))
+            bates: numbered
               ? {
                   prefix: batesFields.prefix.value,
                   suffix: batesFields.suffix.value,
@@ -9140,7 +10928,7 @@ export function createEditor({
                 }
               : null,
           }),
-        `Header and footer added to ${pagesPhrase(indices)}.`,
+        `${bates && numbered ? 'Bates numbers' : 'Header and footer'} added to ${pagesPhrase(indices)}.`,
       );
     });
     form.onsubmit = (e) => {
@@ -9149,8 +10937,11 @@ export function createEditor({
     };
     const d = modal(bates ? 'Bates numbering' : 'Header and footer', form, [
       button('Cancel', null, () => d.close()),
-      button('Add header and footer', 'PanelTopBottomDashed', apply, 'btn primary'),
+      bates
+        ? button('Add Bates numbers', 'Hash', apply, 'btn primary')
+        : button('Add header and footer', 'PanelTopBottomDashed', apply, 'btn primary'),
     ]);
+    d.classList.add('header-footer-dialog');
     (bates ? batesFields.prefix : inputs.topLeft).focus();
   }
   /** Number the chosen pages in a corner or centered at the top or bottom. */
@@ -9259,17 +11050,39 @@ export function createEditor({
       button('Print', 'Printer', print, 'btn primary'),
     ]);
   }
+  /**
+   * The layers to print: the PDF's print settings, less the layers switched off in the Layers
+   * panel, which print only when visible as other PDF apps do. A layer switched on there still
+   * stays off paper when the PDF says it never prints.
+   */
+  function printLayers() {
+    if (!layerChoices.size) return undefined;
+    return pdf.getOptionalContentConfig({ intent: 'print' }).then((config) => {
+      for (const [id, visible] of layerChoices) {
+        const group = config.getGroup(id);
+        if (group && (!visible || group.usage?.print?.printState !== 'OFF'))
+          config.setVisibility(id, visible);
+      }
+      return config;
+    });
+  }
   async function runPrint(indices) {
     requireAccess('print');
     if (busy || destroyed) return;
-    busy = true;
+    // The Print button is disabled while the pages are prepared, which drops its focus; it
+    // takes the focus back afterwards, as Undo does, unless the focus has moved on.
+    const opener = document.activeElement;
+    busy = readingOnly = true;
     updateStatus();
     const controller = new AbortController();
     let handing = false;
     const progress = el('p', { class: 'muted', role: 'status' }, 'Preparing pages…');
-    const d = modal('Printing', el('div', { class: 'stack' }, progress), [
-      button('Cancel', null, () => controller.abort()),
-    ]);
+    const d = modal(
+      'Printing',
+      el('div', { class: 'stack' }, progress),
+      [button('Cancel', null, () => controller.abort())],
+      dialogOptions,
+    );
     // Escape and the close button cancel too; the dialog also closes on its own right before
     // the browser's print dialog takes over.
     d.addEventListener('close', () => {
@@ -9278,6 +11091,7 @@ export function createEditor({
     try {
       await printPages(pdf, indices, {
         maxDpi: access().printHighQuality ? Infinity : 150,
+        layers: printLayers(),
         signal: controller.signal,
         onProgress: (done, total) => {
           if (done < total) {
@@ -9292,8 +11106,15 @@ export function createEditor({
       if (!['AbortError', 'RenderingCancelledException'].includes(error?.name)) throw error;
     } finally {
       if (d.open) d.close();
-      busy = false;
+      busy = readingOnly = false;
       updateStatus();
+      if (
+        opener?.isConnected &&
+        opener !== document.body &&
+        !opener.disabled &&
+        (!document.activeElement || document.activeElement === document.body)
+      )
+        opener.focus({ preventScroll: true });
     }
   }
   /** Save one page as a PNG picture at 144 dpi, with its annotations. */
@@ -9508,7 +11329,7 @@ export function createEditor({
       'images-dpi',
       [
         ['72', '72 dpi (screen)'],
-        ['144', '144 dpi (sharp on screens)'],
+        ['144', '144 dpi (sharp)'],
         ['300', '300 dpi (print)'],
       ],
       '144',
@@ -9524,7 +11345,7 @@ export function createEditor({
       ),
       el(
         'div',
-        { class: 'field-grid' },
+        { class: 'field-grid image-export-fields' },
         labeled('images-format', 'Format', format),
         labeled('images-dpi', 'Resolution', dpi),
       ),
@@ -9557,13 +11378,16 @@ export function createEditor({
     // Overlapping ranges describe the same picture. Render each page once, retaining
     // the requested order and avoiding duplicate filenames inside the archive.
     indices = [...new Set(indices)];
-    busy = true;
+    busy = readingOnly = true;
     updateStatus();
     const controller = new AbortController();
     const progress = el('p', { class: 'muted', role: 'status' }, 'Preparing pages…');
-    const d = modal('Downloading pages as images', el('div', { class: 'stack' }, progress), [
-      button('Cancel', null, () => controller.abort()),
-    ]);
+    const d = modal(
+      'Downloading pages as images',
+      el('div', { class: 'stack' }, progress),
+      [button('Cancel', null, () => controller.abort())],
+      dialogOptions,
+    );
     // Escape and the close button cancel too; the dialog closes on its own when done.
     let done = false;
     d.addEventListener('close', () => {
@@ -9574,17 +11398,34 @@ export function createEditor({
       base = safeName(name).replace(/\.pdf$/i, '');
     try {
       const files = [];
-      let picture;
+      let picture,
+        total = 0;
       for (const [k, index] of indices.entries()) {
         controller.signal.throwIfAborted();
         progress.textContent = `Rendering page ${k + 1} of ${indices.length}…`;
-        const blob = await pageImage(thisPdf, index, { dpi, type, signal: controller.signal });
+        // Layers turned off in the Layers panel are left out, as they are on screen.
+        const blob = await pageImage(thisPdf, index, {
+          dpi,
+          type,
+          signal: controller.signal,
+          layers: documentLayers || undefined,
+        });
         if (destroyed) return;
         // Limit the base before adding the page number so long names cannot collide in a ZIP.
         const fileName = `${base} page ${index + 1}.${extension}`;
         // A single image can download directly; only a ZIP needs a copy of its bytes.
         if (indices.length === 1) picture = { name: fileName, blob };
-        else files.push({ name: fileName, bytes: new Uint8Array(await blob.arrayBuffer()) });
+        else {
+          // The ZIP is held in memory until it downloads. Many large pictures (a long scan at
+          // 300 dpi) stop here, with a way out, rather than once every page has been drawn, or
+          // by running the tab out of memory.
+          total += blob.size;
+          if (total > MAX_SPLIT_BYTES)
+            throw new Error(
+              'These pictures would add up to more than 1 GB. Choose fewer pages, a lower resolution, or JPEG.',
+            );
+          files.push({ name: fileName, bytes: new Uint8Array(await blob.arrayBuffer()) });
+        }
       }
       controller.signal.throwIfAborted();
       done = true;
@@ -9601,21 +11442,33 @@ export function createEditor({
     } finally {
       done = true;
       if (d.open) d.close();
-      busy = false;
+      busy = readingOnly = false;
       updateStatus();
     }
   }
   /* ---------- Comments drawn as annotations ---------- */
-  /** Ask for a comment's text; resolves to it, or null when cancelled. */
-  function commentTextDialog(title, value = '') {
+  /**
+   * Ask for a comment's text and add the comment with `add(doc, text)`; resolves when the
+   * dialog closes. Words that cannot be added (a script the text font lacks) stay in the
+   * dialog to be changed, rather than being lost with it.
+   */
+  function commentTextDialog(title, add) {
     return new Promise((resolve) => {
-      let result = null;
-      const area = el('textarea', { class: 'input', rows: 4, maxlength: 20000 });
-      area.value = value;
-      const done = () => {
-        result = area.value;
-        d.close();
-      };
+      const area = el('textarea', { class: 'input', dir: 'auto', rows: 4, maxlength: 20000 });
+      const done = safe(async () => {
+        // An empty box would be a frame with nothing to read, left on the page.
+        if (!area.value.trim()) {
+          toast(`Write something in the ${title.toLowerCase()}.`, { error: true });
+          area.focus();
+          return;
+        }
+        try {
+          await mutateDialog(d, (doc) => add(doc, area.value), null, 'annotate');
+        } finally {
+          // The text field, disabled while the comment was added, takes the keyboard back.
+          if (d.open && !destroyed) area.focus();
+        }
+      });
       area.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
           e.preventDefault();
@@ -9628,7 +11481,7 @@ export function createEditor({
         [button('Cancel', null, () => d.close()), button('Add', null, done, 'btn primary')],
         dialogOptions,
       );
-      d.addEventListener('close', () => resolve(result), { once: true });
+      d.addEventListener('close', () => resolve(), { once: true });
       area.focus();
     });
   }
@@ -9691,17 +11544,19 @@ export function createEditor({
     const fontSize = 9 / viewport.userUnit;
     const labelWidth = label.length * fontSize * 0.6 + 8 / viewport.userUnit,
       labelHeight = fontSize * 1.6;
-    // The label sits centered just above the middle, as the page reads, turned or not.
+    // The label sits centered just above the middle, as the page reads, turned or not; below
+    // it by the top edge of the page, and moved in from the sides, so it stays on the page.
     const [cx, cy] = viewport.convertToViewportPoint(center.x, center.y);
     const unit = screenUnit();
-    const labelRect = readerRect(
-      { x: cx - (labelWidth / 2) * unit, y: cy - (2 + labelHeight) * unit },
+    const above = cy - (2 + labelHeight) * unit;
+    const labelRect = readerRectOnPage(
+      { x: cx - (labelWidth / 2) * unit, y: above >= 0 ? above : cy + 2 * unit },
       labelWidth,
       labelHeight,
     );
     await mutate(
       async (doc) => {
-        addShapeAnnotation(doc, page, {
+        const shape = addShapeAnnotation(doc, page, {
           kind: kind === 'area' ? 'polygon' : kind === 'distance' ? 'line' : 'polyline',
           points,
           color: toolColors.comment,
@@ -9709,7 +11564,7 @@ export function createEditor({
           author,
           text: label,
         });
-        await addTextBox(doc, page, {
+        const caption = await addTextBox(doc, page, {
           rect: labelRect,
           text: label,
           fontSize,
@@ -9719,6 +11574,8 @@ export function createEditor({
           align: 'center',
           author,
         });
+        // The label is part of the measurement: listed with it, and moved or deleted with it.
+        groupAnnotation(doc, page, caption, shape);
       },
       `Measured: ${label}.`,
       'annotate',
@@ -9729,7 +11586,8 @@ export function createEditor({
   async function placeComment(g, end) {
     const author = getUser()?.username || '';
     const hex = g.hex;
-    const width = Math.max(0.5, g.width);
+    // At least half a point, in the page's own units, which may be larger than points.
+    const width = Math.max(0.5 / viewport.userUnit, g.width);
     const moved = Math.hypot(end.x - g.start.x, end.y - g.start.y) >= 4;
     // A drag along a line holds no box: a text box then takes its clicked size, and a box
     // shape is not drawn, as for a click, instead of hiding its words or failing.
@@ -9772,14 +11630,18 @@ export function createEditor({
     if (g.type === 'textbox') {
       const rect = boxed
         ? normalizeRect(pdfPoint(g.start), pdfPoint(end))
-        : readerRect(g.start, 180 * pt, 50 * pt);
-      const text = await commentTextDialog('Text box');
-      if (text == null || destroyed) return;
-      return mutate(
-        (doc) =>
-          addTextBox(doc, g.page, { rect, text, fontSize, borderColor: hex, borderWidth, author }),
-        null,
-        'annotate',
+        : readerRectOnPage(g.start, 180 * pt, 50 * pt);
+      return commentTextDialog('Text box', (doc, text) =>
+        addTextBox(doc, g.page, {
+          rect,
+          text,
+          fontSize,
+          borderColor: hex,
+          borderWidth,
+          author,
+          // Taller, as the words need, so none are hidden below the box.
+          fit: true,
+        }),
       );
     }
     if (g.type === 'callout') {
@@ -9788,29 +11650,35 @@ export function createEditor({
       // The box grows from the dragged-to corner away from its point, which it must not cover:
       // leftwards when dragged to the left, upwards when dragged straight up.
       const unit = screenUnit() * pt;
-      const rect = readerRect(
-        {
-          x: corner.x < g.start.x ? corner.x - 180 * unit : corner.x,
-          y: corner.x === g.start.x && corner.y < g.start.y ? corner.y - 50 * unit : corner.y,
-        },
-        180 * pt,
-        50 * pt,
-      );
-      const text = await commentTextDialog('Callout');
-      if (text == null || destroyed) return;
-      return mutate(
-        (doc) =>
-          addCallout(doc, g.page, {
-            rect,
-            anchor,
-            text,
-            fontSize,
-            borderColor: hex,
-            borderWidth,
-            author,
-          }),
-        null,
-        'annotate',
+      const [w, h] = [180 * unit, 50 * unit];
+      const x = corner.x < g.start.x ? corner.x - w : corner.x;
+      const y = corner.x === g.start.x && corner.y < g.start.y ? corner.y - h : corner.y;
+      // Moved onto the page, as long as it does not cover the point; a click by the right
+      // edge may put the box on the point's left instead.
+      const onPage = [x, ...(moved ? [] : [g.start.x - 60 - w])]
+        .map((left) => ({
+          x: Math.max(0, Math.min(left, viewport.width - w)),
+          y: Math.max(0, Math.min(y, viewport.height - h)),
+        }))
+        .find(
+          (box) =>
+            g.start.x < box.x ||
+            g.start.x > box.x + w ||
+            g.start.y < box.y ||
+            g.start.y > box.y + h,
+        );
+      const rect = readerRect(onPage ?? { x, y }, 180 * pt, 50 * pt);
+      return commentTextDialog('Callout', (doc, text) =>
+        addCallout(doc, g.page, {
+          rect,
+          anchor,
+          text,
+          fontSize,
+          borderColor: hex,
+          borderWidth,
+          author,
+          fit: true,
+        }),
       );
     }
   }
@@ -9854,6 +11722,7 @@ export function createEditor({
     );
     const replyText = el('textarea', {
       class: 'input',
+      dir: 'auto',
       rows: 2,
       placeholder: 'Write a reply',
       'aria-label': 'Reply text',
@@ -9861,11 +11730,17 @@ export function createEditor({
     const reply = safe(async () => {
       const text = replyText.value.trim();
       if (!text) return;
-      await run(
-        (doc, id) => addReply(doc, pageIndex, id, { text, author: author() }),
-        'Reply added.',
-        'Reply text',
-      );
+      // A panel drawn again while the reply is added does not carry it over as a draft.
+      replyText.dataset.sent = replyText.value;
+      try {
+        await run(
+          (doc, id) => addReply(doc, pageIndex, id, { text, author: author() }),
+          'Reply added.',
+          'Reply text',
+        );
+      } finally {
+        delete replyText.dataset.sent;
+      }
     });
     // In a note's panel Ctrl+Enter saves the note; in the reply box it sends the reply.
     replyText.addEventListener('keydown', (e) => {
@@ -9876,6 +11751,14 @@ export function createEditor({
     });
     const when = (date) =>
       date ? date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
+    const replySnippet = (item) => {
+      const words = [
+        ...String(item.contents || '')
+          .trim()
+          .replace(/\s+/g, ' '),
+      ];
+      return words.length ? `: ${words.slice(0, 40).join('')}${words.length > 40 ? '…' : ''}` : '';
+    };
     // Replies to a reply sit beneath it, as in the thread they belong to.
     const replyItems = (items) =>
       items.map((item) =>
@@ -9883,11 +11766,33 @@ export function createEditor({
           'li',
           {},
           el(
-            'span',
-            { class: 'reply-meta muted' },
-            [item.author, when(item.modified)].filter(Boolean).join(' · '),
+            'div',
+            { class: 'reply-head' },
+            el(
+              'span',
+              { class: 'reply-meta muted' },
+              [item.author, when(item.modified)].filter(Boolean).join(' · '),
+            ),
+            // A reply sent by mistake, or no longer wanted, can be taken back as in other
+            // PDF editors; replies to it go with it. Named with its first words too: one
+            // reviewer's replies all read "Delete reply from Grace" to a screen reader.
+            iconButton(
+              `Delete reply${item.author ? ` from ${item.author}` : ''}${replySnippet(item)}`,
+              'Trash2',
+              safe(() =>
+                run(
+                  (doc) => deleteAnnotation(doc, pageIndex, item.id),
+                  'Reply deleted.',
+                  'Reply text',
+                ),
+              ),
+              {
+                class: 'icon-btn reply-delete',
+                disabled: !access().annotate || item.locked || item.readOnly,
+              },
+            ),
           ),
-          el('span', {}, item.contents || ''),
+          el('span', { class: 'reply-text', dir: 'auto' }, item.contents || ''),
           item.replies?.length > 0 &&
             el('ul', { class: 'annotation-replies' }, ...replyItems(item.replies)),
         ),
@@ -9904,25 +11809,52 @@ export function createEditor({
   }
   /** The selected comment's text, look, replies, and review status in the properties panel. */
   function showAnnotationProperties(entry) {
+    annotationTextDraft = null;
     if (!entry) return properties.clear('annotation');
     // A stamp keeps its own art and a read-only comment takes no change: offer only what applies.
     const editable = entry.editable && !entry.locked && !entry.readOnly && access().annotate;
     const accepts = (key) => editable && annotationAccepts(entry.subtype, key);
+    // Leaving the Comment field for another control saves it, and the click that left it
+    // would otherwise find the editor busy with that save and be dropped: it waits instead.
+    const afterText = (action) =>
+      safe(async () => {
+        await saveText();
+        if (!destroyed) await action();
+      })();
     const apply = (changes, message = null) =>
-      safe(() =>
+      afterText(() =>
         mutate((doc) => editAnnotation(doc, pageIndex, entry.id, changes), message, 'annotate', {
           retainScale: true,
         }),
-      )();
+      );
     const text = el('textarea', {
       class: 'input',
+      dir: 'auto',
       rows: 3,
       maxlength: 20000,
       'aria-label': entry.subtype === 'FreeText' ? 'Text' : 'Comment',
       readOnly: !!entry.lockedContents || !!entry.readOnly || !access().annotate,
     });
     text.value = entry.contents || '';
-    text.addEventListener('change', () => apply({ contents: text.value }));
+    // Saved once, from whichever comes first: the field's change or a save of the PDF.
+    let savedText = text.value,
+      savingText = null;
+    const saveText = () => {
+      if (text.readOnly || !text.isConnected || text.value === savedText) return savingText;
+      const previous = savedText,
+        value = (savedText = text.value);
+      return (savingText = mutate(
+        (doc) => editAnnotation(doc, pageIndex, entry.id, { contents: value }),
+        null,
+        'annotate',
+        { retainScale: true },
+      ).catch((error) => {
+        savedText = previous;
+        throw error;
+      }));
+    };
+    annotationTextDraft = saveText;
+    text.addEventListener('change', () => safe(saveText)());
     const color = el('input', {
       type: 'color',
       value: entry.color || '#e5322d',
@@ -9945,20 +11877,21 @@ export function createEditor({
       disabled: !accepts('fill'),
       onchange: () => apply({ fill: noFill.checked ? null : fill.value }),
     });
+    // Widths and sizes in points, which a page with a UserUnit makes larger than its units.
+    const pagePt = viewport.userUnit;
+    const points = (entry.width ?? 1) * pagePt;
     const width = el(
       'select',
       {
         'aria-label': 'Line width',
         disabled: !accepts('width'),
-        onchange: () => apply({ width: Number(width.value) }),
+        onchange: () => apply({ width: Number(width.value) / pagePt }),
       },
       // A width from another editor is listed too, so the field shows the width it has.
-      ...[0.5, 1, 2, 3, 4, 6, 8, Math.round((entry.width ?? 1) * 100) / 100]
+      ...[0.5, 1, 2, 3, 4, 6, 8, Math.round(points * 100) / 100]
         .filter((n, i, all) => all.findIndex((m) => Math.abs(m - n) < 0.01) === i)
         .sort((a, b) => a - b)
-        .map((n) =>
-          el('option', { value: n, selected: Math.abs((entry.width ?? 1) - n) < 0.01 }, `${n} pt`),
-        ),
+        .map((n) => el('option', { value: n, selected: Math.abs(points - n) < 0.01 }, `${n} pt`)),
     );
     const opacity = el('input', {
       type: 'range',
@@ -9967,51 +11900,227 @@ export function createEditor({
       step: 5,
       value: Math.round((entry.opacity ?? 1) * 100),
       'aria-label': 'Opacity',
+      // Said as a percentage: a bare "100" meant nothing to a screen reader.
+      'aria-valuetext': `${Math.round((entry.opacity ?? 1) * 100)}%`,
+      oninput: (e) => e.target.setAttribute('aria-valuetext', `${e.target.value}%`),
       disabled: !accepts('opacity'),
-      onchange: () => apply({ opacity: Number(opacity.value) / 100 }),
+      // Held arrow keys step on until they are let go; a click or drag ends at once.
+      onchange: () => !opacityHeld && restOpacity(),
+      onkeydown: (e) => {
+        if (!e.key.startsWith('Arrow') && !['Home', 'End', 'PageUp', 'PageDown'].includes(e.key))
+          return;
+        opacityHeld = true;
+        clearTimeout(opacityTimer);
+      },
+      onkeyup: () => {
+        if (!opacityHeld) return;
+        opacityHeld = false;
+        restOpacity();
+      },
+      // Saved once the keys rest, not on leaving: a save started by a press on Download
+      // would turn Download off before its click, and a save takes the opacity along anyway.
+      onblur: () => {
+        if (!opacityHeld) return;
+        opacityHeld = false;
+        restOpacity();
+      },
     });
+    // Each arrow key press steps the opacity. Saved press by press, the panel was drawn again
+    // while the next was pressed, and that press was lost: six presses made one step. The
+    // steps are saved as one change once the keys rest, as a comment's nudges are.
+    let opacityHeld = false,
+      opacityTimer = 0,
+      savedOpacity = Math.round((entry.opacity ?? 1) * 100);
+    const saveOpacity = () => {
+      clearTimeout(opacityTimer);
+      opacityTimer = 0;
+      const value = Number(opacity.value);
+      if (opacity.disabled || !opacity.isConnected || value === savedOpacity) return;
+      // Another edit being applied would turn this one away: it waits for that one.
+      if (busy) return void restOpacity();
+      savedOpacity = value;
+      return apply({ opacity: value / 100 });
+    };
+    const restOpacity = () => {
+      clearTimeout(opacityTimer);
+      opacityTimer = setTimeout(saveOpacity, 250);
+    };
+    // A save or download meanwhile takes the opacity along, as it does the typed comment.
+    annotationTextDraft = async () => {
+      await saveText();
+      await saveOpacity();
+    };
     const fontSize =
       entry.subtype === 'FreeText' &&
       el('input', {
         type: 'number',
-        // The sizes a text box takes, 1 to 288 points in the page's own units; the field
-        // reports any other value itself.
-        min: 1 / viewport.userUnit,
-        max: 288 / viewport.userUnit,
+        // The sizes a text box takes, 1 to 288 points; the field reports any other value itself.
+        min: 1,
+        max: 288,
         step: 'any',
         required: true,
-        value: entry.fontSize || 12,
+        value: Number(((entry.fontSize || 12 / pagePt) * pagePt).toPrecision(12)),
         'aria-label': 'Font size',
         disabled: !accepts('fontSize'),
         onchange: () => {
-          if (fontSize.reportValidity()) apply({ fontSize: Number(fontSize.value) });
+          if (fontSize.reportValidity()) apply({ fontSize: Number(fontSize.value) / pagePt });
         },
       });
+    // The size as the page shows it, in points: the keyboard's way to resize a comment (or a
+    // callout's text box), as dragging a corner does. The top left corner stays where it is.
+    const sizing = editable && resizeBox(entry);
+    const shownBox = (box) => {
+      const [x1, y1] = viewport.convertToViewportPoint(box.x, box.y),
+        [x2, y2] = viewport.convertToViewportPoint(box.x + box.width, box.y + box.height);
+      const unit = screenUnit() / pagePt;
+      return {
+        x: Math.min(x1, x2),
+        y: Math.min(y1, y2),
+        size: [Math.abs(x2 - x1) / unit, Math.abs(y2 - y1) / unit],
+      };
+    };
+    const sizeFields = sizing
+      ? [0, 1].map((axis) =>
+          el('input', {
+            type: 'number',
+            min: 1,
+            max: 14400,
+            step: 'any',
+            required: true,
+            value: Number(shownBox(sizing.box).size[axis].toFixed(2)),
+            'aria-label': `${entry.kind} ${axis ? 'height' : 'width'} in points`,
+            onchange: (e) => {
+              if (!e.target.reportValidity()) return;
+              const shown = shownBox(sizing.box);
+              // As a dragged corner stops at the page's edge, the size stops where the comment
+              // would leave the page, as it is shown (turned or not); one already past the edge
+              // may keep its size.
+              const room =
+                ((axis ? viewport.height - shown.y : viewport.width - shown.x) * pagePt) /
+                screenUnit();
+              const limit = Math.max(1, room, shown.size[axis]);
+              if (Number(e.target.value) > limit) e.target.value = Number(limit.toFixed(2));
+              const size = shown.size.map((value, i) =>
+                i === axis ? Math.min(Number(e.target.value), limit) : value,
+              );
+              if (Math.abs(size[axis] - shown.size[axis]) < 0.005) return;
+              apply({ [sizing.key]: readerRect(shown, size[0] / pagePt, size[1] / pagePt) });
+            },
+          }),
+        )
+      : [];
+    // A line's or arrow's length and angle as the page shows it: the keyboard's way to move its
+    // end, as dragging that end does. The start stays where it is (an arrow's tail).
+    const line =
+      editable && reshapable(entry) && entry.subtype === 'Line' && entry.points?.length === 2;
+    const lineShape = () => {
+      const [[x1, y1], [x2, y2]] = entry.points.map((p) =>
+        viewport.convertToViewportPoint(p.x, p.y),
+      );
+      const unit = screenUnit() / pagePt;
+      const angle = (Math.atan2(y1 - y2, x2 - x1) * 180) / Math.PI;
+      return {
+        start: { x: x1, y: y1 },
+        length: Math.hypot(x2 - x1, y2 - y1) / unit,
+        angle: (angle + 360) % 360,
+      };
+    };
+    const lineFields = line
+      ? [
+          ['length', 'Length', 'length in points', { min: 1, max: 14400 }],
+          ['angle', 'Angle', 'angle in degrees', { min: -360, max: 360 }],
+        ].map(([key, shown, spoken, range]) =>
+          el(
+            'label',
+            key === 'length' ? { class: 'annotation-pair' } : {},
+            el('span', {}, shown),
+            // An angle is shown in degrees, with its sign, as an object's angle is.
+            el(
+              'span',
+              { class: 'annotation-field' },
+              el('input', {
+                type: 'number',
+                ...range,
+                step: 'any',
+                required: true,
+                value: Number(lineShape()[key].toFixed(key === 'angle' ? 1 : 2)),
+                'aria-label': `${entry.kind} ${spoken}`,
+                onchange: (e) => {
+                  if (!e.target.reportValidity()) return;
+                  const now = lineShape();
+                  const next = { ...now, [key]: Number(e.target.value) };
+                  if (Math.abs(next[key] - now[key]) < (key === 'angle' ? 0.05 : 0.005)) return;
+                  const reach = (next.length / pagePt) * screenUnit(),
+                    turn = (next.angle * Math.PI) / 180;
+                  const end = pdfPoint({
+                    x: now.start.x + reach * Math.cos(turn),
+                    y: now.start.y - reach * Math.sin(turn),
+                  });
+                  const [start] = entry.points;
+                  apply({ points: [{ x: start.x, y: start.y }, end] });
+                },
+              }),
+              key === 'angle' && el('span', { 'aria-hidden': 'true' }, '°'),
+            ),
+          ),
+        )
+      : [];
     const when = (date) =>
       date ? date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
-    const thread = commentThread(entry, (operation, message) =>
-      mutate((doc) => operation(doc, entry.id), message, 'annotate', { retainScale: true }),
-    );
+    const thread = commentThread(entry, async (operation, message, control) => {
+      await saveText();
+      await mutate((doc) => operation(doc, entry.id), message, 'annotate', { retainScale: true });
+      // A reply sent leaves the reply box ready for the next, as for notes and markups.
+      const active = document.activeElement;
+      if (!destroyed && (active === document.body || properties.root.contains(active)))
+        [...properties.root.querySelectorAll('.annotation-props [aria-label]')]
+          .find((node) => node.getAttribute('aria-label') === control)
+          ?.focus({ preventScroll: true });
+    });
     const panel = el(
       'div',
-      { class: 'annotation-props' },
+      { class: 'annotation-props', 'data-comment-id': entry.id },
       el(
         'p',
         { class: 'muted annotation-meta' },
         [entry.author, when(entry.modified)].filter(Boolean).join(' · ') || entry.kind,
       ),
       text,
+      // A paperclip's file is saved from the paperclip itself, as well as from Attachments.
+      entry.fileName &&
+        button(
+          `Save ${entry.fileName}`,
+          'Download',
+          safe(async () => {
+            const doc = await PDFDocument.load(session.bytes, { updateMetadata: false });
+            const file = commentFile(doc, pageIndex, entry.id);
+            if (!file) throw new Error('This attachment could not be read.');
+            download(file.bytes, file.name, 'application/octet-stream');
+          }),
+          'btn',
+        ),
       el(
         'div',
         { class: 'annotation-style' },
         el('label', {}, el('span', {}, 'Color'), color),
-        fillable && el('label', {}, el('span', {}, 'Fill'), fill, noFill),
+        fillable && el('label', {}, el('span', {}, 'Fill'), fill),
+        // Said in words: a bare tick beside Fill read as "filled" for a shape with no fill.
+        fillable && el('label', { class: 'annotation-check' }, noFill, el('span', {}, 'No fill')),
         // A text box without a frame has no line for a width to change.
         annotationAccepts(entry.subtype, 'width') &&
           (entry.subtype !== 'FreeText' || entry.borderColor) &&
           el('label', {}, el('span', {}, 'Width'), width),
         el('label', {}, el('span', {}, 'Opacity'), opacity),
         fontSize && el('label', {}, el('span', {}, 'Font size'), fontSize),
+        ...lineFields,
+        ...sizeFields.map((field, axis) =>
+          el(
+            'label',
+            axis ? {} : { class: 'annotation-pair' },
+            el('span', {}, axis ? 'H' : 'W'),
+            field,
+          ),
+        ),
       ),
       thread.status,
       thread.replies,
@@ -10020,12 +12129,65 @@ export function createEditor({
         'div',
         { class: 'annotation-actions' },
         thread.replyButton,
-        button('Delete', 'Trash2', () => safe(() => removeAnnotation(entry))(), 'btn danger', {
+        button('Delete', 'Trash2', () => afterText(() => removeAnnotation(entry)), 'btn danger', {
           disabled: entry.locked || entry.readOnly || !access().annotate,
         }),
       ),
     );
+    // Redrawn after an edit, the panel keeps its place and the keyboard on the same control.
+    const previous = properties.root.querySelector(
+      `.annotation-props[data-comment-id="${entry.id}"]`,
+    );
+    const scroller = previous?.parentElement,
+      scrollTop = scroller?.scrollTop;
+    const active = document.activeElement;
+    const held = previous?.contains(active) ? active.getAttribute('aria-label') : null;
+    // Words typed and not yet saved or sent stay in their fields, where typing goes on.
+    const typed = previous?.drafts?.();
+    if (typed?.text != null && !text.readOnly) text.value = typed.text;
+    if (typed?.reply) thread.replyText.value = typed.reply;
+    panel.drafts = () => {
+      const sent = thread.replyText.dataset.sent ?? '';
+      const reply = thread.replyText.value;
+      return {
+        text: text.value === savedText ? null : text.value,
+        reply: reply.startsWith(sent) ? reply.slice(sent.length) : reply,
+      };
+    };
+    // A number a field refused (0 for a width, or nothing) went on showing once the field was
+    // left, while the comment kept the value it had: left, the field shows that value again.
+    panel.addEventListener('focusout', (e) => {
+      const field = e.target;
+      if (field instanceof HTMLInputElement && field.type === 'number' && !field.checkValidity())
+        field.value = field.defaultValue;
+    });
+    // Escape lets go of the comment from its settings too, as from the comment itself; words
+    // typed into its text are kept.
+    panel.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented) return;
+      e.preventDefault();
+      e.stopPropagation();
+      safe(async () => {
+        await saveText();
+        if (destroyed) return;
+        annotationLayer.clear();
+        overlay.focus({ preventScroll: true });
+      })();
+    });
     properties.show('annotation', entry.kind, panel);
+    if (previous && scroller === panel.parentElement) scroller.scrollTop = scrollTop;
+    const control =
+      held &&
+      [...panel.querySelectorAll('[aria-label]')].find(
+        (node) => node.getAttribute('aria-label') === held,
+      );
+    control?.focus({ preventScroll: true });
+    if (control && control.value === active.value && typeof active.selectionStart === 'number')
+      control.setSelectionRange(
+        active.selectionStart,
+        active.selectionEnd,
+        active.selectionDirection,
+      );
   }
   /** Comments out as XFDF (as other PDF editors exchange them) or a plain text summary. */
   async function exportComments(kind) {
@@ -10036,6 +12198,11 @@ export function createEditor({
     if (destroyed) return;
     const doc = await PDFDocument.load(session.bytes, { updateMetadata: false });
     const base = safeName(name).replace(/\.pdf$/i, '');
+    // A file with nothing in it would only leave the reader wondering what went wrong.
+    if (!doc.getPages().some((page) => listAnnotations(doc, page).length)) {
+      toast('This PDF has no comments to export.');
+      return;
+    }
     if (kind === 'summary') {
       download(
         new Blob([exportCommentSummary(doc)], { type: 'text/plain' }),
@@ -10050,11 +12217,17 @@ export function createEditor({
   }
   function importComments() {
     requireAccess('annotate');
-    const input = el('input', { type: 'file', accept: '.xfdf,application/vnd.adobe.xfdf,.xml' });
+    const input = el('input', {
+      type: 'file',
+      accept: '.xfdf,application/vnd.adobe.xfdf,.xml,.fdf,application/vnd.fdf',
+    });
     input.onchange = safe(async () => {
       const file = input.files?.[0];
       if (!file) return;
-      const xfdf = await file.text();
+      // Reading a file that cannot be imported anyway would only hold up the tab.
+      if (file.size > MAX_XFDF_SIZE) throw new Error('This comments file is too large to import.');
+      // As bytes: the file names its own encoding, which may not be UTF-8.
+      const xfdf = new Uint8Array(await file.arrayBuffer());
       let result = null;
       await mutate(
         async (doc) => {
@@ -10066,8 +12239,17 @@ export function createEditor({
       );
       if (!result) return;
       const { imported, skipped } = result;
+      // Counted as the Comments panel shows them: replies and review statuses are not comments
+      // of their own.
+      const count = (n, one, many) => (n ? [`${n} ${n === 1 ? one : many}`] : []);
+      const parts = [
+        ...count(result.comments, 'comment', 'comments'),
+        ...count(result.replies, 'reply', 'replies'),
+        ...count(result.statuses, 'review status', 'review statuses'),
+      ];
+      if (!parts.length) parts.push(...count(imported, 'comment', 'comments'));
       const added = imported
-        ? `${imported} ${imported === 1 ? 'comment' : 'comments'} imported.`
+        ? `${new Intl.ListFormat('en').format(parts)} imported.`
         : skipped
           ? 'No comments were imported.'
           : 'There were no new comments to import.';
@@ -10090,7 +12272,7 @@ export function createEditor({
   };
   async function refreshDesigner() {
     if (!preparing || !pdf || !viewport) return;
-    const doc = editDocument || (await PDFDocument.load(session.bytes, { updateMetadata: false }));
+    const doc = editDocument || (await loadPdfDocument(session.bytes, { updateMetadata: false }));
     if (!preparing || destroyed) return;
     editDocument = doc;
     const { listFormFields } = await loadForms();
@@ -10110,11 +12292,20 @@ export function createEditor({
     preparing = on;
     designer.setEnabled(on);
     pageForms.setEnabled(tool === 'select' && !preparing);
+    if (tool === 'select' && access().owner) hint.textContent = forPointer(selectHint());
     if (on) refreshDesigner().catch(() => {});
+  }
+  /**
+   * An edit of the form's fields. What was typed into a field and not yet applied goes into the
+   * PDF first: the redrawn page starts its fields afresh from the PDF.
+   */
+  async function formDesignEdit(...edit) {
+    await finishDrafts();
+    return mutate(...edit);
   }
   async function createField(rect, page) {
     let created = null;
-    await mutate(
+    await formDesignEdit(
       async (doc) => {
         created = await (
           await loadForms()
@@ -10134,15 +12325,27 @@ export function createEditor({
     if (field) pageDialog(() => fieldPropertiesDialog(field, { created: true }))();
   }
   async function removeFormField(field) {
-    await mutate(
+    await formDesignEdit(
       async (doc) => (await loadForms()).deleteFormField(doc, field.name, field.widgetIndex),
       `${fieldTypeLabel(field.type)} ${field.name} deleted.`,
       'edit',
     );
   }
+  /** Visit every page's fields by rows or by columns; an order already in place is no edit. */
+  async function orderFieldTabs(order) {
+    let changed = null;
+    await formDesignEdit(async (doc) => {
+      const { setFieldTabOrder } = await loadForms();
+      const results = doc.getPageIndices().map((i) => setFieldTabOrder(doc, i, order));
+      changed = results.some((result) => result !== false);
+      return changed ? undefined : false;
+    }, `Fields are visited ${order} by ${order}.`);
+    if (changed === false && !destroyed) toast(`Fields are already visited ${order} by ${order}.`);
+  }
   /** Name, tooltip, flags, and the settings of the field's type. */
   async function fieldPropertiesDialog(field, { created = false } = {}) {
-    const { BUTTON_STYLES, listFormFields, updateFormField } = await loadForms();
+    const { BUTTON_STYLES, cleanFieldName, listFormFields, moveFormWidget, updateFormField } =
+      await loadForms();
     const props = field.props || {};
     const checkbox = (id, label, checked) => {
       const box = el('input', { type: 'checkbox', id, checked: !!checked });
@@ -10159,14 +12362,31 @@ export function createEditor({
     const noBorder = checkbox('field-no-border', 'No border', !props.borderColor);
     const fill = el('input', { type: 'color', value: props.backgroundColor || '#ffffff' });
     const noFill = checkbox('field-no-fill', 'No fill', !props.backgroundColor);
+    // Choosing a color means having one.
+    border.addEventListener('input', () => (noBorder.box.checked = false));
+    fill.addEventListener('input', () => (noFill.box.checked = false));
     const fontSize = el('input', {
       class: 'input',
       type: 'number',
       min: 0,
-      max: 72,
+      // As large as a field's text can be set.
+      max: 300,
       step: 'any',
       value: props.fontSize ?? 0,
     });
+    // The size as the page shows it: the keyboard's way to resize a field.
+    const shown = designer.shownSize(field);
+    const dimension = (value) =>
+      el('input', {
+        class: 'input',
+        type: 'number',
+        min: 4,
+        step: 'any',
+        value: Math.round(value * 100) / 100,
+      });
+    const size = shown && { width: dimension(shown.width), height: dimension(shown.height) };
+    const sizeOf = () =>
+      size && { width: Number(size.width.value), height: Number(size.height.value) };
     const specific = [];
     const read = {};
     if (field.type === 'text' || field.type === 'date') {
@@ -10175,7 +12395,7 @@ export function createEditor({
       const maxLength = el('input', {
         class: 'input',
         type: 'number',
-        min: 0,
+        min: 1,
         step: 1,
         value: props.maxLength ?? '',
         placeholder: 'No limit',
@@ -10269,18 +12489,30 @@ export function createEditor({
     });
     // Only what was changed is written: an unchanged default value or "Checked by default"
     // would otherwise reset what was filled in, and a widget is a target, not a change.
-    const initial = collect();
+    const initial = collect(),
+      initialSize = JSON.stringify(sizeOf());
     const save = safe(async () => {
+      // Save checks the values as Enter does, with the same messages.
+      if (!form.reportValidity()) return;
       const next = Object.fromEntries(
         Object.entries(collect()).filter(
           ([key, value]) =>
             key === 'widgetIndex' || JSON.stringify(value) !== JSON.stringify(initial[key]),
         ),
       );
-      await mutateDialog(
+      const resized = JSON.stringify(sizeOf()) !== initialSize;
+      // Nothing changed: no edit to record, and the document stays as it was saved.
+      if (!resized && Object.keys(next).every((key) => key === 'widgetIndex')) return d.close();
+      const rect = resized ? designer.resizedRect(field, sizeOf()) : null;
+      // A name another field has is made unique (Name_2); the field took another name unsaid.
+      let otherName = null;
+      const saved = await mutateDialog(
         d,
         async (doc) => {
           const renamed = await updateFormField(doc, field.name, next);
+          otherName =
+            next.name !== undefined && renamed !== cleanFieldName(next.name) ? renamed : null;
+          let widgetIndex = field.widgetIndex;
           if (renamed !== field.name) {
             // A radio button named after another group joined it, after that group's buttons.
             const joined =
@@ -10295,14 +12527,21 @@ export function createEditor({
                   )?.widgetIndex
                 : undefined;
             designer.renamed(field.name, renamed, joined);
+            widgetIndex = joined ?? widgetIndex;
           }
+          if (rect) await moveFormWidget(doc, renamed, widgetIndex, rect);
           return renamed;
         },
         null,
         'edit',
       );
+      if (saved && otherName && !destroyed)
+        toast(
+          `Another field is named “${cleanFieldName(next.name)}”, so this one is named “${otherName}”.`,
+        );
     });
     const remove = safe(async () => {
+      designer.deleting(field);
       d.close();
       await removeFormField(field);
     });
@@ -10320,30 +12559,43 @@ export function createEditor({
         labeled('field-fill', 'Fill color', fill, noFill.row),
       ),
       labeled('field-size', 'Font size (0 fits the box)', fontSize),
+      size &&
+        el(
+          'div',
+          { class: 'field-grid' },
+          labeled('field-width', 'Width (pt)', size.width),
+          labeled('field-height', 'Height (pt)', size.height),
+        ),
     );
     form.onsubmit = (e) => {
       e.preventDefault();
       save();
     };
+    // A new field is already on the page: Done keeps it with whatever was set here.
     const d = modal(`${fieldTypeLabel(field.type)} properties`, form, [
       button('Delete field', 'Trash2', remove, 'btn danger'),
-      button(created ? 'Done' : 'Cancel', null, () => d.close()),
-      button('Save', null, save, 'btn primary'),
+      ...(created
+        ? [button('Done', null, save, 'btn primary')]
+        : [button('Cancel', null, () => d.close()), button('Save', null, save, 'btn primary')]),
     ]);
     nameInput.select();
   }
   /** Find fields on a flat form and create the chosen ones, as automatic detection does. */
-  async function detectFieldsDialog() {
+  async function detectFieldsDialog(version = dialogVersion()) {
     requireAccess('edit');
-    const { addFormField, detectFormFields } = await loadForms();
+    const { detectFormFields } = await loadForms();
+    // A newer request, another dialog, or an edit meanwhile makes these findings stale.
+    const revision = session.revision;
+    const current = () => canOpenDialog(version) && session.revision === revision;
     const doc = await PDFDocument.load(session.bytes, { updateMetadata: false });
     const found = [];
     for (let page = 0; page < doc.getPageCount(); page++) {
+      if (!current()) return;
       const textContent = await (await pdf.getPage(page + 1)).getTextContent();
       for (const candidate of detectFormFields(doc, page, { textContent }))
         found.push({ page, ...candidate });
     }
-    if (destroyed) return;
+    if (!current()) return;
     if (!found.length) {
       toast('No new form fields were found. Add fields with the field tools instead.');
       return;
@@ -10375,15 +12627,17 @@ export function createEditor({
       if (!chosen.length) throw new Error('Choose at least one field to create.');
       await mutateDialog(
         d,
-        async (doc) => {
-          for (const field of chosen)
-            await addFormField(doc, field.page, {
+        async (doc) =>
+          (await loadForms()).addFormFields(
+            doc,
+            chosen.map((field) => ({
+              page: field.page,
               type: field.type,
               rect: field.rect,
               name: field.name || undefined,
               multiline: field.multiline || undefined,
-            });
-        },
+            })),
+          ),
         `${chosen.length} ${chosen.length === 1 ? 'field' : 'fields'} created.`,
         'edit',
       );
@@ -10432,7 +12686,13 @@ export function createEditor({
     try {
       const doc = await PDFDocument.load(session.bytes, { updateMetadata: false });
       if (destroyed) return;
-      accessibilityReport.show(checkAccessibility(doc, { access: access() }));
+      const report = checkAccessibility(doc, { access: access() });
+      // Every fix but changing the protection edits the PDF; a PDF that does not allow
+      // editing gets no button that would only end in a refusal (or lose typed alt text).
+      if (!access().edit)
+        for (const rule of report.categories.flatMap((category) => category.rules))
+          if (rule.fix !== 'protection') delete rule.fix;
+      accessibilityReport.show(report);
       accessibilityChecked = true;
       sidebarTabs.querySelector('[data-tab="accessibility"]').hidden = false;
       if (open) {
@@ -10447,23 +12707,41 @@ export function createEditor({
   async function fixAccessibility(fix) {
     const a11y = await import('./core/accessibility.js');
     const { autotagDocument, tagAnnotations } = await import('./core/autotag.js');
-    const run = (operation, message) => mutate(operation, message, 'edit');
+    // A fix with nothing left to do changes nothing; it says so rather than nothing at all.
+    const run = async (operation, message, unchanged) => {
+      let result;
+      await mutate(async (d) => (result = await operation(d)), message, 'edit');
+      if (result === false && unchanged && !destroyed) toast(unchanged);
+    };
     switch (fix) {
       case 'title': {
         const doc = await PDFDocument.load(session.bytes, { updateMetadata: false });
-        const title = await promptText('Document title', 'Title', doc.getTitle() || '');
+        // The title readers show, as Document details has it: the XMP one unless Info is newer.
+        const { documentDetails } = await import('./core/details.js');
+        const title = await promptText('Document title', 'Title', documentDetails(doc).title);
         if (title == null) return;
-        await run((d) => a11y.setTitle(d, title), 'Title set; readers will show it.');
+        await run(
+          (d) => a11y.setTitle(d, title),
+          'Title set; readers will show it.',
+          'The PDF already has this title.',
+        );
         break;
       }
       case 'language': {
+        // The language the PDF already declares comes first; the device's when it has none.
+        const doc = await PDFDocument.load(session.bytes, { updateMetadata: false });
+        const current = doc.catalog.lookup(PDFName.of('Lang'))?.decodeText?.().trim();
         const lang = await promptText(
           'Document language',
           'Language (for example en-US or fr-CA)',
-          navigator.language || 'en-US',
+          current || navigator.language || 'en-US',
         );
         if (lang == null) return;
-        await run((d) => a11y.setLanguage(d, lang.trim()), 'Language set.');
+        await run(
+          (d) => a11y.setLanguage(d, lang.trim()),
+          'Language set.',
+          'The PDF already has this language.',
+        );
         break;
       }
       case 'alt-text':
@@ -10479,19 +12757,36 @@ export function createEditor({
         await run(
           (d) => autotagDocument(d, { lang: navigator.language || undefined }),
           'Tags added. Review the reading order and alternate text.',
+          'Autotag found nothing left to tag.',
         );
         break;
       case 'tag-annotations':
-        await run((d) => tagAnnotations(d), 'Annotations tagged.');
+        await run(
+          (d) => tagAnnotations(d),
+          'Annotations tagged.',
+          'No annotation is left untagged.',
+        );
         break;
       case 'tab-order':
-        await run((d) => a11y.setTabOrder(d), 'Tab order follows the document structure.');
+        await run(
+          (d) => a11y.setTabOrder(d),
+          'Tab order follows the document structure.',
+          'The tab order already follows the document structure.',
+        );
         break;
       case 'mark-info':
-        await run((d) => a11y.setMarked(d), 'Marked as a tagged PDF.');
+        await run(
+          (d) => a11y.setMarked(d),
+          'Marked as a tagged PDF.',
+          'The PDF is already marked as tagged.',
+        );
         break;
       case 'link-descriptions':
-        await run((d) => a11y.describeLinks(d), 'Links described.');
+        await run(
+          (d) => a11y.describeLinks(d),
+          'Links described.',
+          'No link is missing a description.',
+        );
         break;
       case 'bookmarks':
         await run((d) => a11y.addBookmarksFromHeadings(d), 'Bookmarks added from the headings.');
@@ -10643,7 +12938,7 @@ export function createEditor({
           el(
             'span',
             {},
-            `${issue.message}${issue.count > 1 ? ` (${issue.count})` : ''}${Number.isInteger(issue.page) ? ` — page ${issue.page + 1}` : ''}`,
+            `${issue.message}${issue.count > 1 ? ` (${issue.count})` : ''}${Number.isInteger(issue.page) ? ` — page ${issue.page}` : ''}`,
           ),
         ),
       ),
@@ -10704,6 +12999,8 @@ export function createEditor({
       pdfaClaim = previous;
       throw error;
     }
+    // Declined (a signed PDF asks first) or not run: the file claims what it did before.
+    if (!result) pdfaClaim = previous;
     if (!result || destroyed) return;
     const doc = await PDFDocument.load(session.bytes, { updateMetadata: false });
     pdfaClaim = pdfaIdentification(doc);
@@ -10775,9 +13072,10 @@ export function createEditor({
   async function runCompare(other, { currentIsNew = false } = {}) {
     if (busy || destroyed || !pdf) return;
     const { compareDocuments } = await import('./core/compare.js');
-    const { createCompareView } = await import('./compare-view.js');
+    const { createCompareView, pageFingerprint } = await import('./compare-view.js');
     closeComparison();
-    busy = true;
+    // Comparing only reads this PDF, as printing does: no unsaved change while it runs.
+    busy = readingOnly = true;
     updateStatus();
     const controller = new AbortController();
     const bar = el('progress', { max: 1, value: 0, 'aria-label': 'Comparison progress' });
@@ -10800,8 +13098,12 @@ export function createEditor({
       const [oldName, newName] = currentIsNew ? [other.name, name] : [name, other.name];
       const result = await compareDocuments(oldPdf, newPdf, {
         signal: controller.signal,
+        renderPage: pageFingerprint,
         onProgress: ({ phase, done: finished, total }) => {
-          bar.value = total ? (phase === 'read' ? 0.9 : 1) * (finished / total) : 0;
+          // Reading both files is the first nine tenths; comparing them, the last tenth.
+          if (total)
+            bar.value =
+              phase === 'read' ? 0.9 * (finished / total) : 0.9 + 0.1 * (finished / total);
           progress.textContent =
             phase === 'read' ? `Reading pages (${finished} of ${total})…` : 'Comparing…';
         },
@@ -10821,6 +13123,8 @@ export function createEditor({
         onClose: () => closeComparison(),
       });
       comparison = { view, tasks };
+      // The comparison takes the page area, as Organize pages does; one of them at a time.
+      closeOrganizer();
       editorRoot.querySelector('.document-view').append(view.root);
       editorRoot.classList.add('comparing');
       view.focus();
@@ -10830,7 +13134,7 @@ export function createEditor({
     } finally {
       done = true;
       if (d.open) d.close();
-      busy = false;
+      busy = readingOnly = false;
       updateStatus();
     }
   }
@@ -10844,6 +13148,8 @@ export function createEditor({
     editorRoot.classList.remove('comparing');
     workspace.focus({ preventScroll: true });
   }
+  /** The empty PDF the app opened with, still empty: not a file to combine or process. */
+  const untouchedBlank = () => blank && session.revision === 0 && !protection;
   /* ---------- Batch processing ---------- */
   /**
    * Apply one list of steps to several PDFs, as an action wizard does, and download the
@@ -10852,7 +13158,11 @@ export function createEditor({
   async function batchDialog() {
     const { BATCH_STEPS: BATCH_STEP_LABELS } = await import('./core/batch.js');
     const files = [];
-    const includeCurrent = el('input', { type: 'checkbox', id: 'batch-current', checked: true });
+    const includeCurrent = el('input', {
+      type: 'checkbox',
+      id: 'batch-current',
+      checked: !untouchedBlank(),
+    });
     const list = el('ul', { class: 'combine-list', 'aria-label': 'Files to process' });
     const renderFiles = () =>
       list.replaceChildren(
@@ -10942,6 +13252,11 @@ export function createEditor({
       box: el('input', { type: 'checkbox', id: `batch-step-${type}` }),
       label,
     }));
+    // Setting a step's option means the step is wanted, as typing a split point chooses that
+    // way of splitting; otherwise a changed option was left out of the run without a word.
+    for (const step of steps)
+      for (const event of ['input', 'change'])
+        controls[step.type]?.addEventListener(event, () => (step.box.checked = true));
     const stepRows = steps.map((step) =>
       el(
         'div',
@@ -10964,6 +13279,8 @@ export function createEditor({
             case 'rotate':
               return { type: 'rotate', degrees: Number(value) };
             case 'watermark':
+              // Said here, while the dialog is open, rather than once per file afterwards.
+              if (!value.trim()) throw new Error('Enter the watermark text.');
               return { type: 'watermark', text: value };
             case 'pageNumbers':
               return { type: 'pageNumbers', format: value, position: 'bottom-center' };
@@ -11023,7 +13340,8 @@ export function createEditor({
   async function runBatchSteps(inputs, steps) {
     if (busy || destroyed) return;
     const { runBatch } = await import('./core/batch.js');
-    busy = true;
+    // The files are processed into downloads; this PDF is only read, as printing reads it.
+    busy = readingOnly = true;
     updateStatus();
     const controller = new AbortController();
     const progress = el('p', { class: 'muted', role: 'status' }, 'Starting…');
@@ -11063,6 +13381,7 @@ export function createEditor({
             dpi: 300,
             type: 'image/png',
             signal: controller.signal,
+            annotations: false,
           });
           return ocrEngine.recognize(picture, { signal: controller.signal });
         },
@@ -11095,11 +13414,28 @@ export function createEditor({
         if (parts.length === 1) download(parts[0].bytes, parts[0].name);
         else download(new Blob(zipParts(parts), { type: 'application/zip' }), 'Processed PDFs.zip');
       }
-      toast(
-        failed.length
-          ? `${good.length} processed; ${failed.length} could not be: ${failed.map((f) => `${f.name} (${f.error})`).join('; ')}`
-          : `${good.length} ${good.length === 1 ? 'file' : 'files'} processed.`,
-        { error: failed.length > 0 && !good.length },
+      const summary = failed.length
+        ? `${good.length} processed; ${failed.length} could not be: ${failed.map((f) => `${f.name} (${f.error})`).join('; ')}`
+        : `${good.length} ${good.length === 1 ? 'file' : 'files'} processed.`;
+      const warnings = good.flatMap((result) =>
+        (result.warnings || []).map((warning) => `${result.name}: ${warning}`),
+      );
+      if (!warnings.length) {
+        toast(summary, { error: failed.length > 0 && !good.length });
+        return;
+      }
+      // Content a step could not read was left in the file; that must not pass by in a brief
+      // message, as Remove hidden information on one PDF says too.
+      const notice = modal(
+        'Check the processed PDFs',
+        el(
+          'div',
+          { class: 'stack' },
+          el('p', {}, summary),
+          el('p', {}, 'Not everything went as usual. Check these before you share the files:'),
+          el('ul', {}, ...warnings.map((warning) => el('li', {}, warning))),
+        ),
+        [button('OK', null, () => notice.close(), 'btn primary')],
       );
     } catch (error) {
       if (!['AbortError', 'RenderingCancelledException'].includes(error?.name)) throw error;
@@ -11107,7 +13443,7 @@ export function createEditor({
       done = true;
       if (d.open) d.close();
       for (const task of opened.values()) task.destroy().catch(() => {});
-      busy = false;
+      busy = readingOnly = false;
       updateStatus();
     }
   }
@@ -11115,6 +13451,17 @@ export function createEditor({
   // The browser's own speech voices read the page text, page after page when asked.
   let reading = null; // { generation, toEnd }
   const canSpeak = () => !!globalThis.speechSynthesis && access().accessibility;
+  const editingPage = () =>
+    !!(
+      textEdit ||
+      textPointer ||
+      noteEdit ||
+      gesture ||
+      cropDraft ||
+      pageImages.active ||
+      pageImages.dirty ||
+      pageForms.draft.dirty
+    );
   async function pageWords(index) {
     const page = await pdf.getPage(index + 1);
     return pageSpeechText((await page.getTextContent()).items);
@@ -11138,7 +13485,9 @@ export function createEditor({
     for (let index = pageIndex; index < pageCount; index++) {
       const text = await pageWords(index);
       if (reading?.generation !== generation || destroyed) return;
-      if (index !== pageIndex) await navigate(index);
+      // The page follows the voice, except while something on it is being edited: turning
+      // the page would save and close the words being typed as they are heard.
+      if (index !== pageIndex && !editingPage()) await navigate(index);
       for (const chunk of speechChunks(text, { lang })) {
         if (reading?.generation !== generation || destroyed) return;
         spoken = true;
@@ -11161,6 +13510,9 @@ export function createEditor({
   }
   function stopReading() {
     reading = null;
+    // Chrome stays paused through cancel(), and would never speak the next reading; resuming
+    // first, while the paused words are still queued, lets cancel() end them.
+    if (globalThis.speechSynthesis?.paused) speechSynthesis.resume();
     globalThis.speechSynthesis?.cancel();
   }
   function readingItems() {
@@ -11259,6 +13611,9 @@ export function createEditor({
       const { createOcrEngine } = await import('./ocr-engine.js');
       const { pageNeedsOcr, addOcrTextLayer } = await import('./core/ocr.js');
       ocrEngine ??= createOcrEngine();
+      // Pages that have text are passed over; a long document of them showed no progress at
+      // all while they were looked through.
+      if (skipText) progress.textContent = 'Looking for pages without text…';
       for (const [k, index] of pages.entries()) {
         controller.signal.throwIfAborted();
         const page = await thisPdf.getPage(index + 1);
@@ -11266,14 +13621,18 @@ export function createEditor({
           const content = await page.getTextContent({ includeMarkedContent: true });
           if (!pageNeedsOcr(content, userArea(page))) {
             skipped++;
+            bar.value = (k + 1) / pages.length;
             continue;
           }
         }
         progress.textContent = `Recognizing page ${index + 1} (${k + 1} of ${pages.length})…`;
+        // Only the page is read: the words of comments and form fields are not part of the
+        // scan, and would stay behind as page text after they change or are removed.
         const picture = await pageImage(thisPdf, index, {
           dpi,
           type: 'image/png',
           signal: controller.signal,
+          annotations: false,
         });
         const result = await ocrEngine.recognize(picture, {
           signal: controller.signal,
@@ -11300,7 +13659,9 @@ export function createEditor({
       busy = false;
       await mutate(
         async (doc) => {
-          for (const { index, result } of results) await addOcrTextLayer(doc, index, result);
+          // Recognized again on purpose, a page keeps one text layer: the new one.
+          for (const { index, result } of results)
+            await addOcrTextLayer(doc, index, result, { replaceInvisible: !skipText });
         },
         `Recognized ${words.toLocaleString()} ${words === 1 ? 'word' : 'words'} on ${results.length} ${results.length === 1 ? 'page' : 'pages'}. The text can now be searched and selected.`,
       );
@@ -11396,27 +13757,53 @@ export function createEditor({
   async function runOfficeExport(format, pages, { slideBackgrounds, singleSheet, label }) {
     requireAccess('copy');
     if (busy || destroyed || !pdf) return;
-    busy = true;
+    busy = readingOnly = true;
     updateStatus();
     const controller = new AbortController();
     const bar = el('progress', { max: 1, value: 0, 'aria-label': 'Export progress' });
     const progress = el('p', { class: 'muted', role: 'status' }, 'Reading the pages…');
-    const d = modal(`Exporting to ${label}`, el('div', { class: 'stack' }, progress, bar), [
-      button('Cancel', null, () => controller.abort()),
-    ]);
+    const d = modal(
+      `Exporting to ${label}`,
+      el('div', { class: 'stack' }, progress, bar),
+      [button('Cancel', null, () => controller.abort())],
+      dialogOptions,
+    );
     let done = false;
     d.addEventListener('close', () => {
       if (!done) controller.abort();
     });
     const thisPdf = pdf;
+    // Slide backgrounds are drawn without the text the slides show as text boxes, from one
+    // text-free copy of the pages made when the first one is needed.
+    let textFree = null,
+      textFreeTask = null;
+    const textFreePdf = (source) =>
+      (textFree ??= (async () => {
+        try {
+          const { textFreePages } = await import('./core/slide-backgrounds.js');
+          const bytes = await textFreePages(source, pages, { signal: controller.signal });
+          textFreeTask = loadPdf(bytes);
+          const doc = await textFreeTask.promise;
+          const layers = doc.getOptionalContentConfig({ intent: 'display' }).then((config) => {
+            for (const [id, visible] of layerChoices)
+              if (config.getGroup(id)) config.setVisibility(id, visible);
+            return config;
+          });
+          return { doc, layers };
+        } catch (error) {
+          // Without the copy, the pages are drawn as they are, text and all.
+          if (controller.signal.aborted) throw error;
+          return null;
+        }
+      })());
     try {
       const { exportDocument } = await import('./core/export-office.js');
       const { documentDetails } = await import('./core/details.js');
-      const details = documentDetails(
-        await PDFDocument.load(session.bytes, { updateMetadata: false }),
-        session.bytes,
-      );
+      const source = await PDFDocument.load(session.bytes, { updateMetadata: false });
+      const details = documentDetails(source, session.bytes);
       const result = await exportDocument(thisPdf, session.bytes, format, {
+        // Layers turned off in the Layers panel are left out, as they are on screen.
+        layers: documentLayers || undefined,
         pages,
         signal: controller.signal,
         slideBackgrounds,
@@ -11434,16 +13821,19 @@ export function createEditor({
                 ? `Drawing slide ${finished - count + 1} of ${count}…`
                 : 'Writing the file…';
         },
-        renderPage: async (index, scale = 2) =>
-          new Uint8Array(
-            await (
-              await pageImage(thisPdf, index, {
-                dpi: 72 * scale,
-                type: 'image/png',
-                signal: controller.signal,
-              })
-            ).arrayBuffer(),
-          ),
+        renderPage: async (index, scale = 2, { text = true, areas, rotation } = {}) => {
+          const free = text ? null : await textFreePdf(source);
+          const picture = await pageImage(free?.doc || thisPdf, index, {
+            areas,
+            rotation,
+            dpi: 72 * scale,
+            type: 'image/png',
+            signal: controller.signal,
+            layers: free ? free.layers : documentLayers || undefined,
+          });
+          const bytes = async (blob) => blob && new Uint8Array(await blob.arrayBuffer());
+          return areas ? Promise.all(picture.map(bytes)) : bytes(picture);
+        },
       });
       controller.signal.throwIfAborted();
       if (destroyed) return;
@@ -11459,8 +13849,9 @@ export function createEditor({
       if (!['AbortError', 'RenderingCancelledException'].includes(error?.name)) throw error;
     } finally {
       done = true;
+      textFreeTask?.destroy().catch(() => {});
       if (d.open) d.close();
-      busy = false;
+      busy = readingOnly = false;
       updateStatus();
     }
   }
@@ -11474,7 +13865,7 @@ export function createEditor({
     const count = pdf.numPages;
     const every = el('input', {
       type: 'number',
-      class: 'input',
+      class: 'input count-input',
       min: 1,
       max: count - 1,
       step: 1,
@@ -11487,7 +13878,7 @@ export function createEditor({
       class: 'input',
       placeholder: 'e.g. 3, 7',
       'aria-label': 'Pages where new parts begin',
-      inputmode: 'numeric',
+      // No number pad: a phone's has no "-" or "," for ranges and lists.
       autocomplete: 'off',
     });
     const choice = (value, label, checked, control) =>
@@ -11506,7 +13897,11 @@ export function createEditor({
       'div',
       { class: 'choice-list', role: 'radiogroup', 'aria-label': 'How to split' },
       choice('each', `Each page as its own PDF (${count} files)`, count <= MAX_SPLIT_FILES),
-      choice('every', 'Every', count > MAX_SPLIT_FILES, every),
+      // "Every 2 pages": the number alone did not say what it counts.
+      choice('every', 'Every', count > MAX_SPLIT_FILES, [
+        every,
+        el('span', { 'aria-hidden': 'true' }, 'pages'),
+      ]),
       choice('at', 'New part before pages', false, points),
     );
     for (const [input, value] of [
@@ -11777,12 +14172,12 @@ export function createEditor({
         if (destroyed || !d.open) return;
         const bytes = await exportBytes(extracted);
         if (destroyed || !d.open) return;
-        const label = formatPageRange(indices);
-        // A long list of scattered pages would not fit a file name; their count does.
-        const suffix = ` pages ${label}`;
-        download(bytes, exportName(suffix.length <= 64 ? suffix : ` ${indices.length} pages`));
+        // A long list of scattered pages would not fit a file name; their count does. One
+        // page is named as Extract page in the page's menu names it.
+        const { file, message } = extractedPages(indices);
+        download(bytes, file);
         d.close();
-        toast(`${indices.length === 1 ? 'Page' : 'Pages'} ${label} downloaded as a new PDF.`);
+        toast(message);
       } catch (error) {
         if (!destroyed && d.open) throw error;
       } finally {
@@ -11804,9 +14199,17 @@ export function createEditor({
     );
   }
   function openSearch() {
+    // The Find bar belongs to the page view, which Organize pages and Compare files stand in
+    // for; opened under either, it could not be seen, and took the typing out of sight. A
+    // comparison, which may have taken a while, is closed only by asking for Find in so many
+    // words, and says so.
+    closeOrganizer();
+    const compared = !!comparison;
+    closeComparison();
     searchBar.hidden = false;
     searchInput.focus();
     searchInput.select();
+    if (compared) toast('Comparison closed. Choose Compare files to compare again.');
   }
   function resetSearch() {
     clearTimeout(searchTimer);
@@ -11827,7 +14230,16 @@ export function createEditor({
     updateStatus();
     return navigationGeneration;
   }
-  function scheduleSearch(delay = 0, takeNavigation = false) {
+  /** The match Find is on, by page and place there, while its query is still the one typed. */
+  const currentMatch = () =>
+    activeMatch >= 0 && matchedQuery === searchQuery(searchInput.value)
+      ? locateMatch(activeMatch)
+      : null;
+  /**
+   * `kept` is the match to stay on: a refresh after an edit (a rotated page, a comment, changed
+   * words) keeps the reader on the match they were on rather than the page's first one.
+   */
+  function scheduleSearch(delay = 0, takeNavigation = false, kept = null) {
     resetSearch();
     const query = searchQuery(searchInput.value);
     if (!query || !pdf) return;
@@ -11836,6 +14248,7 @@ export function createEditor({
       query,
       direction: 1,
       navigation: takeNavigation ? claimSearchNavigation() : navigationGeneration,
+      kept,
     };
     // A refresh after committing an edit must not inherit the pending page choice's
     // permission to navigate. An explicit search action can claim it again later.
@@ -11863,17 +14276,34 @@ export function createEditor({
           if (!isCurrent()) return;
           const text = await page.getTextContent();
           if (!isCurrent()) return;
-          haystack = indexPageText(text.items).text;
+          const { text: pageText, joins } = indexPageText(text.items);
+          haystack = { text: pageText, joins };
           searchTextCache.set(i, haystack);
         }
-        const count = countMatches(haystack, query);
+        const count = findMatches(haystack, query).length;
         if (count) results.push({ page: i, count });
       }
       if (!isCurrent()) return;
       pendingSearch = null;
       matchedQuery = query;
       searchResults = results;
-      if (totalMatches()) {
+      let kept = -1;
+      if (request.kept) {
+        let offset = 0;
+        for (const { page, count } of results) {
+          if (page === request.kept.page) {
+            if (request.kept.ordinal < count) kept = offset + request.kept.ordinal;
+            break;
+          }
+          offset += count;
+        }
+      }
+      // Only while the refresh still owns navigation: a page or comment chosen since, or Next
+      // pressed while it ran, decides where Find goes instead.
+      if (kept >= 0 && request.navigation === navigationGeneration) {
+        activeMatch = kept;
+        showActiveMatch();
+      } else if (totalMatches()) {
         if (request.navigation === navigationGeneration) jumpMatch(request.direction);
         else {
           // Keep the results available, but a newer page choice owns navigation.
@@ -11892,17 +14322,6 @@ export function createEditor({
       }
     }
   }
-  /** Non-overlapping occurrences of `query` in folded page text, as markSearch finds them. */
-  function countMatches(haystack, query) {
-    let count = 0;
-    for (
-      let at = haystack.indexOf(query);
-      at !== -1;
-      at = haystack.indexOf(query, at + query.length)
-    )
-      count++;
-    return count;
-  }
   const totalMatches = () => searchResults.reduce((sum, result) => sum + result.count, 0);
   /** The page holding match `index` across the document, and its ordinal on that page. */
   function locateMatch(index) {
@@ -11917,6 +14336,7 @@ export function createEditor({
     if (pendingSearch) {
       pendingSearch.direction = direction;
       pendingSearch.navigation = claimSearchNavigation();
+      pendingSearch.kept = null;
       if (searchTimer !== null) findText(pendingSearch);
       return;
     }
@@ -11937,7 +14357,11 @@ export function createEditor({
       }
       activeMatch = start;
     } else activeMatch = (activeMatch + direction + total) % total;
-    searchCount.textContent = `${activeMatch + 1} of ${total}`;
+    showActiveMatch();
+  }
+  /** Count, mark and go to the active match. */
+  function showActiveMatch() {
+    searchCount.textContent = `${activeMatch + 1} of ${totalMatches()}`;
     const { page } = locateMatch(activeMatch);
     // A same-page match is still a navigation choice when an older request is pending.
     if (page === pageIndex && !pendingNavigation) markSearch();
@@ -11946,11 +14370,8 @@ export function createEditor({
   function markSearch() {
     if (!pageReady || !pageTextIndex) return;
     const q = matchedQuery;
-    const { text, ranges, origins } = pageTextIndex;
-    const matches = [];
-    if (q)
-      for (let at = text.indexOf(q); at !== -1; at = text.indexOf(q, at + q.length))
-        matches.push([at, at + q.length]);
+    const { ranges, origins } = pageTextIndex;
+    const matches = findMatches(pageTextIndex, q);
     const current = locateMatch(activeMatch);
     const currentOrdinal = current?.page === pageIndex ? current.ordinal : -1;
     let next = 0;
@@ -11975,6 +14396,30 @@ export function createEditor({
     const box = mark.getBoundingClientRect();
     if (!box.width && !box.height) return;
     revealBox(box);
+    // The scroll is Find's, not the reader's: a match near the top of the page, centered,
+    // can leave the page above under the middle of the view, and that page is not chosen.
+    stack.quiet();
+  }
+  /**
+   * On a phone, a chosen comment's settings open below the page and take the lower part of its
+   * view. Whether the comment (the target `find` gives, which a redraw can replace) is in full
+   * view is noted now; the function returned keeps it in view above the settings once they are
+   * shown. Elsewhere the view keeps its size and nothing moves.
+   */
+  function keepChosenInView(find) {
+    const box = find()?.getBoundingClientRect();
+    const view = workspace.getBoundingClientRect();
+    const shown = !!box && box.top >= view.top && box.bottom <= view.bottom;
+    return () => {
+      const now = shown && !destroyed && find()?.getBoundingClientRect();
+      const visible = workspace.getBoundingClientRect();
+      if (!now || now.bottom <= visible.bottom) return;
+      workspace.scrollTop += Math.max(
+        0,
+        Math.min(now.bottom - visible.bottom + 8, now.top - visible.top - 8),
+      );
+      stack.quiet();
+    };
   }
   /** Scroll the workspace to center a box (client coordinates) that is not fully in view. */
   function revealBox(box) {
@@ -12016,10 +14461,45 @@ export function createEditor({
       delete node.dataset.searchHits;
     }
   }
+  /**
+   * The letter of a Ctrl or Command shortcut. On a Cyrillic, Greek, Hebrew, or Arabic layout the
+   * key reports its own letter (Ctrl+Z arrives as "я"), so no shortcut worked; the key's place on
+   * the keyboard names it instead, as the browser's own shortcuts do. AltGr typing is left alone.
+   */
+  const shortcutKey = (e) =>
+    (e.ctrlKey || e.metaKey) &&
+    !e.altKey &&
+    /^Key[A-Z]$/.test(e.code) &&
+    e.key.length === 1 &&
+    !/[\x00-\x7f]/.test(e.key)
+      ? e.code.slice(3).toLowerCase()
+      : e.key.toLowerCase();
+  /**
+   * The digit a key stands for. A French (AZERTY) keyboard types à, &, é on the digit keys
+   * without Shift, so the key's place names the digit then, as browsers' own zoom keys do.
+   */
+  const zoomDigit = (e) =>
+    /^Digit[0-9]$/.test(e.code) && !/^[0-9]$/.test(e.key) ? e.code.slice(5) : e.key;
+  /**
+   * Whether Alt with Ctrl or ⌘ goes with G. Option changes the letter a Mac reports (⌥G is "©"),
+   * so the key's place names it then; AltGr, which Windows reports as Ctrl and Alt, types instead.
+   */
+  const goToPageKey = (e) =>
+    !e.getModifierState?.('AltGraph') &&
+    (e.key.toLowerCase() === 'g' || (e.code === 'KeyG' && !/^[a-z]$/i.test(e.key)));
   function onKey(e) {
     // Native dialogs own the keyboard while open, including Escape.
     if (e.isComposing || document.querySelector('dialog[open]')) return;
-    const formatKey = { b: 'bold', i: 'italic', u: 'underline' }[e.key.toLowerCase()];
+    // So does puter.js's user menu: keys from its shadow root arrive as the element's.
+    if (e.target.closest?.('puter-user-menu')) return;
+    // On a Mac ⌃D, ⌃F, ⌃P and the like edit the text in a field (ui.js); they used to open
+    // Document details, the Find bar, and Print over it.
+    if (fieldEditingKey(e)) return;
+    if (e.key === 'Escape' && closeOverlaidPanel(e.target)) {
+      e.preventDefault();
+      return;
+    }
+    const formatKey = { b: 'bold', i: 'italic', u: 'underline' }[shortcutKey(e)];
     if (
       textEdit &&
       !busy &&
@@ -12039,8 +14519,7 @@ export function createEditor({
     if (e.key === 'Escape' && (textEdit || textPointer)) {
       e.preventDefault();
       cancelTextSelection();
-      safe(() => finishTextEdit(false))();
-      workspace.focus({ preventScroll: true });
+      leaveTextEdit(workspace);
       return;
     }
     if (e.key === 'Escape' && selectedHighlight) {
@@ -12085,7 +14564,10 @@ export function createEditor({
       return;
     }
     const modifier = e.ctrlKey || e.metaKey;
-    const key = e.key.toLowerCase();
+    const key = shortcutKey(e);
+    // A widget that answers a key itself cancels it: the comparison's list of changes takes
+    // Home and End, its view F3. The page behind must not turn, or its Find bar open, as well.
+    const claimed = e.defaultPrevented;
     const typing = e.target.isContentEditable || /input|textarea|select/i.test(e.target.tagName);
     // Only a field that takes typed text has a native undo of its own; a focused select,
     // checkbox, or color picker (a zoom or size choice, for instance) leaves Undo to the app.
@@ -12098,13 +14580,16 @@ export function createEditor({
         ));
     if (modifier && key === 's') {
       e.preventDefault();
-      // On the Puter desktop, Save As chooses a folder in the cloud; elsewhere it downloads.
-      if (e.shiftKey) safe(P.isApp() ? saveAs : downloadPdf)();
+      // When Puter opened the app, Save As chooses a folder in the cloud; elsewhere it downloads.
+      if (e.shiftKey) safe(P.launchedByPuter() ? saveAs : downloadPdf)();
       else safe(() => save())();
     } else if (modifier && key === 'f') {
+      // While comparing, the browser's own Find searches the comparison and its list of
+      // changes; the comparison stays open.
+      if (comparison) return;
       e.preventDefault();
       openSearch();
-    } else if ((modifier && !e.altKey && key === 'g') || e.key === 'F3') {
+    } else if (!claimed && ((modifier && !e.altKey && key === 'g') || e.key === 'F3')) {
       // Find next and previous, as browsers and editors bind them.
       e.preventDefault();
       if (searchBar.hidden) openSearch();
@@ -12116,11 +14601,16 @@ export function createEditor({
       // The application zooms the page where a browser would zoom the whole interface.
       e.preventDefault();
       safe(() => setZoom(zoomStep(e.key === '-' || e.key === '_' ? -1 : 1)))();
-    } else if (modifier && !e.altKey && !e.shiftKey && ['0', '1', '2'].includes(e.key)) {
+    } else if (modifier && !e.altKey && !e.shiftKey && ['0', '1', '2'].includes(zoomDigit(e))) {
       // Fit page, actual size, and fit width, as desktop PDF editors bind them.
       e.preventDefault();
-      safe(() => setZoom({ 0: 'page', 1: '1', 2: 'fit' }[e.key]))();
-    } else if (modifier && e.shiftKey && !e.altKey && key === 'n') {
+      safe(() => setZoom({ 0: 'page', 1: '1', 2: 'fit' }[zoomDigit(e)]))();
+    } else if (
+      (modifier && e.shiftKey && !e.altKey && key === 'n') ||
+      (modifier && e.altKey && !e.shiftKey && goToPageKey(e))
+    ) {
+      // Ctrl/⌘ Shift N is Acrobat's binding, but Chrome, Edge, and Safari keep it for a new
+      // private window and the page never hears it; Ctrl/⌘ Alt G (Preview's) always arrives.
       e.preventDefault();
       if (pdf && pdf.numPages > 1 && !busy) safe(goToPage)();
     } else if (modifier && !e.shiftKey && !e.altKey && key === 'd') {
@@ -12141,8 +14631,34 @@ export function createEditor({
       e.preventDefault();
       if (e.shiftKey) toggleToolsPanel();
       else safe(() => toggleSidebar())();
+    } else if (
+      !modifier &&
+      !e.altKey &&
+      !typing &&
+      !claimed &&
+      pdf &&
+      !stack.continuous &&
+      !organizer.visible &&
+      (e.key === 'PageDown' || e.key === 'PageUp') &&
+      !e.target.closest?.('.page-sidebar, .tools-pane, .menu, .compare-view')
+    ) {
+      // Shown a page (or a pair) at a time, Page Down and Page Up scroll the page on view as
+      // far as it goes and then turn to the next or previous one, as PDF readers do.
+      const down = e.key === 'PageDown';
+      const { scrollTop, scrollHeight, clientHeight } = workspace;
+      if (down ? scrollTop + clientHeight < scrollHeight - 1 : scrollTop > 0) return;
+      e.preventDefault();
+      // Paging back shows the end of the page before, as paging on showed its start, so no
+      // part of a page taller than the view is passed over either way.
+      Promise.resolve(navigateBy(down ? 1 : -1)).then((moved) => {
+        if (!moved || down || destroyed || stack.continuous) return;
+        workspace.scrollTop = workspace.scrollHeight;
+        stack.quiet();
+      });
     } else if (!modifier && !e.altKey && !typing && (e.key === 'Home' || e.key === 'End')) {
-      if (!pdf || e.target.closest?.('.page-sidebar, .tools-pane, .menu')) return;
+      // In Compare files they scroll the comparison to its first or last pages instead.
+      if (!pdf || claimed || e.target.closest?.('.page-sidebar, .tools-pane, .menu, .compare-view'))
+        return;
       e.preventDefault();
       navigate(e.key === 'Home' ? 0 : pageCount - 1);
     } else if (
@@ -12150,6 +14666,7 @@ export function createEditor({
       !e.altKey &&
       !e.shiftKey &&
       !typing &&
+      !claimed &&
       !textEdit &&
       ['v', 'h'].includes(key) &&
       !e.target.closest?.('.page-sidebar, .tools-pane, .menu, .form-layer')
@@ -12170,22 +14687,54 @@ export function createEditor({
       // Ctrl Y is the Windows and Linux redo convention alongside Ctrl Shift Z.
       e.preventDefault();
       safe(() => history('redo'))();
-    } else if (e.altKey && !typing && e.key === 'ArrowRight') {
+    } else if (e.altKey && !typing && !claimed && e.key === 'ArrowRight') {
       // Alt/Option + Arrow moves the caret by word inside fields; only navigate outside them.
       e.preventDefault();
       navigateBy(1);
-    } else if (e.altKey && !typing && e.key === 'ArrowLeft') {
+    } else if (e.altKey && !typing && !claimed && e.key === 'ArrowLeft') {
       e.preventDefault();
       navigateBy(-1);
     }
   }
   window.addEventListener('keydown', onKey);
+  /**
+   * Where the tools pane or the side panel lies over the page, Escape from inside it (or from
+   * the control that opened it) closes it as it would a popover, and the focus goes back to
+   * that control. Docked beside the page they stay, as panels do.
+   */
+  function closeOverlaidPanel(target) {
+    if (!(target instanceof Node)) return false;
+    if (
+      !editorRoot.classList.contains('hide-tools') &&
+      window.matchMedia('(max-width: 1000px)').matches &&
+      (toolsPane.contains(target) || topTabs.contains(target))
+    ) {
+      const opener = topTabs.querySelector('.top-tab[aria-pressed="true"]');
+      toggleToolsPanel(false);
+      opener?.focus({ preventScroll: true });
+      return true;
+    }
+    if (
+      !editorRoot.classList.contains('hide-pages') &&
+      window.matchMedia('(max-width: 760px)').matches &&
+      (sidebar.contains(target) || sidebarTabs.contains(target))
+    ) {
+      hideSidebar();
+      sidebarTabs.querySelector('[aria-selected="true"]')?.focus({ preventScroll: true });
+      return true;
+    }
+    return false;
+  }
   /** Whether a fitted page was rendered for a workspace of another size than the current one. */
   const needsRefit = () =>
     (scaleMode === 'fit' && workspace.clientWidth !== renderedWorkspaceWidth) ||
     (scaleMode === 'page' &&
       (workspace.clientWidth !== renderedWorkspaceWidth ||
-        workspace.clientHeight !== renderedWorkspaceHeight));
+        workspace.clientHeight !== renderedWorkspaceHeight)) ||
+    (fitSizesStale &&
+      (scaleMode === 'fit' || scaleMode === 'page') &&
+      !!viewport &&
+      Math.abs(computeZoom(viewport.clone({ scale: 1 })) - zoom) > 1e-6);
   /** Defer refitting while properties are open, keeping page handles and selection stable. */
   function refitPage() {
     if (!busy && !destroyed && !properties.active && !textEdit && !noteEdit && needsRefit())
@@ -12218,6 +14767,81 @@ export function createEditor({
     },
     { passive: false },
   );
+  // On a touch screen two fingers zoom the page around the point between them, as in a PDF
+  // reader. The browser's own pinch magnified the whole application instead, pushing the tools
+  // off screen and stretching the rendered page into a blur. The page is scaled while the
+  // fingers move and drawn afresh at the new zoom once they lift.
+  let pinch = null;
+  const touchSpan = ([a, b]) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+  // Where a finger rests on something that takes touches itself (a drawing tool's surface, say),
+  // the browser never zoomed either, so neither does the page. A selected object's frame and
+  // handles are the exception: two fingers there zoom, and take back the move one began.
+  const takesTouch = (node) => {
+    if (pageImages.controls.contains(node)) return false;
+    for (let at = node; at && at !== workspace; at = at.parentElement)
+      if (getComputedStyle(at).touchAction === 'none') return true;
+    return false;
+  };
+  /** Whether a finger is on the page view. Selecting an object replaces the frame a finger went
+   * down on, which then counts by where the finger is. */
+  const inWorkspace = ({ target, clientX, clientY }) => {
+    if (target.isConnected) return workspace.contains(target);
+    const box = workspace.getBoundingClientRect();
+    return (
+      clientX >= box.left && clientX <= box.right && clientY >= box.top && clientY <= box.bottom
+    );
+  };
+  /** The pages' stretch from a pinch, kept after the fingers lift until the zoom is drawn. */
+  function clearPinchScale() {
+    if (pinch) return;
+    pageStackElement.style.transform = pageStackElement.style.transformOrigin = '';
+  }
+  function endPinch(commit) {
+    if (!pinch) return;
+    const { scale, x, y } = pinch;
+    pinch = null;
+    if (!commit || destroyed || Math.abs(scale - 1) < 0.02) return clearPinchScale();
+    const next = Math.max(0.02, Math.round(zoom * scale * 100) / 100);
+    // The stretched pages stand in until the page is laid out at the new zoom. Clearing them
+    // at once showed the old size for as long as the page took to draw, then the new one.
+    safe(() => setZoom(String(next), { x, y }))().finally(clearPinchScale);
+  }
+  workspace.addEventListener(
+    'touchstart',
+    (e) => {
+      if (e.touches.length !== 2) return endPinch(false);
+      const touches = [...e.touches];
+      if (!pdf || busy || touches.some((t) => !inWorkspace(t) || takesTouch(t.target))) return;
+      panning = null;
+      editorRoot.classList.remove('panning');
+      // A pinch started while the last one is still being drawn starts from the pages as laid out.
+      clearPinchScale();
+      const x = (touches[0].clientX + touches[1].clientX) / 2,
+        y = (touches[0].clientY + touches[1].clientY) / 2;
+      pinch = { span: touchSpan(touches) || 1, x, y, scale: 1 };
+      const box = pageStackElement.getBoundingClientRect();
+      pageStackElement.style.transformOrigin = `${x - box.left}px ${y - box.top}px`;
+    },
+    { passive: true },
+  );
+  workspace.addEventListener(
+    'touchmove',
+    (e) => {
+      if (!pinch || e.touches.length !== 2) return;
+      if (e.cancelable) e.preventDefault();
+      // Within the zoom's range; a page fitted below its smallest step does not shrink further.
+      const least = Math.min(zoom, ZOOM_LEVELS[0]),
+        most = Math.max(zoom, ZOOM_LEVELS.at(-1));
+      const wanted = (zoom * touchSpan([...e.touches])) / pinch.span;
+      pinch.scale = Math.min(most, Math.max(least, wanted)) / zoom;
+      pageStackElement.style.transform = `scale(${pinch.scale})`;
+    },
+    { passive: false },
+  );
+  workspace.addEventListener('touchend', (e) => {
+    if (e.touches.length < 2) endPinch(true);
+  });
+  workspace.addEventListener('touchcancel', () => endPinch(false));
   let resizeTimer;
   const resizeObserver = new ResizeObserver(() => {
     // Where the page starts below the tool rows: on narrow screens the navigation panel
@@ -12240,6 +14864,8 @@ export function createEditor({
     stack.destroy();
     Promise.resolve(ocrEngine?.terminate()).catch(() => {});
     document.removeEventListener('fullscreenchange', onFullscreen);
+    overlaidTools.removeEventListener('change', onOverlaidTools);
+    overlaidPages.removeEventListener('change', onOverlaidPages);
     window.removeEventListener('keydown', onSpace);
     window.removeEventListener('keyup', onSpace);
     window.removeEventListener('blur', releaseSpace);
@@ -12295,7 +14921,7 @@ export function createEditor({
     if (!destroyed) await applyInitialView().catch(() => {});
   })();
   async function applyInitialView() {
-    const doc = await PDFDocument.load(session.bytes, { updateMetadata: false });
+    const doc = await loadPdfDocument(session.bytes, { updateMetadata: false });
     if (destroyed) return;
     const view = readInitialView(doc);
     pdfaClaim = readPdfaClaim(doc);
@@ -12305,6 +14931,8 @@ export function createEditor({
       if (title) shownTitle = title;
     }
     if (view.layout !== 'default') setPageDisplay(view.layout, { remember: false });
+    // TwoPageRight and TwoColumnRight put page 1 alone, as a cover.
+    if (view.cover != null && stack.twoUp) setCoverPage(view.cover, { remember: false });
     const panel = {
       bookmarks: 'outline',
       pages: 'pages',
@@ -12322,6 +14950,9 @@ export function createEditor({
         ? Math.min(ZOOM_LEVELS.at(-1), Math.max(ZOOM_LEVELS[0], view.zoom))
         : view.zoom;
     if (asked !== 'default') await setZoom(String(asked));
+    // As for a bookmark, a place on the page (an XYZ destination's top) comes to the view's top.
+    if ((view.left != null || view.top != null) && view.page < pageCount && !destroyed)
+      await showDestination({ page: view.page, left: view.left, top: view.top });
     updateStatus();
   }
   return {
@@ -12331,7 +14962,7 @@ export function createEditor({
         session.dirty ||
         protectionDirty ||
         saving ||
-        (busy && !initializing) ||
+        (busy && !initializing && !readingOnly) ||
         pendingTextEdit() ||
         pendingNoteEdit() ||
         pageForms.draft.dirty ||

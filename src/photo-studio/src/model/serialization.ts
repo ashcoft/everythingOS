@@ -4,7 +4,7 @@ import { Assets } from "./assets";
 import { rasterMimeType } from './raster';
 import { maxIccProfileBytes, psdResourcesMimeType } from './psd-resources';
 import { validateVectorShape } from './vector';
-import { validateTextData } from './text-layer';
+import { migrateTextData, validateTextData } from './text-layer';
 import { validateDocumentPaths, validateLayerVectorMask } from './paths';
 import { psdMetadataMimeType } from './psd-metadata';
 import { inverseMaskMatrix, validatePixelMask } from './pixel-mask';
@@ -13,9 +13,10 @@ import { psdOriginalMimeType } from './psd-original';
 import { isVectorPattern } from './vector-pattern';
 import { packGrid, tilePackMimeType, unpackGrid, type TileGrid } from './tiles';
 import { validDocumentPatterns, validLayerFill } from './fill-layer';
+import { validLayerStyle } from './layer-style';
 import { validateAnnotations } from './annotations';
 import { validateComments } from '../collab/comments';
-import { validateAnimation } from './animation';
+import { packAnimation, unpackAnimation, validateAnimation, type FrameAnimation } from './animation';
 import { validateTimeline } from './video-timeline';
 import { validateVideoLayer } from './video-layer';
 import { allAudioClips } from './audio-timeline';
@@ -33,7 +34,11 @@ import { migrateGuides } from './guides';
 // Tile grids are stored as one packed asset each; the saved JSON names the pack
 // in place of the live tile map.
 type PackedRef = { pack: string };
-const maxLayers = 1000;
+// Pixel layer content as large as one RGBA buffer the browser can hold.
+const maxPixelLayerArea = 2 ** 28;
+// Projects the app can make must reopen: Duplicate Layer, Paste and opening
+// long animations as layers are not capped, so this only bounds damaged files.
+const maxLayers = 10000;
 /** Data kept beside a document's history that its saved project includes
  * (review comments), by the session's asset store; given the document being
  * saved, so documents made from it (embedded contents) do not take it along. */
@@ -68,12 +73,15 @@ export async function serialize(
   for (const c of doc.channels ?? []) c.grid = (await pack(c.grid)) as unknown as TileGrid;
   for (const p of doc.patterns ?? []) p.grid = (await pack(p.grid)) as unknown as TileGrid;
   // The active selection is session state and is not saved; channels persist.
+  doc.selection = null;
   doc.selectionMask = undefined;
+  delete doc.quickMask;
   // Content left over from deleted embedded objects is not written; a layer
   // whose content is missing still draws its own image.
   // Layers turned into pixels by any edit no longer draw embedded contents.
   for (const l of allLayers(doc.layers)) if (l.embed && l.kind !== 'image') delete l.embed;
   doc.embeds = usedEmbeds(doc);
+  if (doc.animation) doc.animation = packAnimation(doc.animation) as FrameAnimation;
   for (const l of allLayers(doc.layers)) if (l.embed && !doc.embeds?.[l.embed.contents]) delete l.embed;
   const blobOf = (id: string) => packs.get(id) ?? assets.blob(id);
   const ids = [
@@ -261,9 +269,9 @@ export function validateDocument(value: unknown): PhotoDocument {
         throw new Error('Invalid adjustment layer.');
       if ((l.clipped !== undefined && typeof l.clipped !== 'boolean') ||
         (l.fillOpacity !== undefined && !(Number.isFinite(l.fillOpacity) && l.fillOpacity >= 0 && l.fillOpacity <= 1)) ||
-        (l.style !== undefined && (!l.style || typeof l.style !== 'object')) ||
         (l.fill !== undefined && (l.kind !== 'solid' || !validLayerFill(l.fill))))
         throw new Error('Invalid layer options.');
+      if (l.style !== undefined && !validLayerStyle(l.style)) throw new Error('Invalid layer style.');
       validateBlending(l.blending);
       if (l.psdId !== undefined && (!Number.isInteger(l.psdId) || l.psdId < 0 || l.psdId > 0xffffffff))
         throw new Error('Invalid PSD layer identifier.');
@@ -274,6 +282,7 @@ export function validateDocument(value: unknown): PhotoDocument {
       if (l.textData !== undefined || l.textFrame !== undefined) {
         if (l.kind !== 'text') throw new Error('Invalid text layer kind.');
         validateTextData(l.textData);
+        if (l.textData) l.textData = migrateTextData(l.textData);
         if (l.textFrame !== undefined && !(finite(l.textFrame, ['x', 'y', 'width', 'height']) && l.textFrame.width > 0 && l.textFrame.height > 0))
           throw new Error('Invalid text frame.');
       }
@@ -282,12 +291,17 @@ export function validateDocument(value: unknown): PhotoDocument {
       validateFrame(l);
       validatePinWarp(l);
       const gen = l.generated;
-      if (gen !== undefined && (!gen || typeof gen !== 'object' || !['generate', 'edit', 'upscale', 'fill', 'expand'].includes(gen.kind) || typeof gen.prompt !== 'string' || gen.prompt.length > 4000 ||
+      if (gen !== undefined && (!gen || typeof gen !== 'object' || !['generate', 'edit', 'upscale', 'fill', 'expand', 'recompose', 'reflection', 'rotate'].includes(gen.kind) || typeof gen.prompt !== 'string' || gen.prompt.length > maxGeneratedPrompt ||
         (gen.model !== undefined && typeof gen.model !== 'string') || (gen.style !== undefined && typeof gen.style !== 'string')))
         throw new Error('Invalid generated layer information.');
       if (l.assetColorSpace !== undefined && !['document', 'srgb'].includes(l.assetColorSpace))
         throw new Error('Invalid source color space.');
-      assertSize(l.sourceWidth, l.sourceHeight);
+      // A pixel layer's size is the bounds of its content, which a transform
+      // can take past the canvas and past the document size limits.
+      if (l.kind === 'pixel') {
+        if (![l.sourceWidth, l.sourceHeight].every((n) => Number.isInteger(n) && n >= 1) || l.sourceWidth * l.sourceHeight > maxPixelLayerArea)
+          throw new Error('Invalid pixel layer size.');
+      } else assertSize(l.sourceWidth, l.sourceHeight);
       if (
         !l.transform ||
         !l.filters ||
@@ -397,6 +411,19 @@ export function validateDocument(value: unknown): PhotoDocument {
   migrateGuides(doc);
   return doc;
 }
+const maxGeneratedPrompt = 4000;
+// Generate Image kept prompts of any length with its layers, so projects saved
+// with a longer one were refused on opening. The prompt only describes how the
+// layer was made: it is cut to the limit instead.
+function shortenGeneratedPrompts(layers: unknown, depth = 0) {
+  if (!Array.isArray(layers) || depth > 12) return;
+  for (const l of layers as ({ generated?: { prompt?: unknown }; children?: unknown } | null)[]) {
+    const gen = l?.generated;
+    if (gen && typeof gen === 'object' && typeof gen.prompt === 'string' && gen.prompt.length > maxGeneratedPrompt)
+      gen.prompt = gen.prompt.slice(0, maxGeneratedPrompt);
+    shortenGeneratedPrompts(l?.children, depth + 1);
+  }
+}
 /** Read a .photo project. With `into`, its assets are added to an existing
  * store (assets already present keep their data; IDs are immutable content). */
 export async function deserialize(
@@ -415,6 +442,9 @@ export async function deserialize(
     assets: { id: string; size: number; type: string }[];
     sidecars?: Record<string, unknown>;
   };
+  const read = data.document as { animation?: unknown; layers?: unknown } | null;
+  if (read && typeof read === 'object' && read.animation !== undefined) read.animation = unpackAnimation(read.animation);
+  if (read && typeof read === 'object') shortenGeneratedPrompts(read.layers);
   const document = validateDocument(data.document),
     assets = into ?? new Assets();
   if (data.sidecars && typeof data.sidecars === 'object')
@@ -428,13 +458,16 @@ export async function deserialize(
   let offset = 12 + length;
   const packs = new Map<string, Blob>();
   try {
-    // Up to two image/mask assets per supported layer, plus three document
-    // assets and three per embedded object.
-    // Altered video frames are one tile pack each.
-    // Audio clips add at most one file each.
+    // At most ten assets per layer (tile packs of its pixels, mask, Live
+    // Filter source and mask; its image, mask, pixel mask, Pin Warp source,
+    // footage and pattern files), one pack per channel and pattern, three
+    // document assets and three per embedded object. Altered video frames
+    // are one tile pack each; audio clips add at most one file each.
+    const layers = allLayers(document.layers).length;
     const altered = allLayers(document.layers).reduce((n, l) => n + Object.keys(l.video?.altered ?? {}).length, 0);
     const audio = document.timeline ? allAudioClips(document.timeline).length : 0;
-    if (!Array.isArray(data.assets) || data.assets.length > maxLayers * 3 + 64 + Object.keys(document.embeds ?? {}).length * 3 + altered + audio)
+    const packed = (document.channels?.length ?? 0) + (document.patterns?.length ?? 0);
+    if (!Array.isArray(data.assets) || data.assets.length > layers * 10 + packed + 64 + Object.keys(document.embeds ?? {}).length * 3 + altered + audio)
       throw new Error("Invalid asset table.");
     const assetIds = new Set<string>();
     for (const a of data.assets) {

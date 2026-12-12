@@ -23,18 +23,21 @@ import { FindBar } from './find.js';
 import { Dictation } from './dictation.js';
 import { createAi } from './assist.js';
 import { KeyTips } from './keytips.js';
+import { appsButton, closeAppsPanel, destroyAppsPanel } from './apps-panel.js';
+import { userMenu, USER_MENU_TAG } from './user-menu.js';
 
 /**
  * The application controller: owns navigation state and wires the store,
  * the navigation panes, the ribbon and the page editor together.
  */
 export class App {
-  constructor(root, { store, user, env = 'web', onSignOut, readOnlyView = false }) {
+  constructor(root, { store, user, env = 'web', onSignOut, onSessionChange, readOnlyView = false }) {
     this.root = root;
     this.store = store;
     this.user = user;
     this.env = env;
     this.onSignOut = onSignOut;
+    this.onSessionChange = onSessionChange;
     this.readOnlyView = readOnlyView;
     const p = prefs();
     this.state = {
@@ -60,6 +63,7 @@ export class App {
     this.build();
     this.bindStore();
     this.bindKeys();
+    this.bindDriveDrops();
     this.keytips = new KeyTips(this);
     installTooltips(document);
     this.removeThemeListener = onThemeChange(() => this.themeChanged());
@@ -78,6 +82,8 @@ export class App {
     this.disposers = [];
     this.editor.destroy();
     this.removeThemeListener?.();
+    destroyAppsPanel();
+    this.userMenu?.dispose();
     document.getElementById('tag-styles')?.remove();
   }
 
@@ -106,9 +112,19 @@ export class App {
     this.syncBtn = h('button.icon-btn.sync-btn', { type: 'button', 'aria-label': 'All changes saved', 'data-tip': 'All changes saved', 'data-status': 'saved', onclick: () => this.syncNow() }, icon('cloudCheck', 18));
     this.shareBtn = h('button.share-btn', { type: 'button', 'data-tip': 'Share', 'aria-label': 'Share', onclick: () => this.runCommand('share') }, icon('share', 16), h('span', 'Share'));
     this.mobileMore = h('button.icon-btn.mobile-only', { type: 'button', 'aria-label': 'More commands' }, icon('more', 20));
+    // Where puter.js has <puter-user-menu> (user-menu.js), it ends the title bar with the Apps launcher and the
+    // account, and the app's own Apps button and the rail's account button stand down. Its Sign out is the app's,
+    // which saves first; a sign-in or sign-out it did by itself reaches the app as a session change.
+    this.userMenu = userMenu({ env: this.env, onSignOut: this.onSignOut ? () => this.signOut() : null, onSessionChange: () => this.onSessionChange?.() });
+    // Otherwise Puter's apps, just left of the right-most control (Share; More on phones).
+    this.appsBtn = this.userMenu ? null : appsButton({ env: this.env });
     this.mobileMore.addEventListener('click', () => {
       if (this.mobileMore._menuJustClosed) return;
-      openMenu(this.mobileMore, [...fileMenu(this), { type: 'sep' }, ...this.accountItems()], { label: 'More commands', align: 'end' });
+      closeAppsPanel();
+      // Phones have no rail, so More carries the account menu too. Beside the element only its Theme, Keyboard
+      // Shortcuts and About would be left, and the File menu has all three.
+      const items = this.userMenu ? fileMenu(this) : [...fileMenu(this), { type: 'sep' }, ...this.accountItems()];
+      openMenu(this.mobileMore, items, { label: 'More commands', align: 'end' });
     });
     this.titlebar = h('header.titlebar', { role: 'banner' },
       h('div.titlebar-start',
@@ -117,7 +133,7 @@ export class App {
         h('span.desktop-only', { style: { display: 'contents' } }, this.undoBtn, this.redoBtn, moreBtn),
       ),
       this.titleText,
-      h('div.titlebar-end', this.syncBtn, this.shareBtn, this.mobileMore),
+      h('div.titlebar-end', this.syncBtn, this.appsBtn, this.shareBtn, this.mobileMore, this.userMenu),
     );
 
     // Ribbon
@@ -139,10 +155,12 @@ export class App {
     this.avatar = h('button.avatar-btn', { type: 'button', 'aria-label': 'Account', 'data-tip': this.user?.username || 'Account', 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, this.initials());
     this.avatar.addEventListener('click', () => {
       if (this.avatar._menuJustClosed) return;
+      closeAppsPanel();
       const r = this.avatar.getBoundingClientRect();
       openMenu({ x: r.right + 6, y: r.bottom }, this.accountItems(), { label: 'Account' });
     });
-    this.rail.append(...Object.values(this.railButtons), h('span.rail-spacer'), this.avatar);
+    this.rail.append(...Object.values(this.railButtons), h('span.rail-spacer'));
+    if (!this.userMenu) this.rail.append(this.avatar);
 
     this.nav = new Nav(this);
     this.search = new SearchPanel(this);
@@ -205,7 +223,7 @@ export class App {
   }
 
   async loadAvatar() {
-    if (!this.user || typeof puter === 'undefined' || !puter.auth?.getProfilePicture) return;
+    if (this.userMenu || !this.user || typeof puter === 'undefined' || !puter.auth?.getProfilePicture) return;
     try {
       const pic = await puter.auth.getProfilePicture();
       if (pic) this.avatar.replaceChildren(h('img', { src: pic, alt: '' }));
@@ -327,13 +345,25 @@ export class App {
     this.store.on('change', (e) => {
       if (e.type === 'page-title') return;
       this.renderNav();
+      // A section that locks takes its text off the screen everywhere, not
+      // only off the page: the tag summary, an Assist answer and the
+      // reading view may still show it. (Search follows every change.)
+      if (e.type === 'lock') {
+        this.reader?.close();
+        if (!this.taskPanes.el.hidden) this.taskPanes.render();
+      }
+      // The notebook was merged with what another window saved: the open
+      // page or section may be gone, or locked, there.
+      if (e.type === 'merged') this.ensureSelection();
     });
     this.store.on('status', (s) => this.updateSync(s));
     this.store.on('assets-renamed', ({ id, map }) => {
       if (this.editor.page?.id === id) this.editor.renameAssets(map);
     });
     this.store.on('page-replaced', async ({ id }) => {
-      if (id === this.state.pageId) await this.editor.open(await this.store.loadPage(id));
+      if (id !== this.state.pageId) return;
+      await this.editor.open(await this.store.loadPage(id));
+      this.find.refresh();
     });
     this.listen(window, 'beforeunload', (e) => {
       this.editor.flush();
@@ -350,11 +380,18 @@ export class App {
       if (document.visibilityState === 'hidden') {
         this.editor.flush();
         this.store.flush();
-      } else this.refreshFromCloud();
+      } else {
+        this.store.markStale();
+        this.refreshFromCloud();
+      }
     });
     // Switching between visible windows (or Puter app windows) changes
-    // focus, not visibility.
-    this.listen(window, 'focus', () => this.refreshFromCloud());
+    // focus, not visibility. Another window may have saved meanwhile: until
+    // the refresh has looked, a save here merges instead of writing over it.
+    this.listen(window, 'focus', () => {
+      this.store.markStale();
+      this.refreshFromCloud();
+    });
     this.refreshFromCloud = debounce(async () => {
       try {
         if (await this.store.refresh()) this.ensureSelection();
@@ -663,7 +700,10 @@ export class App {
     clearTimeout(this.lockTimer);
     if (!this.store.keys.size) return;
     this.lockTimer = setTimeout(() => {
-      if (this.store.keys.size) this.lockAll();
+      // A recording in progress is use: locking would close the page it
+      // goes on. Ask again in ten minutes.
+      if (this.recorder) this.touchProtected();
+      else if (this.store.keys.size) this.lockAll();
     }, 10 * 60 * 1000);
   }
 
@@ -999,9 +1039,12 @@ export class App {
   bindEditor() {
     const ed = this.editor;
     ed.on('selection', () => this.updateFormatSoon());
+    const refind = debounce(() => this.find.refresh(), 200);
     ed.on('change', () => {
       this.updateTitle();
       this.updateFormatSoon();
+      // An open Find bar follows the edit instead of pointing at old text.
+      if (!this.find.el.hidden) refind();
     });
     ed.on('insert-failed', ({ file, err }) => toast(`Couldn't insert ${file.name || 'the file'}: ${err?.message || 'upload failed'}`, { kind: 'error' }));
     ed.on('title-input', (title) => {
@@ -1123,6 +1166,8 @@ export class App {
       this.updateFormatState();
     };
     const openList = () => {
+      // The press that closed the open list is not a request to open it again.
+      if (wrap._menuJustClosed) return;
       const items = isName
         ? FONTS.map((f) => ({ label: f.label, radio: true, checked: this.format.fontName === f.label, run: () => apply(f.label) }))
         : SIZES.map((s) => ({ label: String(s), radio: true, checked: this.format.fontSize === s, run: () => apply(s) }));
@@ -1132,6 +1177,8 @@ export class App {
     btn.addEventListener('mousedown', (e) => e.preventDefault());
     btn.addEventListener('click', openList);
     input.addEventListener('keydown', (e) => {
+      // Keys pressed while an input method is composing belong to it.
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         apply(input.value);
@@ -1195,6 +1242,8 @@ export class App {
       show();
     };
     input.addEventListener('keydown', (e) => {
+      // Keys pressed while an input method is composing belong to it.
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         showNow();
@@ -1256,7 +1305,8 @@ export class App {
         this.cycleRegions(e.shiftKey ? -1 : 1);
         return;
       }
-      const inField = e.target.closest?.('input, textarea, select');
+      // Keys from inside <puter-user-menu> arrive as the element's: its menu's arrows, Enter and Escape are its own.
+      const inField = e.target.closest?.(`input, textarea, select, ${USER_MENU_TAG}`);
       for (const c of shortcutCommands) {
         if (!matchShortcut(e, c.key)) continue;
         // Plain typing keys stay in form fields.
@@ -1312,22 +1362,19 @@ export class App {
       if (navigator.clipboard?.read) {
         const items = await navigator.clipboard.read();
         for (const item of items) {
+          // Everything the item offers goes to the editor's own paste, which
+          // picks the same way as Ctrl+V: copied cells or text come with a
+          // picture of themselves, and the picture is not what was copied.
+          const dt = new DataTransfer();
           const imageType = item.types.find((t) => t.startsWith('image/'));
-          if (imageType) {
-            const blob = await item.getType(imageType);
-            this.editor.restoreRange();
-            await this.editor.insertImage(new File([blob], `pasted.${imageType.split('/')[1]}`, { type: imageType }));
-            return;
-          }
-          if (item.types.includes('text/html') || item.types.includes('text/plain')) {
-            const dt = new DataTransfer();
-            if (item.types.includes('text/html')) dt.setData('text/html', await (await item.getType('text/html')).text());
-            if (item.types.includes('text/plain')) dt.setData('text/plain', await (await item.getType('text/plain')).text());
-            this.editor.restoreRange();
-            const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
-            document.activeElement.dispatchEvent(ev);
-            return;
-          }
+          if (imageType) dt.items.add(new File([await item.getType(imageType)], `pasted.${imageType.split('/')[1]}`, { type: imageType }));
+          if (item.types.includes('text/html')) dt.setData('text/html', await (await item.getType('text/html')).text());
+          if (item.types.includes('text/plain')) dt.setData('text/plain', await (await item.getType('text/plain')).text());
+          if (!dt.items.length) continue;
+          this.editor.restoreRange();
+          const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+          document.activeElement.dispatchEvent(ev);
+          return;
         }
       }
       throw new Error('no clipboard access');
@@ -1382,7 +1429,10 @@ export class App {
   // ------------------------------------------------------------ feature entry points
 
   copyLink(kind, id) {
-    const url = `${location.origin}${location.pathname}${location.search}#${kind}=${id}`;
+    // Without the query string, like the link in the Share dialog: inside
+    // Puter it holds the app window's launch parameters, which are not part
+    // of a link to keep or pass on.
+    const url = `${location.origin}${location.pathname}#${kind}=${id}`;
     navigator.clipboard?.writeText(url).then(() => toast('Link copied'), () => toast("Couldn't copy the link."));
   }
 
@@ -1486,6 +1536,34 @@ export class App {
 
   exportNotebook() {
     return features.exportNotebook(this, this.state.notebookId);
+  }
+
+  importFromCloud() {
+    return features.importFromCloud(this);
+  }
+
+  /** Double-click or Open with on the Puter desktop, in a desktop window or a browser tab it opened. */
+  openLaunchItems(items) {
+    return features.openLaunchItems(this, items);
+  }
+
+  /**
+   * Files dragged in from a Puter desktop folder don't come the browser's
+   * way: the SDK dispatches a drop of its own on the element under the
+   * pointer, with the drive entries and the point in its detail and no
+   * dataTransfer. On the page they go in as a drop from this device does;
+   * anywhere else they are opened (imported).
+   */
+  bindDriveDrops() {
+    this.listen(window, 'drop', (e) => {
+      const items = e.detail?.items;
+      if (e.dataTransfer || !Array.isArray(items)) return;
+      e.preventDefault();
+      if (document.querySelector('dialog[open]')) return;
+      const ed = this.editor;
+      if (ed.page && !ed.readOnly && ed.scroller.contains(e.target)) features.dropDriveItems(this, items, { target: e.target, clientX: e.detail.clientX, clientY: e.detail.clientY }).catch((err) => this.reportError(err));
+      else features.openDriveItems(this, items).catch((err) => this.reportError(err));
+    });
   }
 
   importFiles() {

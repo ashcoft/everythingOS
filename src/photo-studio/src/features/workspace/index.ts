@@ -10,6 +10,7 @@ import {
 } from './layouts';
 import { installToolPresets } from './tool-presets';
 import { installStatusBar } from './status-bar';
+import { installEditorMode } from './editor-mode';
 import { lazy, lazyRun } from '../../app/lazy';
 
 // Editors and the Preset Manager load on first use.
@@ -34,13 +35,16 @@ function load<T>(key: string, fallback: T): T {
     return fallback;
   }
 }
+/** Store a value; false when the browser refused it (full or blocked storage). */
 function store(key: string, value: unknown) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
+    return true;
   } catch {
-    /* Optional. */
+    return false;
   }
 }
+const UNSTORED = 'This browser could not store it (its storage is full or turned off), so it lasts until the page is closed.';
 const registered = (): [string, PanelLocation][] => [...panels.values()].map((p) => [p.id, p.location]);
 
 export function installWorkspace(e: Editor) {
@@ -67,6 +71,7 @@ export function installWorkspace(e: Editor) {
     if (s.shortcuts) setCustomShortcuts(s.shortcuts);
     if (s.toolbar) setToolbarLayout(s.toolbar);
     if (s.menus) setMenuCustomization(s.menus);
+    if (s.bottom && !e.dock.isVisible(s.bottom)) e.dock.show(s.bottom);
     e.toolbar.render();
     e.update();
   };
@@ -128,9 +133,9 @@ export function installWorkspace(e: Editor) {
         if (v.toolbar === 'yes') snapshot.toolbar = structuredClone(toolbarLayout());
         if (v.menus === 'yes') snapshot.menus = structuredClone(menuCustomization());
         state = saveWorkspace(state, name, snapshot, `user-${crypto.randomUUID()}`);
-        save();
+        const stored = save();
         refreshLabels();
-        e.message(`Workspace “${name}” saved.`);
+        e.message(stored ? `Workspace “${name}” saved.` : `Workspace “${name}” set up. ${UNSTORED}`);
       },
     },
     {
@@ -194,8 +199,9 @@ export function installWorkspace(e: Editor) {
     },
     { id: 'help.system-info', label: 'System Info…', recordable: false, description: 'Graphics, memory and browser capabilities', ...lazyRun(systemInfo, (m, e) => m.showSystemInfo(e)) },
   );
-  installToolPresets();
+  installToolPresets(e);
   installStatusBar(e);
+  installEditorMode(e);
   refreshLabels();
 
   // The dock exists once the workspace chrome is built (after features install).

@@ -1,16 +1,20 @@
 import { isVectorGradient } from "../model/vector-gradient";
 import { gradientStop } from "../model/gradient-edit";
 import { hasMask } from '../model/masks';
+import { activeLayerStyle } from '../model/layer-style';
 import type { Editor } from '../editor';
-import { assertEditable, groupLayers, reorderLayers, selectedRoots } from '../model/layers';
+import { assertEditable, groupLayers, placeDuplicates, reorderLayers, selectedRoots, visibleRows } from '../model/layers';
 import { placeDuplicateArtboards } from '../model/artboard';
+import { releaseBackground } from '../model/housekeeping';
 import { Renderer } from '../renderer/renderer';
+import { shownInLayerList } from '../features/panels/layers';
 import {
   allLayers,
   containerOf,
   cropDocument,
   defaultFilters,
   layer,
+  MAX_LAYERS,
   newDocument,
   resizeDocument,
   type Layer,
@@ -19,7 +23,7 @@ import { deserialize, serialize } from '../model/serialization';
 import { Assets, escapeXML } from '../model/assets';
 import { readRGBA } from '../model/tiles';
 import { PsdPreviewEditError, readOriginalPsd, saveOriginalPsd } from '../model/psd-original';
-import { download, puter, canSignOut } from '../persistence/puter';
+import { download, puter, canSignOut, signedOut } from '../persistence/puter';
 import { formDialog, information } from './dialog';
 export async function importFile(e: Editor, blob: Blob, name: string) {
   e.transform.apply();
@@ -93,16 +97,40 @@ export async function importFile(e: Editor, blob: Blob, name: string) {
   e.message('Image imported');
   return true;
 }
-function cloneLayer(l: Layer): Layer {
+/** Layers panel option: duplicates get " copy" after their name. */
+export const duplicateNaming = { addCopy: true };
+export function cloneLayer(l: Layer): Layer {
   const copy = structuredClone(l);
   for (const item of allLayers([copy])) {
     item.id = crypto.randomUUID();
     delete item.psdId;
   }
-  copy.name += ' copy';
+  if (duplicateNaming.addCopy) copy.name += ' copy';
+  // A document has one Background; its copy is an ordinary layer.
+  if (copy.background) releaseBackground(copy);
   return copy;
 }
+/** Duplicate the selected layers above themselves as one step; `name`
+ * names the copy when a single layer is duplicated. */
+export function duplicateSelected(e: Editor, name?: string) {
+  const roots = e.selectedLayers;
+  if (!roots.length) return;
+  assertEditable(e.doc, roots);
+  if (allLayers(e.doc.layers).length + allLayers(roots).length > MAX_LAYERS)
+    throw new Error(`A document can contain up to ${MAX_LAYERS} layers.`);
+  const copies = roots.map(cloneLayer);
+  if (name && copies.length === 1) copies[0].name = name;
+  e.command('Duplicate layers', (d) => {
+    placeDuplicates(d, roots, copies);
+    placeDuplicateArtboards(d, copies);
+  });
+  e.selectLayers(copies.map((l) => l.id));
+  e.update();
+}
 export async function performAction(e: Editor, action: string): Promise<void> {
+  // A committed transform may still be storing its assets. Undo must target
+  // that edit, not the history step that happened to precede it.
+  if (action === 'undo' || action === 'redo') await e.session.waitForEdits();
   if (e.transform.dragging && !e.transform.active) {
     e.transform.cancel();
     if (action === 'undo' || action === 'redo') return;
@@ -316,6 +344,7 @@ export async function performAction(e: Editor, action: string): Promise<void> {
           if (v) {
             p.auth.signOut();
             e.storage.reset();
+            signedOut();
             e.message('Signed out');
           }
         } else information('Puter account', `<p>Signed in as ${escapeXML(user.username)}</p>`);
@@ -393,32 +422,38 @@ export async function performAction(e: Editor, action: string): Promise<void> {
       break;
     case 'delete': {
       assertEditable(e.doc, e.selectedLayers);
+      // The layer below the deleted ones (or else above them) becomes the
+      // selection, so deleting can continue down the stack. A filtered or
+      // isolated Layers list offers only its own rows: a layer it hides is
+      // never selected (and deleted next) unseen.
+      const gone = new Set(allLayers(e.selectedLayers).map((l) => l.id));
+      const rows = visibleRows(e.doc.layers, e.collapsedGroups).filter(
+        (l) => gone.has(l.id) || shownInLayerList(e, l),
+      );
+      const first = rows.findIndex((l) => gone.has(l.id));
+      const last = rows.length - 1 - [...rows].reverse().findIndex((l) => gone.has(l.id));
+      const next =
+        rows.slice(last + 1).find((l) => !gone.has(l.id)) ??
+        rows
+          .slice(0, Math.max(0, first))
+          .reverse()
+          .find((l) => !gone.has(l.id));
+      const before = e.doc;
       e.command('Delete layers', (d) => {
         for (const l of selectedRoots(d.layers, e.selectedIds)) {
           const list = containerOf(d.layers, l.id)!;
           list.splice(list.indexOf(l), 1);
         }
       });
+      if (e.doc !== before && next) {
+        e.selectLayers([next.id]);
+        e.update();
+      }
       break;
     }
-    case 'duplicate': {
-      const roots = e.selectedLayers;
-      if (!roots.length) break;
-      assertEditable(e.doc, roots);
-      if (allLayers(e.doc.layers).length + allLayers(roots).length > 200)
-        throw new Error('A document can contain up to 200 layers.');
-      const copies = roots.map(cloneLayer);
-      e.command('Duplicate layers', (d) => {
-        roots.forEach((l, i) => {
-          const list = containerOf(d.layers, l.id)!;
-          list.splice(list.findIndex((item) => item.id === l.id) + 1, 0, copies[i]);
-        });
-        placeDuplicateArtboards(d, copies);
-      });
-      e.selectLayers(copies.map((l) => l.id));
-      e.update();
+    case 'duplicate':
+      duplicateSelected(e);
       break;
-    }
     case 'raise':
     case 'lower':
       e.command('Reorder layers', (d) => reorderLayers(d, e.selectedIds, action === 'raise'));
@@ -439,20 +474,41 @@ export async function performAction(e: Editor, action: string): Promise<void> {
         groups.some(
           (l) =>
             l.opacity !== 1 ||
-            l.blend !== 'normal' ||
+            // Pass Through (the default of new groups) composites the
+            // children as if they were not grouped.
+            (l.blend !== 'normal' && l.blend !== 'pass through') ||
             hasMask(l) ||
+            !!l.maskGrid ||
+            !!l.vectorMask ||
+            !!activeLayerStyle(l) ||
             Object.values(l.filters).some(Boolean),
         )
       )
         throw new Error(
-          'Reset group adjustments, masks, opacity and blend mode before ungrouping.',
+          'Clear the group’s mask, layer style, adjustments, opacity and blend mode before ungrouping.',
         );
+      // A clipped group's layers join its clipping group in its place, which
+      // shows them as before unless some of them clip to each other inside it.
+      if (groups.some((l) => l.clipped && l.children.some((c) => c.clipped)))
+        throw new Error('Release the clipping masks inside the clipped group before ungrouping it.');
+      // Layers clipped to the group would clip to its top layer alone.
+      const clipBase = (g: Layer) => {
+        const list = containerOf(e.doc.layers, g.id)!;
+        const only = g.children.length === 1 && !g.children[0].clipped;
+        return !only && !!list[list.indexOf(g) + 1]?.clipped;
+      };
+      if (groups.some(clipBase))
+        throw new Error('Release the clipping mask above the group before ungrouping it.');
       const ids = groups.flatMap((l) => l.children.map((c) => c.id));
       e.command('Ungroup layers', (d) => {
         for (const group of groups) {
           const list = containerOf(d.layers, group.id)!;
           const index = list.findIndex((l) => l.id === group.id);
-          list.splice(index, 1, ...list[index].children);
+          const g = list[index];
+          if (g.clipped) for (const c of g.children) c.clipped = true;
+          // A hidden group's layers stay hidden.
+          if (!g.visible) for (const c of g.children) c.visible = false;
+          list.splice(index, 1, ...g.children);
         }
       });
       if (groups.length) e.selectLayers(ids);

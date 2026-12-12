@@ -15,9 +15,11 @@ const parseDes = (d) => {
  */
 export function planAnnotation(sheets, lib, { order = 'across', reset = false } = {}) {
   const used = new Map();
+  const kept = new Set();
   const pending = [];
+  // The designator's own leading letters ('R?' -> R, 'U1A' -> U), else the library's.
   const prefixOf = (o) => {
-    const p = parseDes(o.designator)?.prefix || (o.designator || '').replace(/[^A-Za-z_]/g, '');
+    const p = parseDes(o.designator)?.prefix || /^[A-Za-z_]+/.exec(o.designator || '')?.[0];
     return p || lib[o.comp]?.prefix || 'U';
   };
   sheets.forEach((s, si) => {
@@ -28,6 +30,10 @@ export function planAnnotation(sheets, lib, { order = 'across', reset = false } 
         let set = used.get(d.prefix);
         if (!set) used.set(d.prefix, (set = new Set()));
         if (!set.has(d.n)) { set.add(d.n); continue; }
+      } else if (!reset && o.designator && !/\?$/.test(o.designator) && !kept.has(o.designator)) {
+        // A unique custom designator (U1A, J_PWR) is annotated already.
+        kept.add(o.designator);
+        continue;
       }
       pending.push({ sheetIndex: si, sheetId: s.id, o, prefix: prefixOf(o) });
     }
@@ -63,4 +69,34 @@ export function nextDesignator(sheets, prefix) {
   let n = 1;
   while (set.has(n)) n++;
   return `${prefix}${n}`;
+}
+
+/**
+ * Hands out free designators for many new parts with one pass over the
+ * sheets: each call returns the next free one for its prefix and reserves it.
+ */
+export function designatorAllocator(sheets) {
+  const used = new Map();
+  const entry = (prefix) => {
+    let e = used.get(prefix);
+    if (!e) used.set(prefix, (e = { set: new Set(), n: 1 }));
+    return e;
+  };
+  for (const s of sheets) for (const o of s.objects) {
+    if (o.t !== 'part') continue;
+    const d = parseDes(o.designator);
+    if (d) entry(d.prefix).set.add(d.n);
+  }
+  const next = (prefix) => {
+    const e = entry(prefix);
+    while (e.set.has(e.n)) e.n++;
+    e.set.add(e.n);
+    return `${prefix}${e.n}`;
+  };
+  /** Marks a designator a new part keeps (R7) as taken. */
+  next.reserve = (designator) => {
+    const d = parseDes(designator);
+    if (d) entry(d.prefix).set.add(d.n);
+  };
+  return next;
 }

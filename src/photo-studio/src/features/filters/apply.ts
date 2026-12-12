@@ -9,11 +9,12 @@ import { intersectRect, type TileGrid } from '../../model/tiles';
 import type { BlendMode } from '../../imaging/blend';
 import type { IRect, ParamValues } from '../../imaging/types';
 import { hexRgb, pixelTarget, previewTarget, type PixelTarget } from '../pixels';
-import { GALLERY_ID, filterOp, normalizeFor, stackMargin } from './catalog';
+import { layerLock } from '../../model/locks';
+import { GALLERY_ID, filterOp, normalizeFor, selectionMargin } from './catalog';
 import { filterLabel } from './menu';
 import { Lane, isCancel, registerSource, releaseSource } from './client';
 import type { StackContext, StackEntry } from './stack';
-import { gridPayload, mergeTiles, type TileResult } from './tilepack';
+import { gridHasTransparent, gridPayload, mergeTiles, type TileResult } from './tilepack';
 import { progressHud } from './hud';
 
 export type Session = {
@@ -27,9 +28,13 @@ export type Session = {
   selBounds: IRect | null;
   seed: number;
   live?: { layerId: string; filters: LiveFilter[]; index: number; mask?: TileGrid; newMask?: TileGrid };
+  // Last answer of the transparency check behind the selection margin.
+  clear?: { key: string; value: boolean };
+  // The target layer's transparency is locked: filters keep its alpha.
+  keepAlpha?: boolean;
 };
-export { filterState, isLiveLayer, type FadeInfo } from './state';
-import { filterState, isLiveLayer } from './state';
+export { filterState, isLiveLayer, liveRect, type FadeInfo } from './state';
+import { filterState, isLiveLayer, liveRect } from './state';
 
 let keys = 0;
 export const randomSeed = () => (Math.random() * 0xffffffff) >>> 0;
@@ -65,8 +70,18 @@ function load(s: Session) {
  * bounds grown by the filter's reach (with slack so slider drags rarely reload). */
 function regionFor(s: Session, entries: StackEntry[], slack: boolean): IRect {
   const canvas = canvasRect(s.e.doc);
-  if (s.live || !s.selBounds) return canvas;
-  const m = stackMargin(entries);
+  if (s.live) return s.rect;
+  if (!s.selBounds) return canvas;
+  const sel = s.selBounds;
+  // Filters that fill transparent pixels read further only next to them.
+  const m = selectionMargin(entries, (margin) => {
+    if (s.base.channels !== 4) return false;
+    const r = intersectRect(grow(sel, margin), canvas);
+    if (!r) return false;
+    const key = `${r.x},${r.y},${r.width},${r.height}`;
+    if (s.clear?.key !== key) s.clear = { key, value: gridHasTransparent(s.e.assets.tiles, s.base, r) };
+    return s.clear.value;
+  });
   if (m === undefined) return canvas;
   return intersectRect(grow(s.selBounds, slack ? Math.ceil(m * 1.5) + 32 : m), canvas) ?? canvas;
 }
@@ -111,19 +126,33 @@ export async function openSession(e: Editor, opId: string, params: ParamValues, 
     // A selection made before the first masked filter becomes the filter mask.
     const sel = selectionGrid(doc, e.assets.tiles);
     if (!editing && !layer.liveMask && sel && selectionBounds(doc, sel)) mask = newMask = sel;
-    const s: Session = { e, target: { kind: 'pixels', layer, grid: layer.pixels! }, base: layer.liveSource, rect: canvasRect(doc), key: '', selection: null, selBounds: null, seed: filters[index].seed, live: { layerId: layer.id, filters, index, mask, newMask } };
+    const s: Session = { e, target: { kind: 'pixels', layer, grid: layer.pixels! }, base: layer.liveSource, rect: liveRect(doc, layer.liveSource), key: '', selection: null, selBounds: null, seed: filters[index].seed, live: { layerId: layer.id, filters, index, mask, newMask } };
     load(s);
     return s;
   }
   const target = await pixelTarget(e, { create: false });
   if (!target) return;
-  const selection = selectionGrid(e.doc, e.assets.tiles);
+  // In Quick Mask mode the mask is the selection being edited.
+  const selection = target.kind === 'quick-mask' ? null : selectionGrid(e.doc, e.assets.tiles);
   const selBounds = selection ? selectionBounds(e.doc, selection) : null;
   if (selection && !selBounds) {
     e.message('No pixels are selected.');
     return;
   }
-  const s: Session = { e, target, base: target.grid, rect: canvasRect(e.doc), key: '', selection, selBounds, seed: randomSeed() };
+  // Like brushes and fills, filters keep the alpha of a layer whose
+  // transparency is locked.
+  const keep = target.kind === 'pixels' && layerLock(e.doc.layers, target.layer.id, 'transparency');
+  const s: Session = {
+    e,
+    target,
+    base: target.grid,
+    rect: canvasRect(e.doc),
+    key: '',
+    selection,
+    selBounds,
+    seed: randomSeed(),
+    keepAlpha: keep,
+  };
   s.rect = regionFor(s, [{ id: opId, params }], true);
   load(s);
   return s;
@@ -137,7 +166,11 @@ export function sessionEntries(s: Session, opId: string, params: ParamValues, bl
     return { id: f.id, params: cur ? params : normalizeFor(f.id, f.params), enabled: f.enabled, opacity: b.opacity, blend: toMode(b.blend), seed: f.seed };
   });
 }
-export const runFlags = (s: Session) => ({ useSelection: !s.live && !!s.selection, useMask: !!s.live?.mask });
+export const runFlags = (s: Session) => ({
+  useSelection: !s.live && !!s.selection,
+  useMask: !!s.live?.mask,
+  keepAlpha: !s.live && !!s.keepAlpha,
+});
 export function sessionDoc(s: Session, grid: TileGrid) {
   return previewTarget(s.e, s.target, grid);
 }
@@ -162,7 +195,6 @@ export function commitSession(s: Session, grid: TileGrid, opId: string, params: 
     filterState.fade = undefined;
   } else {
     const before = s.base;
-    if (s.target.kind === 'quick-mask') e.settings.quickMask = grid;
     commitTargetGrid(e, s.target, grid, label);
     filterState.fade = { doc: e.doc, quick: s.target.kind === 'quick-mask' ? grid : undefined, label, target: s.target, before, after: grid, rect: s.rect };
   }
@@ -170,7 +202,9 @@ export function commitSession(s: Session, grid: TileGrid, opId: string, params: 
 }
 function commitTargetGrid(e: Editor, target: PixelTarget, grid: TileGrid, label: string) {
   if (target.kind === 'quick-mask') {
-    e.update();
+    e.command(label, (d) => {
+      d.quickMask = grid;
+    });
     return;
   }
   const id = target.layer.id;

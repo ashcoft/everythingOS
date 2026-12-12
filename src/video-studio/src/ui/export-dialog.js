@@ -13,7 +13,7 @@ import { audibleClips } from '../engine/scene.js';
 import {
   RESOLUTIONS, FRAME_RATES, BITRATE_LEVELS, VIDEO_CODECS, CONTAINERS, AUDIO_FORMATS, DEFAULT_SETTINGS,
   outputSize, videoBitrate, estimateSize, reconcile, audioCodecFor, detectCapabilities, exportProject, renderStill,
-  describeError, formatBytes, safeFileName, renderFrames,
+  describeError, formatBytes, safeFileName, renderFrames, WAV_MAX_US, WAV_TOO_LONG,
 } from '../engine/exporter.js';
 import { sliceProject, exportSpan } from '../model/slice.js';
 import { GifWriter } from '../media/gif.js';
@@ -28,10 +28,14 @@ const pickedFps = new Map();
 
 const signedIn = (ctx) => ctx.library?.backend?.kind === 'puter' && typeof puter !== 'undefined';
 
-/** Settings worth remembering on this device (not the per-project name). */
+/**
+ * Settings worth remembering on this device: not the per-project name, and not what to
+ * export. A remembered "Selected clip" would quietly export only part of the next video.
+ */
 function remember(s) {
-  const { name, ...rest } = s;
+  const { name, scope, ...rest } = s;
   void name;
+  void scope;
   setPref('exportSettings', rest);
 }
 
@@ -99,7 +103,15 @@ async function exportGif(project, library, s, { signal, onProgress }) {
     gif.addFrame(g.getImageData(0, 0, width, height).data, 1000 / s.gifFps);
     n = f.index + 1;
     const elapsed = (performance.now() - started) / 1000;
-    onProgress?.({ fraction: n / f.total, done: n, total: f.total, elapsed, remaining: (elapsed / n) * (f.total - n), fps: n / Math.max(0.001, elapsed), preview: n % 10 === 1 ? await createImageBitmap(scratch) : null });
+    let preview = null;
+    if (onProgress && n % 10 === 1 && typeof createImageBitmap === 'function') {
+      try {
+        preview = await createImageBitmap(scratch);
+      } catch {
+        // A progress thumbnail is optional; the encoded GIF is still valid.
+      }
+    }
+    onProgress?.({ fraction: n / f.total, done: n, total: f.total, elapsed, remaining: (elapsed / n) * (f.total - n), fps: n / Math.max(0.001, elapsed), preview });
   }
   const blob = new Blob([gif.finish()], { type: 'image/gif' });
   return { kind: 'gif', blob, fileName: `${safeFileName(s.name || project.name)}.gif`, width, height, duration, elapsed: (performance.now() - started) / 1000 };
@@ -113,9 +125,10 @@ export function openExportDialog(ctx) {
   const selection = store.selectedIds || [];
   const saved = prefs().exportSettings || {};
   let caps = null;
+  let capsPending = true;
   // With several timelines the file is named after the project and the timeline.
   const multi = (ctx.timelines?.list().length || 0) > 1;
-  let s = { ...DEFAULT_SETTINGS, ...EXTRA_DEFAULTS, ...saved, name: multi ? `${full.name} - ${ctx.timelines.active().name}` : full.name };
+  let s = { ...DEFAULT_SETTINGS, ...EXTRA_DEFAULTS, ...saved, scope: 'all', name: multi ? `${full.name} - ${ctx.timelines.active().name}` : full.name };
   // Frame rate: the timeline's own, unless another was picked for it earlier.
   const fpsKey = `${full.id}/${full.timelineId || ''}`;
   const ownFps = FRAME_RATES.includes(full.settings.fps) ? full.settings.fps : s.fps;
@@ -131,11 +144,12 @@ export function openExportDialog(ctx) {
   };
   let project = source();
   let duration = projectDuration(project);
-  const hasSound = audibleClips(full).length > 0;
-  const hasCaptions = captionCues(full).length > 0;
+  // Sound and captions of the part being exported (a range or a selection may have none).
+  const hasSound = () => audibleClips(project).length > 0;
+  let hasCaptions = captionCues(project).length > 0;
   if (!BITRATE_LEVELS.some((l) => l.value === s.bitrate)) s.bitrate = DEFAULT_SETTINGS.bitrate;
   if (!signedIn(ctx)) s.destination = 'device';
-  if (!s.video && !s.audio) s.video = true;
+  if (!s.video && !s.audio && !s.gif && !(s.captions && hasCaptions)) s.video = true;
 
   let controller = null;
   let results = [];
@@ -143,20 +157,27 @@ export function openExportDialog(ctx) {
   const urls = [];
 
   /* Still frame ---------------------------------------------------------- */
+  const stillController = new AbortController();
   const stillCanvas = h('canvas.export-still-canvas', { 'aria-hidden': 'true' });
   const stillWrap = h('div.export-still', { style: { aspectRatio: `${projW} / ${projH}` } }, stillCanvas, h('div.spinner.export-still-spinner', { 'aria-hidden': 'true' }));
   const stillMeta = h('p.export-still-meta');
   const drawBitmap = (bmp) => {
     if (!bmp) return;
-    stillCanvas.width = bmp.width;
-    stillCanvas.height = bmp.height;
-    stillCanvas.getContext('2d').drawImage(bmp, 0, 0);
-    bmp.close?.();
-    stillWrap.classList.add('ready');
+    try {
+      if (stillController.signal.aborted) return;
+      stillCanvas.width = bmp.width;
+      stillCanvas.height = bmp.height;
+      stillCanvas.getContext('2d').drawImage(bmp, 0, 0);
+      stillWrap.classList.add('ready');
+    } finally {
+      bmp.close?.();
+    }
   };
   const stillTime = Math.max(0, Math.min(store.time, projectDuration(full) - 1));
   if (duration > 0) {
-    renderStill(full, library, stillTime, { maxWidth: 640 }).then(drawBitmap).catch(() => stillWrap.classList.add('ready'));
+    renderStill(full, library, stillTime, { maxWidth: 640, signal: stillController.signal }).then(drawBitmap).catch(() => {
+      if (!stillController.signal.aborted) stillWrap.classList.add('ready');
+    });
   } else stillWrap.classList.add('ready');
   const aside = h('div.export-aside', stillWrap, stillMeta);
 
@@ -203,6 +224,7 @@ export function openExportDialog(ctx) {
     s.scope = v;
     project = source();
     duration = projectDuration(project);
+    hasCaptions = captionCues(project).length > 0;
     update();
   });
   scope.row.hidden = scopeOptions.length < 2;
@@ -249,7 +271,7 @@ export function openExportDialog(ctx) {
     s.fps = Number(v);
     if (s.fps === ownFps) pickedFps.delete(fpsKey);
     else pickedFps.set(fpsKey, s.fps);
-    update();
+    refreshCaps();
   });
   const audioSwitchId = `exp-${++seq}`;
   const audioSwitch = h('button.switch', { type: 'button', role: 'switch', id: audioSwitchId, 'aria-checked': String(s.includeAudio), 'aria-labelledby': `${audioSwitchId}-l` });
@@ -291,11 +313,10 @@ export function openExportDialog(ctx) {
     s.gif = v;
     update();
   }, [gifWidth.row, gifFps.row, gifLoop.row, gifHint]);
-  const capSection = checkSection('Captions file (.srt)', s.captions && hasCaptions, (v) => {
+  const capSection = checkSection('Captions file (.srt)', s.captions, (v) => {
     s.captions = v;
     update();
   }, [h('p.export-hint', 'Saves the captions as a subtitle file next to the video.')]);
-  capSection.el.hidden = !hasCaptions;
 
   const form = h('form.export-form', { novalidate: true }, nameRow, destRow, timelineSel.row, scope.row, videoSection.el, audioSection.el, gifSection.el, capSection.el);
   form.addEventListener('submit', (e) => {
@@ -317,6 +338,7 @@ export function openExportDialog(ctx) {
     className: 'export-dialog',
     closeOnBackdrop: false,
     onClose: () => {
+      stillController.abort();
       controller?.abort();
       setTimeout(() => {
         for (const u of urls) URL.revokeObjectURL(u);
@@ -356,14 +378,19 @@ export function openExportDialog(ctx) {
     bitrate.el.title = `${(bps / 1e6).toFixed(1)} Mbps`;
     const codecLabel = VIDEO_CODECS.find((c) => c.value === s.codec)?.label;
     // The container's sound codecs may not be encodable here (MOV needs AAC).
-    const noSound = Boolean(s.video && s.includeAudio && hasSound && caps && !audioCodecFor(s.format, caps.audio));
-    if (caps && !caps.video.length) codecNote.textContent = 'This browser cannot encode video. Audio export still works.';
+    const sound = hasSound();
+    const noSound = Boolean(s.video && s.includeAudio && sound && caps && !audioCodecFor(s.format, caps.audio));
+    if (capsPending) codecNote.textContent = 'Checking video support for this resolution and frame rate...';
+    else if (caps && !caps.video.length) codecNote.textContent = 'This browser cannot encode video. Audio export still works.';
     else if (noSound) codecNote.replaceChildren(icon('alert', 14), `This browser cannot encode sound for ${CONTAINERS[s.format].label}. Choose another format, or turn off Export audio.`);
     else codecNote.textContent = `${size.width} x ${size.height}, ${codecLabel}, about ${(bps / 1e6).toFixed(1)} Mbps`;
-    audioSwitch.disabled = !hasSound;
-    audioRow.classList.toggle('disabled', !hasSound);
-    if (!hasSound) audioHint.textContent = 'This project has no sound yet.';
+    audioSwitch.disabled = !sound;
+    audioRow.classList.toggle('disabled', !sound);
+    capSection.el.hidden = !hasCaptions;
+    if (!sound) audioHint.textContent = s.scope === 'all' ? 'This project has no sound yet.' : 'The part being exported has no sound.';
     else audioHint.textContent = s.video ? 'Also saves the sound as a separate file.' : 'Audio only: exports just the sound.';
+    const wavTooLong = s.audio && s.audioFormat === 'wav' && duration > WAV_MAX_US;
+    if (wavTooLong) audioHint.replaceChildren(icon('alert', 14), WAV_TOO_LONG);
     destHint.textContent = s.destination === 'puter' ? 'Saved to the Videos folder in your Puter account.' : 'Downloaded by your browser.';
     const gifW = Math.min(s.gifWidth, projW);
     const gifFrames = Math.ceil((duration / US) * s.gifFps);
@@ -373,7 +400,7 @@ export function openExportDialog(ctx) {
     const bytes = (s.video || s.audio ? estimateSize(s, duration, { projW, projH }) : 0) + gifBytes;
     const nothing = !s.video && !s.audio && !s.gif && !(s.captions && hasCaptions);
     const noVideo = s.video && caps && !caps.video.length;
-    exportBtn.disabled = duration <= 0 || nothing || noVideo || noSound;
+    exportBtn.disabled = duration <= 0 || nothing || (s.video && capsPending) || noVideo || noSound || wavTooLong;
     scope.set(s.scope);
     footerInfo.replaceChildren(
       h('span', icon('clock', 14), `Length ${clock(duration)}`),
@@ -385,11 +412,13 @@ export function openExportDialog(ctx) {
   let capsReq = 0;
   async function refreshCaps() {
     const id = ++capsReq;
+    capsPending = true;
     update();
     const size = outputSize(projW, projH, s.resolution);
     const c = await detectCapabilities({ ...size, fps: s.fps }).catch(() => null);
     if (id !== capsReq) return;
     caps = c || { video: ['avc'], audio: ['aac'], audioFormats: ['wav'] };
+    capsPending = false;
     update();
   }
 
@@ -480,6 +509,11 @@ export function openExportDialog(ctx) {
             }
           },
         });
+        // Finishing a file doesn't stop for Cancel or a closed dialog: drop what it made.
+        if (controller.signal.aborted) {
+          r?.release?.();
+          throw new DOMException('Export canceled', 'AbortError');
+        }
         results.push(r);
       }
       finish();
@@ -567,9 +601,10 @@ export function openExportDialog(ctx) {
     const cloud = signedIn(ctx);
     const rows = results.map((r) => {
       const status = h('p.export-file-status', { role: 'status' });
-      const dl = h('button.btn', { type: 'button' }, icon('download', 16), 'Download');
+      // Several files each have these buttons: their spoken names say which file.
+      const dl = h('button.btn', { type: 'button', 'aria-label': `Download ${r.fileName}` }, icon('download', 16), 'Download');
       dl.addEventListener('click', () => download(r));
-      const save = cloud ? h('button.btn', { type: 'button' }, icon('cloud', 16), 'Save to Puter') : null;
+      const save = cloud ? h('button.btn', { type: 'button', 'aria-label': `Save ${r.fileName} to Puter` }, icon('cloud', 16), 'Save to Puter') : null;
       save?.addEventListener('click', () => saveWithPicker(r, status));
       const meta = r.kind === 'video' || r.kind === 'gif'
         ? `${r.width} x ${r.height}, ${clock(r.duration)}, ${formatBytes(r.blob.size)}`

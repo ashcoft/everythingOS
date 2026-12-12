@@ -424,6 +424,47 @@ describe('follow motion', () => {
     expect(keys.at(-1).v).toBeGreaterThan(-0.25 + 0.12);
     expect(progress).toHaveBeenLastCalledWith(1);
   });
+
+  it('keys the region it started on when an earlier region is deleted while it tracks', async () => {
+    const p = createProject();
+    p.assets.a = { id: 'a', kind: 'video', name: 'v.mp4', width: 320, height: 180, duration: US, hasVideo: true };
+    const c = makeClip('video', { assetId: 'a', duration: US });
+    addRegion(c, box(0.3, 0.3, 0.1, 0.1));
+    addRegion(c, box(-0.25, 0, 0.1, 0.1));
+    addRegion(c, box(0.3, -0.3, 0.1, 0.1));
+    T.mainTrack(p).clips.push(c);
+    const store = new EditorStore(p);
+    const ctx = { store };
+    ctx.actions = createActions(ctx);
+    const tracked = c.removal.regions[1].id;
+    const frameAt = (k) => {
+      const f = new Float32Array(320 * 180);
+      for (let y = 80; y < 100; y++) for (let x = 70 + 4 * k; x < 90 + 4 * k; x++) f[y * 320 + x] = 1;
+      for (let i = 0; i < f.length; i += 7) f[i] += 0.05;
+      return f;
+    };
+    let deleted = false;
+    const frames = async (srcTimes) => {
+      if (!deleted) {
+        deleted = true;
+        ctx.actions.editClip(c.id, 'Delete removal region', (x) => removeRegion(x, 0));
+      }
+      return srcTimes.map((t) => ({ t, frame: frameAt(Math.round((t / US) * 15)) }));
+    };
+    expect(await followRegion(ctx, c.id, 1, { frames })).toBeGreaterThan(0);
+    const now = T.findClip(store.project, c.id).clip;
+    expect(now.removal.regions.map((r) => r.id).indexOf(tracked)).toBe(0);
+    expect(now.keyframes['remove0.x']?.length).toBeGreaterThan(0);
+    expect(now.keyframes['remove1.x']).toBeUndefined();
+    // The region is gone: nothing is keyed and nothing is reported.
+    ctx.actions.editClip(c.id, 'Keep still', (x) => { delete x.keyframes['remove0.x']; delete x.keyframes['remove0.y']; });
+    const gone = async (srcTimes) => {
+      ctx.actions.editClip(c.id, 'Delete removal region', (x) => removeRegion(x, 0));
+      return srcTimes.map((t) => ({ t, frame: frameAt(Math.round((t / US) * 15)) }));
+    };
+    expect(await followRegion(ctx, c.id, 0, { frames: gone })).toBe(0);
+    expect(T.findClip(store.project, c.id).clip.keyframes?.['remove0.x']).toBeUndefined();
+  });
 });
 
 /* Inspector ------------------------------------------------------------------------- */
@@ -499,6 +540,56 @@ describe('remove panel', () => {
     expect(clip().removal).toMatchObject({ feather: 55, grain: 10 });
     env.el.querySelector('[aria-label="Reset Remove object"]').click();
     expect(clip().removal).toEqual({ ...REMOVAL_DEFAULT, regions: [] });
+  });
+
+  it('keeps keyboard focus and the selected region through list changes', () => {
+    for (let i = 0; i < 3; i++) button('New painted region').click();
+    const [a, b, c] = clip().removal.regions.map((r) => r.id);
+    const types = () => clip().removal.regions.map((r) => r.id);
+    const press = (label) => {
+      const b = env.el.querySelector(`[aria-label^="${label}"]`);
+      b.focus();
+      b.click();
+    };
+    press('Region 2,');
+    expect(document.activeElement?.getAttribute('aria-label')).toMatch(/^Region 2,/);
+    press('Hide region 2');
+    expect(clip().removal.regions[1].hidden).toBe(true);
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Show region 2');
+    // Deleting another region keeps region 2 (now 1) selected.
+    press('Delete region 1');
+    expect(types()).toEqual([b, c]);
+    expect(removeEdit.index).toBe(0);
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Delete region 1');
+    press('Delete region 2');
+    expect(types()).toEqual([b]);
+    expect(removeEdit.index).toBe(0);
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Delete region 1');
+    press('Delete region 1');
+    expect(types()).toEqual([]);
+    expect(document.activeElement?.textContent.trim()).toBe('New painted region');
+  });
+
+  it('keeps keyboard focus after keeping a moving region still', () => {
+    button('New painted region').click();
+    env.el.querySelector('[aria-label="Add keyframe for Position X"]').click();
+    const still = button('Keep still');
+    expect(still.hidden).toBe(false);
+    still.focus();
+    still.click();
+    expect(clip().keyframes['remove0.x']).toBeUndefined();
+    // Follow motion is off on a picture, so focus goes to the region.
+    expect(document.activeElement?.getAttribute('aria-label')).toMatch(/^Region 1,/);
+  });
+
+  it('keeps keyboard focus when the last region that fits is added', () => {
+    const add = button('New painted region');
+    for (let i = 0; i < 7; i++) add.click();
+    add.focus();
+    add.click();
+    expect(clip().removal.regions).toHaveLength(8);
+    expect(add.disabled).toBe(true);
+    expect(document.activeElement?.getAttribute('aria-label')).toMatch(/^Region 8,/);
   });
 
   it('offers follow motion only on video clips', () => {

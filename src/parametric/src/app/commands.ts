@@ -5,7 +5,10 @@ export interface Command {
   id: string;
   label: string;
   icon?: string;
-  /** Shortcut in "Ctrl+Shift+K" form (Ctrl means Cmd on macOS). */
+  /**
+   * Shortcut in "Ctrl+Shift+K" form. Ctrl means Cmd on macOS; Control means
+   * the Control key everywhere, for keys the browser keeps with Cmd (Cmd+Q quits).
+   */
   shortcut?: string;
   description?: string;
   /** Extra words for the command search. */
@@ -15,7 +18,17 @@ export interface Command {
   checked?: () => boolean;
   /** Hidden from the command search. */
   hidden?: boolean;
+  /**
+   * Leaves its shortcut to the browser while disabled (Ctrl+A selects text
+   * outside a sketch). Other commands keep their keys even while disabled, as
+   * the browser's action could take the user out of the app (Cmd+1 switches
+   * tabs, Cmd+Y opens the history, Cmd+S saves the page).
+   */
+  releaseShortcut?: boolean;
 }
+
+/** Commands Repeat Last Command (Enter) does not run again. */
+const NOT_REPEATED = new Set(['repeat', 'undo', 'redo', 'redo2', 'delete']);
 
 export class CommandRegistry {
   private map = new Map<string, Command>();
@@ -46,7 +59,9 @@ export class CommandRegistry {
   run(id: string): boolean {
     const c = this.map.get(id);
     if (!c || (c.enabled && !c.enabled())) return false;
-    if (!['repeat', 'undo', 'redo'].includes(id)) this.lastRun = id;
+    // Enter repeats the last command: never a history step, nor Delete, which
+    // took whatever was selected next without asking.
+    if (!NOT_REPEATED.has(id)) this.lastRun = id;
     void Promise.resolve(c.run()).catch((e) => console.error(e));
     this.changed();
     return true;
@@ -95,7 +110,10 @@ function normalize(s: string): string {
   const parts = s.split('+');
   const key = parts.pop()!;
   const mods = new Set(parts.map((p) => p.toLowerCase()));
-  return `${mods.has('ctrl') ? 'C' : ''}${mods.has('alt') ? 'A' : ''}${mods.has('shift') ? 'S' : ''}:${key.toLowerCase()}`;
+  // On macOS the Control key is a modifier of its own ("K"); elsewhere it is Ctrl.
+  const ctrl = mods.has('ctrl') || (!isMacPlatform && mods.has('control'));
+  const control = isMacPlatform && mods.has('control');
+  return `${ctrl ? 'C' : ''}${control ? 'K' : ''}${mods.has('alt') ? 'A' : ''}${mods.has('shift') ? 'S' : ''}:${key.toLowerCase()}`;
 }
 
 export function eventShortcut(e: KeyboardEvent): string | null {
@@ -105,5 +123,7 @@ export function eventShortcut(e: KeyboardEvent): string | null {
   if (key === ' ') key = 'Space';
   // Use the physical digit for Ctrl+1..9 on any layout.
   if (/^Digit\d$/.test(e.code)) key = e.code.slice(5);
-  return `${ctrl ? 'C' : ''}${e.altKey ? 'A' : ''}${e.shiftKey ? 'S' : ''}:${key.toLowerCase()}`;
+  // Control on macOS does not fall through to the plain key's command (Control+L is not L).
+  const control = isMacPlatform && e.ctrlKey;
+  return `${ctrl ? 'C' : ''}${control ? 'K' : ''}${e.altKey ? 'A' : ''}${e.shiftKey ? 'S' : ''}:${key.toLowerCase()}`;
 }

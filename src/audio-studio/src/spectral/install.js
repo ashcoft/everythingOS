@@ -27,7 +27,7 @@ import {
   syncWithTimeSelection,
 } from './state.js';
 
-const MAX_AUTO_HEAL_SECONDS = 4;
+const MAX_HEAL_SECONDS = 4;
 
 export function installSpectral(app) {
   const layers = new Set();
@@ -44,15 +44,45 @@ export function installSpectral(app) {
   const layerOf = (doc) => [...layers].find((l) => l.doc === doc);
   const invalidateDoc = (doc) => layerOf(doc)?.invalidate();
   const commit = (doc, label, state) => (rawApply.get(doc) || doc.apply.bind(doc))(label, state);
+  const unchanged = (doc, before, label) => {
+    if (doc.state === before) return true;
+    app.notify(`${label} was not applied because the file changed while it was processing.`, { error: true });
+    return false;
+  };
 
   const services = {
     async heal(doc, selection) {
-      const d = dspSync || (await loadDsp());
-      const next = healSpectral(doc.state, selection, d);
-      if (commit(doc, 'Spot Healing Brush', next)) announce('Spot healing applied');
+      // Pointer gestures do not run through the command registry's error handler.
+      try {
+        const before = doc.state;
+        // Like Auto Heal, the brush processes its whole mask at once. A small
+        // on-screen gesture can span minutes when a long file is zoomed out.
+        const bounds = selectionBounds(selection);
+        if (bounds && (bounds.t1 - bounds.t0) / before.sampleRate > MAX_HEAL_SECONDS) {
+          app.notify(`Spot healing works on selections up to ${MAX_HEAL_SECONDS} seconds. Zoom in or use a smaller brush.`, { error: true });
+          return false;
+        }
+        const d = dspSync || (await loadDsp());
+        if (!unchanged(doc, before, 'Spot Healing Brush')) return false;
+        const next = healSpectral(before, selection, d);
+        // A stroke outside the audio (past the end, or a disabled channel) changes nothing: say so.
+        if (next === before) app.setStatus('Spot healing: nothing to change under that stroke');
+        else if (commit(doc, 'Spot Healing Brush', next)) announce('Spot healing applied');
+      } catch (err) {
+        app.notify(`Spot healing could not be applied: ${err?.message || 'Unknown error'}`, { error: true });
+        return false;
+      }
     },
     zoomFrequency(doc, factor, centre) {
       const nyq = doc.sampleRate / 2;
+      if (pitchOn(app)) {
+        const s = layerOf(doc)?.scale();
+        if (!s) return;
+        const r = zoomRange({ lo: s.lo, hi: s.hi }, factor, nyq, true, centre);
+        docState(doc).pitchBand = { lo: Math.max(20, r.lo), hi: r.hi };
+        invalidateDoc(doc);
+        return;
+      }
       const r = zoomRange(visibleBand(doc), factor, nyq, logScale(app), centre);
       const st = docState(doc);
       st.lo = r.lo;
@@ -61,6 +91,12 @@ export function installSpectral(app) {
     },
     resetFrequency(doc) {
       const st = docState(doc);
+      if (pitchOn(app)) {
+        // Back to the band fitted to the pitch contour.
+        st.pitchBand = null;
+        invalidateDoc(doc);
+        return;
+      }
       st.lo = 0;
       st.hi = null;
       invalidateDoc(doc);
@@ -132,7 +168,8 @@ export function installSpectral(app) {
   app.fileGraphHooks.push((graph, doc) => {
     if (!app.prefs.get('spectralPlaySelected')) return;
     const sel = spectralSelection(app, doc);
-    const b = sel ? selectionBounds(sel) : null;
+    // An inverted selection spans every frequency: nothing to band-limit.
+    const b = sel && !sel.invert ? selectionBounds(sel) : null;
     const spec = b ? bandSlot(b.f0, b.f1, doc.sampleRate) : null;
     if (spec) for (const t of graph.tracks) t.fx = [...(t.fx || []), { ...spec, key: `${spec.key}:${t.id}` }];
   });
@@ -143,6 +180,7 @@ export function installSpectral(app) {
 
   const C = app.commands;
   const specOn = () => displayOn(app) && Boolean(audio());
+  const freqZoomOn = specOn;
   const brushTool = () => specOn() && (app.tool === 'brush' || app.tool === 'heal');
   const brushStep = (dSize, dOpacity) => {
     const s = settings(app);
@@ -160,9 +198,11 @@ export function installSpectral(app) {
       shortcut: 'Shift+D',
       // The spectral display belongs to the Waveform editor.
       enabled: () => app.active?.kind !== 'session',
-      checked: () => displayOn(app),
+      checked: () => displayOn(app) && !pitchOn(app),
       run: () => {
-        const on = !displayOn(app);
+        // From the pitch display this switches to the frequency display.
+        const on = !displayOn(app) || pitchOn(app);
+        if (pitchOn(app)) app.prefs.set('spectralPitch', false);
         app.prefs.set('spectralDisplay', on);
         announce(on ? 'Spectral frequency display shown' : 'Spectral frequency display hidden');
       },
@@ -175,15 +215,15 @@ export function installSpectral(app) {
       run: () => {
         const on = !(pitchOn(app) && displayOn(app));
         app.prefs.set('spectralPitch', on);
-        if (on && !displayOn(app)) app.prefs.set('spectralDisplay', true);
-        announce(on ? 'Pitch contour shown' : 'Pitch contour hidden');
+        app.prefs.set('spectralDisplay', on);
+        announce(on ? 'Spectral pitch display shown' : 'Spectral pitch display hidden');
       },
     },
     { id: 'view.specLog', label: 'Logarithmic', checked: () => logScale(app), run: () => app.prefs.set('spectralLog', true) },
     { id: 'view.specLinear', label: 'Linear', checked: () => !logScale(app), run: () => app.prefs.set('spectralLog', false) },
-    { id: 'view.zoomInFreq', label: 'Zoom In (Frequency)', shortcut: 'Alt+Shift+=', enabled: specOn, run: () => services.zoomFrequency(audio(), 0.6) },
-    { id: 'view.zoomOutFreq', label: 'Zoom Out (Frequency)', shortcut: 'Alt+Shift+-', enabled: specOn, run: () => services.zoomFrequency(audio(), 1 / 0.6) },
-    { id: 'view.zoomFullFreq', label: 'Zoom Out Full (Frequency)', enabled: specOn, run: () => services.resetFrequency(audio()) },
+    { id: 'view.zoomInFreq', label: 'Zoom In (Frequency)', shortcut: 'Alt+Shift+=', enabled: freqZoomOn, run: () => services.zoomFrequency(audio(), 0.6) },
+    { id: 'view.zoomOutFreq', label: 'Zoom Out (Frequency)', shortcut: 'Alt+Shift+-', enabled: freqZoomOn, run: () => services.zoomFrequency(audio(), 1 / 0.6) },
+    { id: 'view.zoomFullFreq', label: 'Zoom Out Full (Frequency)', enabled: freqZoomOn, run: () => services.resetFrequency(audio()) },
     {
       id: 'spectral.settings',
       label: 'Spectral Display Settings...',
@@ -203,17 +243,22 @@ export function installSpectral(app) {
       repeatable: true,
       run: async () => {
         const doc = audio();
-        const d = dspSync || (await loadDsp());
+        const before = doc.state;
         let sel = spectralSelection(app, doc);
-        if (!sel) {
-          const { start, end } = doc.selection;
-          if ((end - start) / doc.sampleRate > MAX_AUTO_HEAL_SECONDS) {
-            app.notify(`Auto Heal works on selections up to ${MAX_AUTO_HEAL_SECONDS} seconds. Select a shorter range around the problem.`, { error: true });
-            return;
-          }
-          sel = timeSelection(start, end, doc.sampleRate / 2, doc.selection.channels.slice());
+        // Healing works on the whole selection at once (memory grows with its length), so a
+        // spectral selection has the same limit as a time selection.
+        const bounds = sel ? selectionBounds(sel) : null;
+        const [start, end] = sel
+          ? [bounds?.t0 ?? 0, bounds?.t1 ?? 0]
+          : [doc.selection.start, doc.selection.end];
+        if ((end - start) / doc.sampleRate > MAX_HEAL_SECONDS) {
+          app.notify(`Auto Heal works on selections up to ${MAX_HEAL_SECONDS} seconds. Select a shorter range around the problem.`, { error: true });
+          return false;
         }
-        commit(doc, 'Auto Heal', healSpectral(doc.state, sel, d));
+        if (!sel) sel = timeSelection(start, end, doc.sampleRate / 2, doc.selection.channels.slice());
+        const d = dspSync || (await loadDsp());
+        if (!unchanged(doc, before, 'Auto Heal')) return false;
+        commit(doc, 'Auto Heal', healSpectral(before, sel, d));
       },
     },
   ]);
@@ -228,8 +273,10 @@ export function installSpectral(app) {
         const doc = a.active;
         const sel = spectralSelection(a, doc);
         if (!sel) return del.run(a, args);
+        const before = doc.state;
         const d = dspSync || (await loadDsp());
-        commit(doc, 'Delete', applySpectralMask(doc.state, sel, 0, d));
+        if (!unchanged(doc, before, 'Delete')) return false;
+        commit(doc, 'Delete', applySpectralMask(before, sel, 0, d));
       },
     });
   }
@@ -241,8 +288,10 @@ export function installSpectral(app) {
     async apply(doc, label, fn) {
       const sel = spectralSelection(app, doc);
       if (!sel) return false;
+      const before = doc.state;
       const d = dspSync || (await loadDsp());
-      return commit(doc, label, applySpectralMask(doc.state, sel, fn, d));
+      if (!unchanged(doc, before, label)) return false;
+      return commit(doc, label, applySpectralMask(before, sel, fn, d));
     },
     clear: (doc = app.active) => doc && setSpectralSelection(app, doc, null),
     /** Sets a spectral selection ({ channels, shapes }, see mask.js). */

@@ -28,17 +28,25 @@ import { LayersPanel } from './ui/panels/layers.js';
 import { nudge } from './ops/object-ops.js';
 import { swapFillStroke, defaultFillStroke, setFocusedPaint } from './ops/paint-ops.js';
 import { closePopover } from './ui/popover.js';
+import { userMenu } from './ui/user-menu.js';
 import { CORE_TOOLS } from './tools/index.js';
 import { applyTheme, THEME_OPTIONS } from './theme.js';
 import { defaultLabel } from './model/nodes.js';
 import { formatLength } from './lib/units.js';
+import { installHeldModifiers } from './lib/held-modifiers.js';
 
+/** Command shortcuts that work while typing in a field. */
+const FIELD_COMMANDS = new Set(['file.save', 'file.saveAs', 'file.saveCopy', 'file.open', 'file.print']);
+/** Keys that change the value of a focused slider or radio button. */
+const VALUE_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown']);
 /** Focusable controls that Enter or Space activate. */
-const ACTIVATABLE = 'button, a[href], summary, select, [role="button"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="tab"], [role="option"], [role="treeitem"], [role="checkbox"], [role="radio"], [role="switch"], [role="slider"]';
+const ACTIVATABLE ='button, a[href], summary, select, [role="button"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="tab"], [role="option"], [role="treeitem"], [role="checkbox"], [role="radio"], [role="switch"], [role="slider"]';
 
 export class App extends Emitter {
-  constructor(root, { prefs, env = 'web', user = null, picture = null, onSignIn = null, onSignOut = null, storage = null } = {}) {
+  constructor(root, { prefs, env = 'web', user = null, picture = null, onSignIn = null, onSignOut = null, onSessionChange = null, storage = null } = {}) {
     super();
+    // Shift-tap and friends on tablets whose touch events carry no modifier keys.
+    if (typeof window !== 'undefined') installHeldModifiers(window);
     this.root = root;
     this.prefs = prefs;
     this.env = env;
@@ -46,6 +54,7 @@ export class App extends Emitter {
     this.picture = picture;
     this.onSignIn = onSignIn;
     this.onSignOut = onSignOut;
+    this.onSessionChange = onSessionChange;
     this.storage = storage;
     this.editors = [];
     this.editor = null;
@@ -156,7 +165,7 @@ export class App extends Emitter {
     this.docArea = h('main#main.doc-area', this.tabsEl, this.isolationBar, h('div.canvas-stack', this.canvasWrap, this.taskbar, this.home), this.statusbar.el, this.canvasDesc);
     this.dock = createDock(this);
     for (const P of this.panelClasses) this.dock.register(P);
-    this.workspace = h('div.workspace', this.toolbar.el, this.docArea, this.dock.el);
+    this.workspace = h('div.workspace', this.toolbar.el, this.docArea, this.dock.el, this.dock.floatLayer);
     this.toastHost = h('div.toast-host', { role: 'status', 'aria-live': 'polite' });
     this.root.replaceChildren(this.topbar, this.workspace, this.toastHost);
     this.root.classList.toggle('dock-closed', !this.dockOpen);
@@ -179,6 +188,13 @@ export class App extends Emitter {
   renderAccount() {
     const el = this.accountEl;
     if (!el) return;
+    // Where puter.js has <puter-user-menu> it holds the account and keeps itself current
+    // (see ui/user-menu.js); it stays in place across sign-ins.
+    this.userMenu ??= userMenu({ onSessionChange: () => this.onSessionChange?.() });
+    if (this.userMenu) {
+      if (this.userMenu.parentNode !== el) el.replaceChildren(this.userMenu);
+      return;
+    }
     el.replaceChildren();
     if (this.user) {
       const avatar = this.picture ? h('img.avatar', { src: this.picture, alt: '' }) : h('span.avatar.initial', (this.user.username || '?')[0].toUpperCase());
@@ -203,8 +219,15 @@ export class App extends Emitter {
     this.emit('user');
   }
 
+  /** Whether the panels are on screen (not closed, and not hidden with Tab). */
+  get panelsShown() {
+    return this.dockOpen && !this.root.classList.contains('hide-panels') && !this.root.classList.contains('hide-dock');
+  }
+
   setDockOpen(open) {
     this.dockOpen = open;
+    // Showing the panels also brings back panels (and tools) hidden with Tab.
+    if (open) this.root.classList.remove('hide-panels', 'hide-dock');
     if (!(typeof matchMedia !== 'undefined' && matchMedia('(max-width: 760px)').matches)) this.prefs.set('dockOpen', open);
     this.root.classList.toggle('dock-closed', !open);
     this.statusbar?.refresh();
@@ -213,7 +236,7 @@ export class App extends Emitter {
 
   openPanel(id) {
     if (!this.dock.panels.has(id)) return;
-    if (!this.dockOpen) this.setDockOpen(true);
+    if (!this.panelsShown) this.setDockOpen(true);
     this.dock.openPanel(id);
   }
 
@@ -268,9 +291,11 @@ export class App extends Emitter {
   #describeTimer = 0;
 
   #scheduleDescribe(editor) {
+    if (editor !== this.editor) return;
     clearTimeout(this.#describeTimer);
     this.#describeTimer = setTimeout(() => {
-      if (editor !== this.editor || !this.canvasDesc || !this.root.isConnected || !this.root.ownerDocument.defaultView) return;
+      if (typeof document === 'undefined' || this.root.ownerDocument !== document ||
+          editor !== this.editor || !this.canvasDesc || !this.root.isConnected || !document.defaultView) return;
       const text = this.describeSelection(editor);
       if (text === this.canvasDesc.textContent) return;
       this.canvasDesc.textContent = text;
@@ -281,10 +306,15 @@ export class App extends Emitter {
 
   // ---- documents ----
 
+  #documentTabSubscriptions = new Map();
+
   /** Open a document in a new tab and make it active. */
   addDocument(doc, { file = null, activate = true } = {}) {
+    const previousSelection = doc.selection;
     const editor = new Editor(doc, { file, prefs: this.prefs });
+    if (!activate && previousSelection) doc.selection = previousSelection;
     editor.style = { ...editor.style };
+    editor.overlayInsets = () => this.canvasOverlayInsets?.() || null;
     this.editors.push(editor);
     editor.on('selection', () => {
       this.#onEditorEvent(editor);
@@ -297,8 +327,12 @@ export class App extends Emitter {
     editor.on('active-layer', () => this.#onEditorEvent(editor));
     editor.on('isolation', () => this.#onEditorEvent(editor));
     editor.on('view-options', () => this.#onEditorEvent(editor));
-    doc.on('history', () => this.renderTabs());
-    doc.on('saved', () => this.renderTabs());
+    if (!this.#documentTabSubscriptions.has(doc)) {
+      this.#documentTabSubscriptions.set(doc, [
+        doc.on('history', () => this.renderTabs()),
+        doc.on('saved', () => this.renderTabs()),
+      ]);
+    }
     if (activate) this.activate(editor);
     else this.renderTabs();
     return editor;
@@ -316,21 +350,54 @@ export class App extends Emitter {
     return this.untitled;
   }
 
+  #finishDocumentInteraction() {
+    const field = document.activeElement;
+    const panel = field?.matches?.('input, textarea, [contenteditable="true"]')
+      ? [...this.dock.panels.values()].find((panel) => panel.el.contains(field)) : null;
+    // Finish panel edits before ending text editing, while the original
+    // character range still exists. An open canvas transaction must end first.
+    if (panel && !this.editor?.doc.tx) field.blur();
+    this.tool?.commit?.();
+    this.input?.reset();
+    if (panel && document.activeElement === field) field.blur();
+    return panel ? { field, panel } : null;
+  }
+
+  #restorePanelFocus(pending) {
+    if (!pending || document.activeElement !== document.body) return;
+    const { field, panel } = pending;
+    // Dock refreshes normally wait for a frame. Refresh this panel before
+    // focusing it, since focused text controls may preserve their contents.
+    panel.update();
+    let available = Boolean(this.editor && field.isConnected && !field.disabled);
+    for (let el = field; available && el; el = el.parentElement) if (el.hidden || el.inert) available = false;
+    const target = available ? field : this.home && !this.home.hidden ? this.root.querySelector('.home-btn') : this.editor ? this.canvasHost : null;
+    target?.focus({ preventScroll: true });
+  }
+
+  /** Create a document's canvas without changing the active editor or its interaction. */
+  ensureView(editor) {
+    let view = this.views.get(editor);
+    if (!view) {
+      const host = h('div.view-host', { hidden: editor !== this.editor });
+      this.canvasHost.append(host);
+      view = new CanvasView(host, editor, { theme: this.prefs.get('theme') });
+      this.views.set(editor, view);
+    }
+    return view;
+  }
+
   activate(editor) {
     // activate(null) after the last tab closed must still show the home screen.
     if (this.editor === editor && editor) return;
-    this.tool?.commit?.();
+    const pendingField = this.#finishDocumentInteraction();
+    this.tool?.deactivate?.();
     const prevView = this.editor && this.views.get(this.editor);
     if (prevView) prevView.host.hidden = true;
     this.editor = editor;
     if (editor) {
-      let view = this.views.get(editor);
-      if (!view) {
-        const host = h('div.view-host');
-        this.canvasHost.append(host);
-        view = new CanvasView(host, editor, { theme: this.prefs.get('theme') });
-        this.views.set(editor, view);
-      }
+      editor.doc.selection = editor.selectionBinding;
+      const view = this.ensureView(editor);
       view.host.hidden = false;
       view.resize();
       view.invalidate();
@@ -342,10 +409,13 @@ export class App extends Emitter {
     this.refreshChrome();
     this.tool?.activate?.();
     this.emit('active-editor', editor);
+    this.#restorePanelFocus(pendingField);
   }
 
   async closeDocument(editor = this.editor, { force = false } = {}) {
     if (!editor) return true;
+    // Finish against the outgoing editor before checking whether its file needs saving.
+    if (this.editor === editor) this.#restorePanelFocus(this.#finishDocumentInteraction());
     if (!force && editor.doc.dirty) {
       const save = await openDialog({
         title: 'Vector Studio',
@@ -358,19 +428,35 @@ export class App extends Emitter {
       });
       if (!save) return false;
       if (save === 'save') {
+        const nodeVersion = editor.doc.nodes.version;
+        const commentsRevision = editor.doc.commentsRevision;
         const ok = await this.commands.run('file.save', { editor });
         if (!ok) return false;
+        // Edited while the file was being written (the prompt was already gone): ask again.
+        const changed = editor.doc.nodes.version !== nodeVersion || editor.doc.commentsRevision !== commentsRevision;
+        if (changed && editor.doc.dirty && this.editors.includes(editor)) return this.closeDocument(editor);
       }
     }
     const i = this.editors.indexOf(editor);
+    // Closed meanwhile (a second close while the save prompt or the save was pending).
+    if (i < 0) return true;
     this.editors.splice(i, 1);
+    if (!this.editors.some((e) => e.doc === editor.doc)) {
+      for (const off of this.#documentTabSubscriptions.get(editor.doc) || []) off();
+      this.#documentTabSubscriptions.delete(editor.doc);
+    }
     this.views.get(editor)?.destroy();
     this.views.get(editor)?.host.remove();
     this.views.delete(editor);
     if (this.editor === editor) {
-      this.editor = null;
       this.activate(this.editors[Math.min(i, this.editors.length - 1)] || null);
     } else this.renderTabs();
+    editor.destroy();
+    // A background document may still have windows even when another document is active.
+    if (!editor.doc.selection) {
+      const remaining = this.editors.find((e) => e.doc === editor.doc);
+      if (remaining) editor.doc.selection = remaining.selectionBinding;
+    }
     this.emit('closed', editor);
     return true;
   }
@@ -407,6 +493,7 @@ export class App extends Emitter {
     }
     if (this.editor) document.title = `${this.editor.name}${this.editor.doc.dirty ? '*' : ''} - Vector Studio`;
     else document.title = 'Vector Studio';
+    this.emit('tabs-rendered');
   }
 
   refreshChrome() {
@@ -522,6 +609,8 @@ export class App extends Emitter {
 
   #keydown(e) {
     if (e.defaultPrevented) return;
+    // puter.js's user menu takes its own keys (they arrive from the element).
+    if (e.target?.closest?.('puter-user-menu')) return;
     if (document.querySelector('dialog[open]')) return;
     const typing = this.#isTyping(e);
     const ed = this.editor;
@@ -531,7 +620,20 @@ export class App extends Emitter {
       e.preventDefault();
       return;
     }
-    if (typing) return;
+    if (typing) {
+      // Save, Open and Print work from a field too (the browser would save or print the page):
+      // the field commits what was typed first, and keeps focus.
+      const cmd = mod ? this.commands.match(e) : null;
+      if (FIELD_COMMANDS.has(cmd)) {
+        e.preventDefault();
+        e.target.blur();
+        e.target.focus({ preventScroll: true });
+        this.commands.run(cmd);
+      }
+      return;
+    }
+    // Sliders and radio buttons change their value with these keys: they never nudge the selection.
+    if (VALUE_KEYS.has(e.key) && !mod && e.target?.matches?.('input[type="range"], input[type="radio"]')) return;
     // Enter and Space activate the focused button, tab, menu item or option:
     // they are not canvas shortcuts there (Space would start the Hand tool).
     if ((e.key === 'Enter' || e.key === ' ') && !e.metaKey && !e.ctrlKey && !e.altKey && e.target?.closest?.(ACTIVATABLE)) return;
@@ -598,6 +700,7 @@ export class App extends Emitter {
       // panels except the tools.
       e.preventDefault();
       this.root.classList.toggle(e.shiftKey ? 'hide-dock' : 'hide-panels');
+      this.statusbar?.refresh();
       return;
     }
     // Paint shortcuts.
@@ -669,7 +772,7 @@ export class App extends Emitter {
           for (const ed of [...a.editors]) if (!(await a.closeDocument(ed))) return;
         },
       },
-      { id: 'window.toggleDock', label: (a) => (a.dockOpen ? 'Hide Panels' : 'Show Panels'), run: (a) => a.setDockOpen(!a.dockOpen) },
+      { id: 'window.toggleDock', label: (a) => (a.panelsShown ? 'Hide Panels' : 'Show Panels'), run: (a) => a.setDockOpen(!a.panelsShown) },
       {
         id: 'window.resetWorkspace',
         label: 'Reset Standard',

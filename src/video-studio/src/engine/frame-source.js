@@ -10,6 +10,7 @@
  * overwrite each other's canvases.
  */
 import { Input, BlobSource, ALL_FORMATS, CanvasSink } from 'mediabunny';
+import { FRAME_SLACK } from '../lib/time.js';
 
 export class FrameSource {
   /** blobFor(asset): the file to decode (default the library's; the player passes proxies). */
@@ -22,19 +23,57 @@ export class FrameSource {
   }
 
   async _open(asset) {
-    const blob = await this.blobFor(asset);
-    const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
-    const track = await input.getPrimaryVideoTrack();
-    if (!track || !(await track.canDecode())) {
-      input.dispose();
-      throw new Error('cannot decode');
+    let blob;
+    try {
+      blob = await this.blobFor(asset);
+    } catch (err) {
+      // Reading the file failed (a network error, say): worth trying again later.
+      throw Object.assign(new Error(err?.message || 'read failed'), { retry: true });
     }
-    const h = Math.min(this.height, asset.height || this.height);
-    // Two pooled canvases: one being shown while the next decodes.
-    const sink = new CanvasSink(track, { height: h, fit: 'contain', poolSize: 2 });
-    // Pairs: four, so the pair on screen survives while the next pair decodes.
-    const pairSink = new CanvasSink(track, { height: h, fit: 'contain', poolSize: 4 });
-    return { input, sink, pairSink };
+    const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
+    try {
+      const track = await input.getPrimaryVideoTrack();
+      if (!track || !(await track.canDecode())) throw new Error('cannot decode');
+      const h = Math.min(this.height, asset.height || this.height);
+      // Two pooled canvases: one being shown while the next decodes.
+      const sink = new CanvasSink(track, { height: h, fit: 'contain', poolSize: 2 });
+      // Pairs: four, so the pair on screen survives while the next pair decodes.
+      const pairSink = new CanvasSink(track, { height: h, fit: 'contain', poolSize: 4 });
+      return { input, sink, pairSink };
+    } catch (err) {
+      input.dispose();
+      throw err;
+    }
+  }
+
+  /**
+   * A decoder that could not start or failed. A file that could not be read
+   * is tried again after a pause growing from 2 s to a minute (with a redraw
+   * then); one that cannot be decoded is given up on.
+   */
+  _failed(asset, e, err) {
+    if (!this._current(asset, e)) return;
+    if (e.sink || !err?.retry || this.disposed) {
+      e.failed = true;
+      return;
+    }
+    e.opening = null;
+    e.tries = (e.tries || 0) + 1;
+    const wait = Math.min(60_000, 2000 * 2 ** (e.tries - 1));
+    e.retryAt = Date.now() + wait;
+    clearTimeout(e.timer);
+    e.timer = setTimeout(() => {
+      if (this._current(asset, e)) this.onFrame?.();
+    }, wait);
+  }
+
+  _current(asset, e) {
+    return !this.disposed && this.entries.get(asset.id) === e;
+  }
+
+  /** Whether the decoder of an entry may be asked for frames now. */
+  _usable(e) {
+    return !e.failed && !(e.retryAt > Date.now());
   }
 
   _entry(asset, sec) {
@@ -50,6 +89,12 @@ export class FrameSource {
     if (!e.sink) {
       e.opening ||= this._open(asset);
       const { input, sink, pairSink } = await e.opening;
+      // Forgotten (or the source disposed) while it opened: close what it opened.
+      if (!this._current(asset, e)) {
+        input.dispose();
+        throw new Error('gone');
+      }
+      if (e.sink) return;
       e.input = input;
       e.sink = sink;
       e.pairSink = pairSink;
@@ -69,8 +114,9 @@ export class FrameSource {
   }
 
   request(asset, sec) {
+    if (this.disposed) return;
     const e = this._entry(asset, sec);
-    if (e.failed) return;
+    if (!this._usable(e)) return;
     e.want = sec;
     if (!e.busy) this._run(asset, e);
   }
@@ -79,19 +125,21 @@ export class FrameSource {
     e.busy = true;
     try {
       await this._ready(asset, e);
-      while (e.want !== null) {
+      while (this._current(asset, e) && e.want !== null) {
         const sec = e.want;
         e.want = null;
         if (e.frame && Math.abs(e.frame.sec - sec) < 1e-4) continue;
-        const wrapped = await e.sink.getCanvas(sec);
+        // A frame stamped a hair after sec (millisecond timestamps) is the one meant, as in exports.
+        const wrapped = await e.sink.getCanvas(sec + FRAME_SLACK);
+        if (!this._current(asset, e)) return;
         if (wrapped) {
           // Remember the time asked for so tolerance checks match the request.
           e.frame = { sec, canvas: wrapped.canvas, ts: wrapped.timestamp, version: (e.frame?.version || 0) + 1 };
           this.onFrame?.();
         }
       }
-    } catch {
-      e.failed = true;
+    } catch (err) {
+      this._failed(asset, e, err);
     } finally {
       e.busy = false;
     }
@@ -103,9 +151,10 @@ export class FrameSource {
    * pair when it covers sec, else null and decodes it (onFrame follows).
    */
   pair(asset, sec) {
+    if (this.disposed) return null;
     const e = this._entry(asset, sec);
     if (covers(e.pair, sec)) return e.pair;
-    if (e.failed) return null;
+    if (!this._usable(e)) return null;
     e.pairWant = sec;
     if (!e.pairBusy) this._runPair(asset, e);
     return null;
@@ -115,24 +164,27 @@ export class FrameSource {
     e.pairBusy = true;
     try {
       await this._ready(asset, e);
-      while (e.pairWant !== null) {
+      while (this._current(asset, e) && e.pairWant !== null) {
         const sec = e.pairWant;
         e.pairWant = null;
         if (covers(e.pair, sec)) continue;
-        const it = e.pairSink.canvases(sec);
+        const it = e.pairSink.canvases(sec + FRAME_SLACK);
         try {
           const first = await it.next();
+          if (!this._current(asset, e)) return;
           if (first.done) continue;
           const second = await it.next();
+          if (!this._current(asset, e)) return;
           const b = second.done ? null : { canvas: second.value.canvas, ts: second.value.timestamp };
           e.pair = { a: { canvas: first.value.canvas, ts: first.value.timestamp }, b, version: (e.pair?.version || 0) + 1 };
         } finally {
           await it.return?.();
         }
+        if (!this._current(asset, e)) return;
         this.onFrame?.();
       }
-    } catch {
-      e.failed = true;
+    } catch (err) {
+      this._failed(asset, e, err);
     } finally {
       e.pairBusy = false;
     }
@@ -143,12 +195,17 @@ export class FrameSource {
     const e = this.entries.get(assetId);
     if (!e) return;
     this.entries.delete(assetId);
-    if (e.input) e.input.dispose();
-    else e.opening?.then(({ input }) => input.dispose()).catch(() => {});
+    clearTimeout(e.timer);
+    // A decoder still opening is closed by _ready once it is open.
+    e.input?.dispose();
   }
 
   dispose() {
-    for (const e of this.entries.values()) e.input?.dispose();
+    this.disposed = true;
+    for (const e of this.entries.values()) {
+      clearTimeout(e.timer);
+      e.input?.dispose();
+    }
     this.entries.clear();
   }
 }
@@ -156,6 +213,5 @@ export class FrameSource {
 /** Whether a decoded pair holds the frame shown at sec (and the one after it). */
 function covers(pair, sec) {
   if (!pair) return false;
-  const eps = 1e-6;
-  return pair.a.ts <= sec + eps && (!pair.b || sec + eps < pair.b.ts);
+  return pair.a.ts <= sec + FRAME_SLACK && (!pair.b || sec + FRAME_SLACK < pair.b.ts);
 }

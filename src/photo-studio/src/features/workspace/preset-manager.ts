@@ -3,8 +3,10 @@ import { svg } from '../../app/icons';
 import { tools } from '../../app/registry';
 import { escapeXML } from '../../model/assets';
 import { download } from '../../persistence/puter';
+import { keepFocus } from '../../ui/keep-focus';
 import { gridFromImage } from '../../model/tiles';
 import { documentPatternPixels, type DocumentPattern } from '../../model/fill-layer';
+import { validGradient, validLayerStyle } from '../../model/layer-style';
 import { gradientToCss } from '../../imaging/gradient/edit';
 import { gradientPresets } from '../../imaging/gradient/presets';
 import type { Gradient } from '../../imaging/gradient/gradient';
@@ -51,8 +53,6 @@ const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const imgThumb = (src: string, cls = '') => `<img class="pm-thumb ${cls}" src="${src}" alt="">`;
 const gradientThumb = (e: Editor, g: Gradient) => `<span class="pm-thumb pm-gradient" style="background:${gradientToCss(g, colors(e))}, var(--fx-checker)"></span>`;
 const shapeThumb = (d: string) => `<svg class="pm-thumb pm-shape" viewBox="-4 -4 108 108" aria-hidden="true"><path d="${escapeXML(d)}" fill="currentColor" fill-rule="evenodd"/></svg>`;
-const validGradient = (g: unknown) =>
-  isObject(g) && (g.kind === 'noise' || (g.kind === 'solid' && Array.isArray(g.colorStops) && g.colorStops.length > 0 && Array.isArray(g.opacityStops)));
 
 const brushes: PresetKind<BrushPresetData> = {
   id: 'brushes',
@@ -106,7 +106,7 @@ const styles: PresetKind<StylePreset> = {
   },
   entry: (_e, s) => ({ name: s.name, thumb: `<img class="pm-thumb" alt="" data-style-thumb="u:${escapeXML(s.id)}">` }),
   rename: (s, name) => ({ ...s, name }),
-  valid: (v) => named(v) && isObject((v as StylePreset).style),
+  valid: (v) => named(v) && validLayerStyle((v as StylePreset).style),
   fromFile: (_e, v) => ({ ...(v as StylePreset), id: `user-${crypto.randomUUID()}` }),
   afterRender: (_e, el) => {
     const all = new Map<string, StylePreset>([...stylePresets.map((s) => [`b:${s.id}`, s] as const), ...loadUserStyles().map((s) => [`u:${s.id}`, s] as const)]);
@@ -292,7 +292,17 @@ export function openPresetManager(e: Editor, initial = 'brushes') {
     };
     input.click();
   };
-  d.addEventListener('click', (ev) => {
+  // Buttons redraw the dialog: one used from the keyboard keeps the focus, or
+  // (when it turned disabled: Move Up at the top, Delete) the focus goes to
+  // the selected preset, or the list's first.
+  d.addEventListener('click', (ev) =>
+    keepFocus(
+      d,
+      () => managerClick(ev),
+      () => d.querySelector<HTMLElement>('.pm-row.selected') ?? d.querySelector<HTMLElement>('.pm-row[data-index]'),
+    ),
+  );
+  const managerClick = (ev: MouseEvent) => {
     const t = ev.target as HTMLElement;
     const k = t.closest<HTMLElement>('[data-kind]');
     if (k) {
@@ -325,7 +335,7 @@ export function openPresetManager(e: Editor, initial = 'brushes') {
     notice = '';
     render();
     d.querySelector<HTMLElement>(`[data-index="${i}"]`)?.focus();
-  });
+  };
   d.addEventListener('dblclick', (ev) => {
     const row = (ev.target as HTMLElement).closest<HTMLElement>('.pm-row[data-index]');
     if (!row || !kind.rename || (ev.target as HTMLElement).closest('.pm-rename')) return;

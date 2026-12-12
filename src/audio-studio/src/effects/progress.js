@@ -5,6 +5,7 @@
 import { h, announce } from '../lib/dom.js';
 import { openDialog } from '../ui/dialog.js';
 import { abortError } from './apply.js';
+import { beginBusy } from '../ui/busy.js';
 
 export async function withProgress(app, title, task, { delay = 250, indeterminate = false } = {}) {
   const controller = new AbortController();
@@ -16,7 +17,9 @@ export async function withProgress(app, title, task, { delay = 250, indeterminat
     if (!bar) return;
     bar.style.width = `${Math.round(fraction * 100)}%`;
     pct.textContent = indeterminate ? 'Working...' : `${Math.round(fraction * 100)}%`;
-    bar.parentElement.setAttribute('aria-valuenow', String(Math.round(fraction * 100)));
+    // An indeterminate bar has no value to announce (ARIA leaves aria-valuenow off).
+    const track = bar.parentElement;
+    if (!indeterminate) track.setAttribute('aria-valuenow', String(Math.round(fraction * 100)));
   };
   const timer = setTimeout(() => {
     bar = h('div.fx-progress-fill');
@@ -40,6 +43,7 @@ export async function withProgress(app, title, task, { delay = 250, indeterminat
     fraction = Math.min(1, Math.max(0, Number(f) || 0));
     paint();
   };
+  const endBusy = beginBusy();
   try {
     const result = await task(controller.signal, onProgress);
     if (controller.signal.aborted) throw abortError();
@@ -48,6 +52,7 @@ export async function withProgress(app, title, task, { delay = 250, indeterminat
     if (controller.signal.aborted) throw abortError();
     throw err;
   } finally {
+    endBusy();
     clearTimeout(timer);
     const close = closeDialog;
     closeDialog = null;

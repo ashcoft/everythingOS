@@ -4,9 +4,10 @@ import { createPath } from '../src/model/nodes.js';
 import { anchor } from '../src/model/bezier.js';
 import { rectangle } from '../src/model/shapes.js';
 import { isLive, liveArtwork } from '../src/model/live.js';
-import { docBrushes } from '../src/features/brushes/brush-model.js';
+import { docBrushes, setDocBrushes, brushById } from '../src/features/brushes/brush-model.js';
 import { DEFAULT_BRUSHES, BRUSH_LIBRARIES } from '../src/features/brushes/libraries.js';
-import { pressureSamples, reshapeSection } from '../src/features/brushes/paintbrush-tool.js';
+import { pressureSamples } from '../src/features/brushes/paintbrush-tool.js';
+import { span } from '../src/tools/reshape.js';
 import { selectSame } from '../src/ops/select-ops.js';
 import { resolveItems } from '../src/ui/menubar.js';
 import { MENUS } from '../src/ui/menus.js';
@@ -163,6 +164,58 @@ describe('Brushes panel', () => {
   });
 });
 
+describe('brushes on extra strokes', () => {
+  it('count as in use for Delete Brush, unused brushes and copying', async () => {
+    const app = await setup();
+    const doc = app.editor.doc;
+    const extra = { type: 'stroke', stroke: black, strokeWidth: 4, brush: { id: 'def.dots', seed: 1 } };
+    const id = addPath(app, [anchor(100, 100), anchor(300, 100)], false, { appearance: [{ type: 'fill', base: true }, { type: 'stroke', base: true }, extra] });
+    doc.transact('Brushes', () => setDocBrushes(doc, [...docBrushes(doc).filter((b) => b.id !== 'def.dots'), brushById(doc, 'def.dots')]));
+    const { brushUsers } = await import('../src/features/brushes/brush-model.js');
+    const { unusedBrushIds, brushClipboardHook } = await import('../src/features/brushes/brush-ops.js');
+    expect(brushUsers(doc, 'def.dots')).toEqual([id]);
+    expect(unusedBrushIds(doc)).not.toContain('def.dots');
+    const data = { items: [{ nodes: [doc.get(id)] }] };
+    brushClipboardHook.copy(doc, [id], data);
+    expect(data.brushes.map((b) => b.id)).toEqual(['def.dots']);
+    // Deleting it asks what to do; Remove Strokes leaves a plain extra stroke.
+    const { confirmDeleteBrushes } = await import('../src/features/brushes/brush-actions.js');
+    const done = confirmDeleteBrushes(app, ['def.dots']);
+    await tick();
+    button('Remove Strokes').click();
+    await done;
+    const item = doc.get(id).appearance[2];
+    expect(item.brush).toBeUndefined();
+    expect(item).toMatchObject({ type: 'stroke', strokeWidth: 4 });
+    expect(doc.get(id).brush).toBeUndefined();
+  });
+
+  it('moves a selected extra stroke to the edited copy with Apply to Selected Strokes', async () => {
+    const app = await setup();
+    const doc = app.editor.doc;
+    const extra = { type: 'stroke', stroke: black, strokeWidth: 4, brush: { id: 'def.dots', seed: 1 } };
+    const id = addPath(app, [anchor(100, 100), anchor(300, 100)], false, { appearance: [{ type: 'fill', base: true }, { type: 'stroke', base: true }, extra] });
+    const other = addPath(app, [anchor(100, 200), anchor(300, 200)], false, { brush: { id: 'def.dots', seed: 2 } });
+    doc.transact('Brushes', () => setDocBrushes(doc, [...docBrushes(doc).filter((b) => b.id !== 'def.dots'), brushById(doc, 'def.dots')]));
+    app.editor.select([id]);
+    const { editBrush } = await import('../src/features/brushes/brush-actions.js');
+    const done = editBrush(app, 'def.dots');
+    await tick();
+    const name = dialog().querySelector('input[type=text]');
+    name.value = 'Dots 2';
+    name.dispatchEvent(new Event('input', { bubbles: true }));
+    button('OK').click();
+    await tick();
+    button('Apply to Selected Strokes').click();
+    await done;
+    const n = doc.get(id);
+    expect(n.brush).toBeUndefined();
+    expect(n.appearance[2].brush.id).not.toBe('def.dots');
+    expect(n.appearance[2].brush.seed).toBe(1);
+    expect(doc.get(other).brush.id).toBe('def.dots');
+  });
+});
+
 describe('selection commands', () => {
   it('Select > Object > Brush Strokes and Same Appearance consider brushes', async () => {
     const app = await setup();
@@ -315,8 +368,8 @@ describe('Paintbrush', () => {
     const s = pressureSamples([{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 20, y: 0 }], [0, 0.5, 1], 5);
     expect(s).toEqual([[0, 0], [0.25, 0.25], [0.5, 0.5], [0.75, 0.75], [1, 1]]);
     const base = [anchor(0, 0), anchor(100, 0), anchor(200, 0)];
-    const out = reshapeSection(base, { u: 0.5, index: 0, t: 0.5 }, { u: 1.5, index: 1, t: 0.5 }, [anchor(50, 5), anchor(150, 5)]);
-    expect(out.map((p) => [p.x, p.y])).toEqual([[0, 0], [50, 5], [150, 5], [200, 0]]);
+    expect(span(base, 0.5, 1.5).map((p) => [p.x, p.y])).toEqual([[50, 0], [100, 0], [150, 0]]);
+    expect(span(base, 0, 0.5).map((p) => [p.x, p.y])).toEqual([[0, 0], [50, 0]]);
   });
 });
 

@@ -20,10 +20,15 @@ import {
   toPrims,
   closestPoint,
   lengthOf,
-  splineFromFitPoints,
+  refitSpline,
+  arcFromBulge,
+  ccwSweep,
 } from '../../core/geom/index.js';
 import { insertMatrix, mulMatrix } from '../../core/tessellate.js';
-import { buildDimension, buildLeader } from '../../core/dims.js';
+import { buildDimension, buildLeader, dimStyleOf } from '../../core/dims.js';
+import { mtextLines } from '../../core/text/layout.js';
+import { hatchPattern } from '../../core/hatch/patterns.js';
+import { loopsToRings, patternSegments } from '../../core/hatch/fill.js';
 import { COLOR_BYBLOCK, LW_BYBLOCK } from '../../core/schema.js';
 import { M, TAU, dist, angleOf, norm, fresh } from './util.js';
 
@@ -39,8 +44,25 @@ const transformAll = (ed, ids, m, copy, label) =>
     return out;
   });
 
+/** The most objects one array (rectangular, polar or COPY Array) may hold. */
+const MAX_ARRAY_OBJECTS = 200000;
+const TOO_MANY = 'That array would create too many objects (limit 200,000).';
+
 function showSelection(ed, ids) {
   ed.renderer.setSelection(new Set(ids));
+}
+
+/** Select ids while fn runs (to highlight a pick) and deselect them however it ends. */
+async function whileSelected(ed, ids, fn) {
+  const doc = ed.doc;
+  ed.setSelection(ids);
+  try {
+    return await fn();
+  } finally {
+    // Not if the user switched drawings meanwhile: that one's selection is its own.
+    if (ed.doc === doc) ed.clearSelection();
+    else doc.selection = new Set();
+  }
 }
 
 export const ERASE = {
@@ -92,7 +114,7 @@ export const COPY = {
   label: 'Copy',
   icon: 'copy',
   async run(ed) {
-    const ids = await ed.getSelection();
+    const ids = ed.inDrawOrder(await ed.getSelection());
     if (!ids.length) return;
     showSelection(ed, ids);
     const base = await ed.getPoint('Base point');
@@ -109,6 +131,10 @@ export const COPY = {
         const n0 = await ed.getNumber('Number of items to array', { default: 3, min: 2, max: 10000 });
         if (!Number.isFinite(n0)) continue;
         const n = Math.max(2, Math.round(n0));
+        if (n * ids.length > MAX_ARRAY_OBJECTS) {
+          ed.ui.log(TOO_MANY, 'error');
+          continue;
+        }
         const last = await ed.getPoint('Second point', {
           base,
           onMove: (p) => ed.renderer.setDragMatrix(M.translate(p.x - base.x, p.y - base.y)),
@@ -131,7 +157,7 @@ export const ROTATE = {
   label: 'Rotate',
   icon: 'rotate',
   async run(ed) {
-    const ids = await ed.getSelection();
+    const ids = ed.inDrawOrder(await ed.getSelection());
     if (!ids.length) return;
     showSelection(ed, ids);
     const base = await ed.getPoint('Base point');
@@ -177,7 +203,7 @@ export const SCALE = {
   label: 'Scale',
   icon: 'scale',
   async run(ed) {
-    const ids = await ed.getSelection();
+    const ids = ed.inDrawOrder(await ed.getSelection());
     if (!ids.length) return;
     showSelection(ed, ids);
     const base = await ed.getPoint('Base point');
@@ -187,6 +213,7 @@ export const SCALE = {
       const k = await ed.getDistance('Scale factor', {
         base,
         default: ed.lastScale ?? 1,
+        factor: true,
         options: opts('Copy', 'Reference'),
         onMove: (p) => ed.renderer.setDragMatrix(M.scale(Math.max(1e-9, dist(base, p)), base.x, base.y)),
       });
@@ -226,7 +253,7 @@ export const MIRROR = {
   label: 'Mirror',
   icon: 'mirror',
   async run(ed) {
-    const ids = await ed.getSelection();
+    const ids = ed.inDrawOrder(await ed.getSelection());
     if (!ids.length) return;
     showSelection(ed, ids);
     const a = await ed.getPoint('First point of mirror line');
@@ -265,21 +292,21 @@ export const OFFSET = {
     for (;;) {
       const pick = await ed.getEntity('Select object to offset (Enter to finish)', { filter });
       if (!pick || pick.option) return;
-      ed.setSelection([pick.id]);
       const ent = pick.ent;
-      const side = await ed.getPoint(through ? 'Through point' : 'Point on side to offset', {
-        preview: (p) => {
-          const dd = through ? distanceTo(ent, p) : d;
-          if (!(dd > 0)) return [];
-          try {
-            const r = offsetEntity(ent, dd, p.x, p.y);
-            return r ? (Array.isArray(r) ? r : [r]) : [];
-          } catch {
-            return [];
-          }
-        },
-      });
-      ed.clearSelection();
+      const side = await whileSelected(ed, [pick.id], () =>
+        ed.getPoint(through ? 'Through point' : 'Point on side to offset', {
+          preview: (p) => {
+            const dd = through ? distanceTo(ent, p) : d;
+            if (!(dd > 0)) return [];
+            try {
+              const r = offsetEntity(ent, dd, p.x, p.y);
+              return r ? (Array.isArray(r) ? r : [r]) : [];
+            } catch {
+              return [];
+            }
+          },
+        }),
+      );
       if (!side || side.option) return;
       const dd = through ? distanceTo(ent, side) : d;
       let r = null;
@@ -361,13 +388,18 @@ async function trimOrExtend(ed, extendFirst) {
     const ent = pick.ent;
     const doExtend = extendFirst !== !!ed.shiftDown;
     if (doExtend) {
-      const v = ed.camera.bounds();
-      const prims = cuttingPrims(ed, v, new Set([pick.id]), edges);
-      let r = null;
-      try {
-        r = extendEntity(ent, prims, pick.x, pick.y);
-      } catch {
-        r = null;
+      const extendTo = (rect) => {
+        try {
+          return extendEntity(ent, cuttingPrims(ed, rect, new Set([pick.id]), edges), pick.x, pick.y);
+        } catch {
+          return null;
+        }
+      };
+      let r = extendTo(ed.camera.bounds());
+      // Nothing in view: the boundary may lie off-screen, so try every object.
+      if (!r && !edges) {
+        const all = ed.doc.index.extents();
+        if (all) r = extendTo(all);
       }
       if (!r) ed.ui.log('No boundary in that direction.', 'error');
       else {
@@ -385,6 +417,12 @@ async function trimOrExtend(ed, extendFirst) {
       } catch (err) {
         console.warn(err);
         ed.ui.log('That object could not be trimmed.', 'error');
+        continue;
+      }
+      if (!r && edges) {
+        // Erasing is only for trimming against everything: an object clear
+        // of the chosen cutting edges is not theirs to cut.
+        ed.ui.log('That object does not cross a cutting edge.', 'error');
         continue;
       }
       if (!r) {
@@ -420,13 +458,22 @@ async function filletOrChamfer(ed, isChamfer) {
     if (first.option === 'radius') {
       const v = await ed.getDistance('Fillet radius', { default: r });
       if (typeof v === 'number' && v >= 0) ed.filletR = v;
+      else if (typeof v === 'number') ed.ui.log('The radius cannot be negative.', 'error');
       continue;
     }
     if (first.option === 'distance') {
       const d1 = await ed.getDistance('First chamfer distance', { default: r[0] });
       if (typeof d1 !== 'number') continue;
+      if (d1 < 0) {
+        ed.ui.log('Chamfer distances cannot be negative.', 'error');
+        continue;
+      }
       const d2 = await ed.getDistance('Second chamfer distance', { default: d1 });
       if (typeof d2 !== 'number') continue;
+      if (d2 < 0) {
+        ed.ui.log('Chamfer distances cannot be negative.', 'error');
+        continue;
+      }
       ed.chamferD = [d1, d2];
       continue;
     }
@@ -444,12 +491,14 @@ async function filletOrChamfer(ed, isChamfer) {
         out = null;
       }
       if (out) ed.commit(isChamfer ? 'Chamfer' : 'Fillet', () => ed.drawing.replace(p.id, out));
+      else if (isChamfer) ed.ui.log('No corner was chamfered: the distances are zero or too large for the segments, or there are no straight corners.', 'error');
+      else ed.ui.log('No corner was filleted: the radius is zero or too large for the segments, or there are no straight corners.', 'error');
       if (!multiple) return;
       continue;
     }
-    ed.setSelection([first.id]);
-    const second = await ed.getEntity('Select second object (Shift for a sharp corner)', { filter: (e) => filter(e) });
-    ed.clearSelection();
+    const second = await whileSelected(ed, [first.id], () =>
+      ed.getEntity('Select second object (Shift for a sharp corner)', { filter: (e) => filter(e) }),
+    );
     if (!second || second.option) return;
     const sharp = !!ed.shiftDown;
     let res = null;
@@ -488,7 +537,7 @@ export const ARRAYRECT = {
   label: 'Rectangular array',
   icon: 'array-rect',
   async run(ed) {
-    const ids = await ed.getSelection();
+    const ids = ed.inDrawOrder(await ed.getSelection());
     if (!ids.length) return;
     showSelection(ed, ids);
     const b = ids
@@ -503,8 +552,8 @@ export const ARRAYRECT = {
     if (!Number.isFinite(r0)) return;
     const cols = Math.max(1, Math.round(c0)),
       rows = Math.max(1, Math.round(r0));
-    if (cols * rows * ids.length > 200000) {
-      ed.ui.log('That array would create too many objects (limit 200,000).', 'error');
+    if (cols * rows * ids.length > MAX_ARRAY_OBJECTS) {
+      ed.ui.log(TOO_MANY, 'error');
       return;
     }
     const dx = await ed.getDistance('Distance between columns', { default: ed.arrDx ?? w });
@@ -530,7 +579,7 @@ export const ARRAYPOLAR = {
   label: 'Polar array',
   icon: 'array-polar',
   async run(ed) {
-    const ids = await ed.getSelection();
+    const ids = ed.inDrawOrder(await ed.getSelection());
     if (!ids.length) return;
     showSelection(ed, ids);
     const c = await ed.getPoint('Center point of array');
@@ -538,8 +587,18 @@ export const ARRAYPOLAR = {
     const n0 = await ed.getNumber('Number of items', { default: ed.polarItems ?? 6, min: 2, max: 10000 });
     if (!Number.isFinite(n0)) return;
     const n = Math.max(2, Math.round(n0));
-    const fill = await ed.getAngle('Angle to fill (+ counter-clockwise, - clockwise)', { default: TAU });
-    if (typeof fill !== 'number') return;
+    if (n * ids.length > MAX_ARRAY_OBJECTS) {
+      ed.ui.log(TOO_MANY, 'error');
+      return;
+    }
+    let fill;
+    for (;;) {
+      fill = await ed.getAngle('Angle to fill (+ counter-clockwise, - clockwise)', { default: TAU });
+      if (typeof fill !== 'number') return;
+      // A zero angle would stack every copy on the original.
+      if (Math.abs(fill) > 1e-9) break;
+      ed.ui.log('The angle to fill cannot be zero.', 'error');
+    }
     const rot = await ed.getKeyword('Rotate items as copied?', opts('Yes', 'No'), 'yes');
     if (rot === null) return;
     ed.polarItems = n;
@@ -590,21 +649,30 @@ export const STRETCH = {
     const rect = [Math.min(a.x, b.x), Math.min(a.y, b.y), Math.max(a.x, b.x), Math.max(a.y, b.y)];
     const ids = ed.windowSelect(rect[0], rect[1], rect[2], rect[3], true);
     if (!ids.length) return;
-    ed.setSelection(ids);
-    const base = await ed.getPoint('Base point');
-    if (!base || base.option) return;
     const inside = (x, y) => x >= rect[0] && x <= rect[2] && y >= rect[1] && y <= rect[3];
     const stretchAll = (dx, dy) => ids.map((id) => [id, stretchEntity(ed.drawing.get(id), inside, dx, dy)]);
-    ed.renderer.setHidden(new Set(ids));
-    const to = await ed.getPoint('Second point', { base, preview: (p) => stretchAll(p.x - base.x, p.y - base.y).map((x) => x[1]) });
-    ed.renderer.setHidden(new Set());
-    if (!to || to.option) return;
-    ed.commit('Stretch', () => {
-      for (const [id, e] of stretchAll(to.x - base.x, to.y - base.y)) ed.drawing.replace(id, e);
+    await whileSelected(ed, ids, async () => {
+      const base = await ed.getPoint('Base point');
+      if (!base || base.option) return;
+      ed.renderer.setHidden(new Set(ids));
+      const to = await ed.getPoint('Second point', {
+        base,
+        preview: (p) => stretchAll(p.x - base.x, p.y - base.y).map((x) => x[1]),
+      });
+      ed.renderer.setHidden(new Set());
+      if (!to || to.option) return;
+      ed.commit('Stretch', () => {
+        for (const [id, e] of stretchAll(to.x - base.x, to.y - base.y)) ed.drawing.replace(id, e);
+      });
     });
-    ed.clearSelection();
   },
 };
+
+const DIM_POINTS = [
+  ['x1', 'y1'],
+  ['x2', 'y2'],
+  ['x3', 'y3'],
+];
 
 /** Move the parts of an entity whose defining points lie inside the window. */
 export function stretchEntity(e, inside, dx, dy) {
@@ -623,14 +691,38 @@ export function stretchEntity(e, inside, dx, dy) {
     case 'arc': {
       const s = { x: e.cx + e.r * Math.cos(e.start), y: e.cy + e.r * Math.sin(e.start) };
       const t = { x: e.cx + e.r * Math.cos(e.end), y: e.cy + e.r * Math.sin(e.end) };
-      if (inside(s.x, s.y) && inside(t.x, t.y)) return transformEntity(e, M.translate(dx, dy));
-      return e;
+      const ins = inside(s.x, s.y),
+        int = inside(t.x, t.y);
+      if (ins && int) return transformEntity(e, M.translate(dx, dy));
+      if (!ins && !int) return e;
+      // One end moves: the arc through the new ends with the same height
+      // over its chord (the sagitta), on the same side.
+      const sweep = ccwSweep(e.start, e.end);
+      const h = e.r * (1 - Math.cos(sweep / 2));
+      if (ins) [s.x, s.y] = [s.x + dx, s.y + dy];
+      else [t.x, t.y] = [t.x + dx, t.y + dy];
+      const a = arcFromBulge(s.x, s.y, t.x, t.y, (2 * h) / Math.hypot(t.x - s.x, t.y - s.y));
+      if (!a || !Number.isFinite(a.r + a.cx + a.cy)) return e;
+      return { ...e, cx: a.cx, cy: a.cy, r: a.r, start: a.a0, end: a.a1 };
     }
     case 'dimension': {
-      const [x1, y1] = mv(e.x1, e.y1),
-        [x2, y2] = mv(e.x2, e.y2);
-      const moved = inside(e.x1, e.y1) && inside(e.x2, e.y2);
-      return { ...e, x1, y1, x2, y2, ...(moved ? { lx: e.lx + dx, ly: e.ly + dy } : {}) };
+      // Definition points (the angular vertex too) move one by one; with all
+      // of them inside, the whole dimension moves with its line.
+      // (x3, y3) is only a point of angular dimensions (the others hold 0, 0).
+      const keys = DIM_POINTS.filter(([kx]) => e[kx] !== undefined && (kx !== 'x3' || e.dimType === 'angular'));
+      if (keys.every(([kx, ky]) => inside(e[kx], e[ky]))) return transformEntity(e, M.translate(dx, dy));
+      const out = { ...e };
+      for (const [kx, ky] of keys) [out[kx], out[ky]] = mv(e[kx], e[ky]);
+      return out;
+    }
+    case 'hatch': {
+      // Boundary vertices stretch like a polyline's.
+      const loops = (e.loops || []).map((l) => {
+        const p = l.slice();
+        for (let i = 0; i < p.length; i += 3) [p[i], p[i + 1]] = mv(p[i], p[i + 1]);
+        return p;
+      });
+      return { ...e, loops };
     }
     case 'leader': {
       const p = e.pts.slice();
@@ -644,7 +736,7 @@ export function stretchEntity(e, inside, dx, dy) {
       for (let i = 0; i < fit.length; i += 2) [fit[i], fit[i + 1]] = mv(fit[i], fit[i + 1]);
       // A spline defined by fit points is rebuilt through them so curve and data agree.
       if (fit.length >= 4) {
-        const s = splineFromFitPoints(fit, e.closed);
+        const s = refitSpline(e, fit);
         if (s) return { ...e, ...s, fit };
       }
       return { ...e, ctrl, fit };
@@ -661,7 +753,6 @@ export function stretchEntity(e, inside, dx, dy) {
 function refPoint(e) {
   if (e.cx !== undefined) return { x: e.cx, y: e.cy };
   if (e.x !== undefined) return { x: e.x, y: e.y };
-  if (e.type === 'hatch' && e.loops?.[0]) return { x: e.loops[0][0], y: e.loops[0][1] };
   return null;
 }
 
@@ -675,17 +766,19 @@ export const BREAK = {
     const filter = (e) => ['line', 'xline', 'ray', 'circle', 'arc', 'ellipse', 'polyline'].includes(e.type);
     const pick = await ed.getEntity('Select object (the pick point is the first break point)', { filter });
     if (!pick || pick.option) return;
-    ed.setSelection([pick.id]);
-    let p1 = { x: pick.x, y: pick.y };
-    let p2 = await ed.getPoint('Second break point', { options: opts('First point') });
-    if (!p2) return;
-    if (p2.option) {
-      p1 = await ed.getPoint('First break point');
-      if (!p1 || p1.option) return;
-      p2 = await ed.getPoint('Second break point', { base: p1 });
-      if (!p2 || p2.option) return;
-    }
-    ed.clearSelection();
+    // "@" for the second point means the first one: break without a gap.
+    ed.lastPoint = { x: pick.x, y: pick.y };
+    const pts = await whileSelected(ed, [pick.id], async () => {
+      const p2 = await ed.getPoint('Second break point', { options: opts('First point') });
+      if (!p2) return null;
+      if (!p2.option) return [{ x: pick.x, y: pick.y }, p2];
+      const a = await ed.getPoint('First break point');
+      if (!a || a.option) return null;
+      const b = await ed.getPoint('Second break point', { base: a });
+      return b && !b.option ? [a, b] : null;
+    });
+    if (!pts) return;
+    const [p1, p2] = pts;
     let out = null;
     try {
       const c1 = closestPoint(pick.ent, p1.x, p1.y),
@@ -712,9 +805,7 @@ export const BREAKATPOINT = {
     const filter = (e) => ['line', 'arc', 'ellipse', 'polyline', 'spline'].includes(e.type);
     const pick = await ed.getEntity('Select object to break', { filter });
     if (!pick || pick.option) return;
-    ed.setSelection([pick.id]);
-    const p = await ed.getPoint('Break point');
-    ed.clearSelection();
+    const p = await whileSelected(ed, [pick.id], () => ed.getPoint('Break point'));
     if (!p || p.option) return;
     let out = null;
     try {
@@ -743,9 +834,26 @@ export const JOIN = {
       return;
     }
     const ents = ids.map((id) => ed.drawing.get(id));
+    // Endpoints must meet within a tolerance relative to the size of the
+    // selection (not its distance from the origin, which made gaps of
+    // whole units join at survey coordinates), above float noise.
+    let x0 = Infinity,
+      y0 = Infinity,
+      x1 = -Infinity,
+      y1 = -Infinity;
+    for (const id of ids) {
+      const b = ed.doc.index.bounds(id);
+      if (!b) continue;
+      x0 = Math.min(x0, b[0]);
+      y0 = Math.min(y0, b[1]);
+      x1 = Math.max(x1, b[2]);
+      y1 = Math.max(y1, b[3]);
+    }
+    const size = Number.isFinite(x0) ? Math.hypot(x1 - x0, y1 - y0) : 1;
+    const far = Number.isFinite(x0) ? Math.max(Math.abs(x0), Math.abs(y0), Math.abs(x1), Math.abs(y1)) : 1;
     let res;
     try {
-      res = joinEntities(ents, 1e-6 * Math.max(1, ...ents.map((e) => Math.abs(e.x1 ?? e.cx ?? 1))));
+      res = joinEntities(ents, Math.max(1e-6 * Math.max(size, 1e-3), 1e-11 * far, 1e-12));
     } catch (err) {
       console.warn(err);
       res = null;
@@ -786,7 +894,7 @@ export function explodeOne(ed, e) {
     }
     case 'dimension':
     case 'leader': {
-      const ds = d.dimStyles.get(e.style) ?? d.dimStyles.get('Standard');
+      const ds = dimStyleOf(d, e.style);
       const g = e.type === 'leader' ? buildLeader(e, ds, d.header) : buildDimension(e, ds, d.header);
       if (!g) return null;
       const out = [];
@@ -802,21 +910,49 @@ export function explodeOne(ed, e) {
       return out;
     }
     case 'mtext': {
-      const lines = String(e.value).split('\n');
-      const pitch = e.h * 1.6667 * (e.lineSpacing || 1);
-      return lines.map((v, i) => ({
-        ...e,
+      // One text per laid-out line (paragraphs and word wrap), aligned like
+      // the attachment so every line stays where it was drawn.
+      const st = d.textStyles.get(e.style);
+      const rest = { ...e };
+      for (const k of ['width', 'attach', 'lineSpacing']) delete rest[k];
+      const lines = mtextLines(e, st).filter((l) => l.value.trim());
+      if (!lines.length) return null;
+      return lines.map((l) => ({
+        ...rest,
         type: 'text',
-        value: v,
-        x: e.x + Math.sin(e.rot || 0) * (pitch * i + e.h),
-        y: e.y - Math.cos(e.rot || 0) * (pitch * i + e.h),
-        halign: 'left',
+        value: l.value,
+        x: l.x,
+        y: l.y,
+        halign: l.halign,
         valign: 'baseline',
-        widthFactor: 1,
-        oblique: 0,
+        widthFactor: e.widthFactor > 0 ? e.widthFactor : st?.widthFactor > 0 ? st.widthFactor : 1,
+        oblique: e.oblique ?? st?.oblique ?? 0,
       }));
     }
-    case 'hatch':
+    case 'hatch': {
+      const pat = hatchPattern(e);
+      if (pat) {
+        // A pattern hatch breaks into its pattern lines, drawn as before (unbroken).
+        const rings = loopsToRings(e.loops || []);
+        const res = patternSegments(rings, pat, e.scale || 1, e.angle || 0);
+        if (res.truncated) return null;
+        const props = {
+          layer: e.layer,
+          color: e.color,
+          linetype: 'Continuous',
+          lineweight: e.lineweight,
+          ltscale: 1,
+        };
+        const out = [];
+        const s = res.segs;
+        for (let i = 0; i < s.length; i += 4) {
+          out.push({ ...props, type: 'line', x1: s[i], y1: s[i + 1], x2: s[i + 2], y2: s[i + 3] });
+        }
+        const d = res.dots;
+        for (let i = 0; i < d.length; i += 2) out.push({ ...props, type: 'point', x: d[i], y: d[i + 1] });
+        return out.length ? out : null;
+      }
+      // A solid fill breaks into its boundary.
       return (e.loops || []).map((l) => ({
         type: 'polyline',
         layer: e.layer,
@@ -828,6 +964,7 @@ export function explodeOne(ed, e) {
         closed: true,
         width: 0,
       }));
+    }
   }
   return null;
 }
@@ -844,7 +981,7 @@ export const EXPLODE = {
   label: 'Explode',
   icon: 'explode',
   async run(ed) {
-    const ids = await ed.getSelection();
+    const ids = ed.inDrawOrder(await ed.getSelection());
     if (!ids.length) return;
     let count = 0;
     ed.commit('Explode', () => {
@@ -874,7 +1011,12 @@ export const LENGTHEN = {
     if (!mode) return;
     ed.lenMode = mode;
     const label = { delta: 'Length to add (negative to shorten)', total: 'Total length', percent: 'Percent of current length' }[mode];
-    const v = await ed.getDistance(label, { default: ed.lenValue?.[mode] ?? (mode === 'percent' ? 100 : 1) });
+    const def = ed.lenValue?.[mode] ?? (mode === 'percent' ? 100 : 1);
+    // A percentage is a plain number, not a length in drawing units.
+    const v =
+      mode === 'percent'
+        ? await ed.getNumber(label, { default: def, min: 0 })
+        : await ed.getDistance(label, { default: def });
     if (typeof v !== 'number') return;
     ed.lenValue = { ...(ed.lenValue || {}), [mode]: v };
     for (;;) {
@@ -882,6 +1024,11 @@ export const LENGTHEN = {
       if (!pick || pick.option) return;
       const e = pick.ent;
       const len = lengthOf(e);
+      if (!(len > 1e-12)) {
+        // A zero-length line has no direction to grow along.
+        ed.ui.log('That object has no length to change.', 'error');
+        continue;
+      }
       const target = mode === 'delta' ? len + v : mode === 'total' ? v : (len * v) / 100;
       if (!(target > 1e-12)) {
         ed.ui.log('The new length must be greater than zero.', 'error');
@@ -919,18 +1066,29 @@ export const MATCHPROP = {
     const src = await ed.getEntity('Select source object');
     if (!src || src.option) return;
     const s = src.ent;
-    ed.setSelection([src.id]);
-    for (;;) {
-      const dst = await ed.getEntity('Select destination object (Enter to finish)');
-      if (!dst || dst.option) break;
-      const patch = { layer: s.layer, color: s.color, linetype: s.linetype, lineweight: s.lineweight, ltscale: s.ltscale ?? 1 };
-      const d = dst.ent;
-      if ((d.type === 'text' || d.type === 'mtext') && (s.type === 'text' || s.type === 'mtext')) Object.assign(patch, { h: s.h, style: s.style });
-      if (d.type === 'dimension' && s.type === 'dimension') patch.style = s.style;
-      if (d.type === 'hatch' && s.type === 'hatch') Object.assign(patch, { pattern: s.pattern, scale: s.scale, angle: s.angle });
-      ed.commit('Match properties', () => ed.drawing.update(dst.id, patch));
-    }
-    ed.clearSelection();
+    await whileSelected(ed, [src.id], async () => {
+      for (;;) {
+        const dst = await ed.getEntity('Select destination object (Enter to finish)');
+        if (!dst || dst.option) break;
+        const patch = {
+          layer: s.layer,
+          color: s.color,
+          linetype: s.linetype,
+          lineweight: s.lineweight,
+          ltscale: s.ltscale ?? 1,
+        };
+        const d = dst.ent;
+        const isText = (e) => e.type === 'text' || e.type === 'mtext';
+        if (isText(d) && isText(s)) Object.assign(patch, { h: s.h, style: s.style });
+        if (d.type === 'dimension' && s.type === 'dimension') patch.style = s.style;
+        if (d.type === 'hatch' && s.type === 'hatch') {
+          // the imported definition and mirroring are part of the pattern's look
+          const { pattern, scale, angle, families, mirror } = s;
+          Object.assign(patch, { pattern, scale, angle, families, mirror });
+        }
+        ed.commit('Match properties', () => ed.drawing.update(dst.id, patch));
+      }
+    });
   },
 };
 
@@ -944,7 +1102,12 @@ export const DRAWORDER = {
     if (!ids.length) return;
     const where = args?.where ?? (await ed.getKeyword('Draw order', [{ key: 'F', label: 'Front', value: 'front' }, { key: 'B', label: 'Back', value: 'back' }], 'front'));
     if (!where) return;
-    ed.commit('Draw order', () => ed.drawing.reorder(ids, where === 'front'));
+    ed.commit('Draw order', () => {
+      // Objects ordered together form one draw-order band (see drawBands).
+      const group = ed.drawing.newId();
+      for (const id of ids) ed.drawing.update(id, { orderGroup: group });
+      ed.drawing.reorder(ids, where === 'front');
+    });
     ed.clearSelection();
   },
 };
@@ -962,20 +1125,32 @@ export const ALIGNCMD = {
     if (!s1 || s1.option) return;
     const d1 = await ed.getPoint('First destination point', { base: s1 });
     if (!d1 || d1.option) return;
-    const s2 = await ed.getPoint('Second source point (Enter to only move)');
+    // Each pair of points gives a direction (and a length to scale by), so
+    // the second point of a pair cannot sit on the first.
+    let s2;
+    for (;;) {
+      s2 = await ed.getPoint('Second source point (Enter to only move)');
+      if (!s2 || s2.option || dist(s1, s2) > 1e-12) break;
+      ed.ui.log('The second source point must differ from the first.', 'error');
+    }
     if (!s2 || s2.option) {
       transformAll(ed, ids, M.translate(d1.x - s1.x, d1.y - s1.y), false, 'Align');
       ed.clearSelection();
       return;
     }
-    const d2 = await ed.getPoint('Second destination point', { base: s2 });
-    if (!d2 || d2.option) return;
+    let d2;
+    for (;;) {
+      d2 = await ed.getPoint('Second destination point', { base: s2 });
+      if (!d2 || d2.option) return;
+      if (dist(d1, d2) > 1e-12) break;
+      ed.ui.log('The second destination point must differ from the first.', 'error');
+    }
     const scale = await ed.getKeyword('Scale objects to the alignment points?', opts('Yes', 'No'), 'no');
     if (scale === null) return;
     const a = angleOf(d1, d2) - angleOf(s1, s2);
     let m = mulMatrix(M.rotate(a, d1.x, d1.y), M.translate(d1.x - s1.x, d1.y - s1.y));
     if (scale === 'yes') {
-      const k = dist(d1, d2) / Math.max(1e-12, dist(s1, s2));
+      const k = dist(d1, d2) / dist(s1, s2);
       m = mulMatrix(M.scale(k, d1.x, d1.y), m);
     }
     transformAll(ed, ids, m, false, 'Align');

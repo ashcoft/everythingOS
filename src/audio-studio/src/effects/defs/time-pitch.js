@@ -28,10 +28,32 @@ export const pitchRatio = (semitones = 0, cents = 0) => 2 ** ((semitones + cents
 
 /**
  * Runs an offline time/pitch job (fx/pitch/mod.rs tp_new) over whole
- * channels, streaming input in chunks so memory stays bounded.
+ * channels, streaming input in chunks so memory stays bounded. The processor
+ * takes one or two channels: wider files (5.1) run the first two as the
+ * stereo pair and every further channel on its own, all fitted to the pair's
+ * output length.
  * @returns {Promise<Float32Array[]>}
  */
-export async function runTimePitch(dsp, channels, rate, { mode, precision = 1, stretch = 1, pitch = 1, flags = 0, curve = null }, { onProgress, signal } = {}) {
+export async function runTimePitch(dsp, channels, rate, job, { onProgress, signal } = {}) {
+  if (channels.length <= 2) return timePitchJob(dsp, channels, rate, job, { onProgress, signal });
+  const groups = [channels.slice(0, 2), ...channels.slice(2).map((c) => [c])];
+  const out = [];
+  for (let k = 0; k < groups.length; k++) {
+    const progress = onProgress && ((f) => onProgress((k + f) / groups.length));
+    const part = await timePitchJob(dsp, groups[k], rate, job, { onProgress: progress, signal });
+    for (const c of part) {
+      if (!out.length || c.length === out[0].length) out.push(c);
+      else {
+        const fit = new Float32Array(out[0].length);
+        fit.set(c.subarray(0, fit.length));
+        out.push(fit);
+      }
+    }
+  }
+  return out;
+}
+
+async function timePitchJob(dsp, channels, rate, { mode, precision = 1, stretch = 1, pitch = 1, flags = 0, curve = null }, { onProgress, signal } = {}) {
   const x = dsp.x;
   const ch = Math.min(2, channels.length);
   const len = channels[0].length;
@@ -86,8 +108,7 @@ export async function runTimePitch(dsp, channels, rate, { mode, precision = 1, s
     }
     return a;
   });
-  // Mono files processed as mono; anything wider is not expected here.
-  return channels.length > ch ? [...out, ...channels.slice(ch).map(() => new Float32Array(outLen))] : out;
+  return out;
 }
 
 /** Points of a spline (eased) envelope, sampled densely so straight segments follow the curve the graph draws. */
@@ -170,6 +191,7 @@ registerEffect({
     hz('calibration', 'A4 Calibration', 410, 470, 440, { scale: 'linear', step: 0.1 }),
   ],
   presets: [
+    preset('Default', {}),
     preset('Chromatic Gentle', { scale: 2, key: 0, attack: 4, sensitivity: 40 }),
     preset('Chromatic Hard Tune', { scale: 2, key: 0, attack: 10, sensitivity: 70 }),
     preset('C Major Natural', { scale: 0, key: 0, attack: 6, sensitivity: 50 }),
@@ -181,11 +203,22 @@ registerEffect({
   readout: true,
 });
 
+/**
+ * The stretch (%) Stretch and Pitch applies to `frames` of audio: its Stretch
+ * setting, or with Lock Stretch Settings to New Duration whatever makes the
+ * result last `targetDuration` seconds (within the 10..1000 % range).
+ */
+export function effectiveStretch(v, frames, rate) {
+  if (!v.lockDuration || !(v.targetDuration > 0) || !(frames > 0)) return v.stretch;
+  return Math.min(1000, Math.max(10, ((v.targetDuration * rate) / frames) * 100));
+}
+
 registerEffect({
   id: 'stretchPitch',
   name: 'Stretch and Pitch',
   group: GROUP,
   kind: null,
+  modal: true, // laid out for the selection it opened with
   params: [
     choice('algorithm', 'Algorithm', ['Spectral (music)', 'Waveform (speech)', 'Varispeed (tape)'], 0),
     num('stretch', 'Stretch', 10, 1000, 100, '%', { step: 0.1, scale: 'log', description: 'New duration as a percentage of the original' }),
@@ -194,6 +227,9 @@ registerEffect({
     choice('precision', 'Precision', PRECISION, 1),
     bool('lockChannels', 'Lock Stereo Channels', true),
     bool('formants', 'Preserve Formants', false),
+    // Keeps the new duration instead of the stretch, for any selection (favorites, batch runs).
+    bool('lockDuration', 'Lock Stretch Settings to New Duration', false),
+    num('targetDuration', 'New Duration', 0, 86400, 0, 's', { step: 0.001, hidden: true }),
   ],
   presets: [
     preset('No Change', { algorithm: 0, stretch: 100, semitones: 0, cents: 0 }),
@@ -208,11 +244,11 @@ registerEffect({
     preset('Tape Half Speed', { algorithm: 2, stretch: 200, semitones: 0, cents: 0 }),
   ],
   /** Output length in frames for an input of `frames` (for the dialog's duration readout). */
-  outputLength: (v, frames) => Math.round((frames * v.stretch) / 100),
+  outputLength: (v, frames, rate = 48000) => Math.round((frames * effectiveStretch(v, frames, rate)) / 100),
   /** Varispeed ties pitch to stretch: the dialog should disable pitch for it. */
   pitchLocked: (v) => v.algorithm === 2,
   run: async ({ channels, rate, values: v, dsp, onProgress, signal }) => {
-    const stretch = v.stretch / 100;
+    const stretch = effectiveStretch(v, channels[0]?.length || 0, rate) / 100;
     const pitch = pitchRatio(v.semitones, v.cents);
     const flags = (v.lockChannels ? 1 : 0) | (v.formants ? 2 : 0);
     if (v.algorithm === 2) return runTimePitch(dsp, channels, rate, { mode: 2, pitch: 1 / stretch }, { onProgress, signal });
@@ -226,6 +262,7 @@ registerEffect({
   name: 'Pitch Bender',
   group: GROUP,
   kind: null,
+  modal: true, // laid out for the selection it opened with
   params: [
     { id: 'envelope', label: 'Pitch', type: 'envelope', default: [{ t: 0, v: 0 }, { t: 1, v: 0 }], min: -48, max: 48, unit: 'st' },
     num('range', 'Range', 1, 48, 2, 'st', { step: 1, description: 'Vertical range of the pitch graph' }),

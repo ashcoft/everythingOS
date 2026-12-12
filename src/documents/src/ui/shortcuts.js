@@ -1,5 +1,6 @@
 import { el, MOD_KEY, IS_MAC } from './dom.js';
 import { openModal } from './modal.js';
+import { displayedChordReserved } from '../views/keymap.js';
 
 /**
  * What the keyboard does in the editor. Each row names a result and the
@@ -31,6 +32,8 @@ const GROUPS = [
     ['Ctrl + Shift + F', 'Choose a font'],
     ['Ctrl + Shift + P', 'Font size'],
     ['Shift + F3', 'Change case'],
+    [`${MOD_KEY} + Shift + Space`, 'Nonbreaking space'],
+    [`${MOD_KEY} + Shift + Hyphen`, 'Nonbreaking hyphen'],
   ]],
   ['Paragraph', [
     [[`${MOD_KEY} + L`, `${MOD_KEY} + Shift + L`], 'Align left'],
@@ -85,8 +88,10 @@ const GROUPS = [
     [IS_MAC ? 'Option' : ['Alt', 'F10'], 'Show KeyTips: letters for the ribbon tabs and commands'],
     [IS_MAC ? 'Cmd + Option + R' : 'Ctrl + F1', 'Collapse or expand the ribbon'],
     [IS_MAC ? 'Ctrl + F2' : 'Alt + F10', 'Go to the menu bar'],
+    [['F6', 'Shift + F6'], 'Next or previous area: title bar, ribbon, panes, document, status bar'],
     ...(IS_MAC ? [['Cmd + Option + M', 'Paragraph settings'], ['Cmd + Ctrl + Shift + F', 'Focus']] : []),
     [['Tab', 'Shift + Tab'], 'Next or previous table cell'],
+    ...(IS_MAC ? [['Option + Tab', 'Type a tab character in a table cell']] : []),
     [['Tab', 'Shift + Tab'], 'Demote or promote a list item, at its start'],
     ['Shift + F10', 'Open the menu for the selection'],
     ['Escape', 'Close a panel or menu; in the document, Tab then moves to the toolbar'],
@@ -94,7 +99,15 @@ const GROUPS = [
 ];
 
 export function openShortcuts({ custom = [] } = {}) {
-  const groups = custom.length ? [...GROUPS, ['Your shortcuts', custom]] : GROUPS;
+  // A chord of your own runs your command instead of the built-in one, which the sheet then no longer promises.
+  const taken = new Set(custom.flatMap(([keys]) => [keys].flat()).map(chord => chord.toLowerCase()));
+  // Nor are chords promised that the browser keeps for itself here (Ctrl+T opens a tab on Windows and Linux, and
+  // Ctrl+Shift+W closes the window): a result with no other chord is left to its menu or ribbon command.
+  const builtIn = GROUPS.map(([title, rows]) => [title, rows.map(([keys, what]) => {
+    const left = [keys].flat().filter(chord => !taken.has(chord.toLowerCase()) && !displayedChordReserved(chord));
+    return left.length ? [left, what] : null;
+  }).filter(Boolean)]);
+  const groups = custom.length ? [...builtIn, ['Your shortcuts', custom]] : builtIn;
   const content = el('div.shortcuts', {},
     groups.map(([title, rows]) => el('section.shortcut-group', {},
       el('h3', {}, title),

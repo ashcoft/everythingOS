@@ -15,6 +15,7 @@ export function createPageStack({
   getPdf,
   getZoom,
   getRevision,
+  getPageIds = () => null,
   getLayers = () => undefined,
   currentIndex,
   canFollowScroll,
@@ -22,10 +23,17 @@ export function createPageStack({
 }) {
   let slots = [];
   let sizes = []; // natural page sizes at scale 1, rotation applied
+  let sizesGeometry = null; // the document geometry those sizes were read for
   let fallback = { width: 612, height: 792 };
   let continuous = true,
-    twoUp = false;
+    twoUp = false,
+    // Side by side, the first page alone on the right, as a book's cover: then 2 and 3 face.
+    cover = false;
+  /** The spread a page belongs to, side by side. */
+  const pairOf = (i) => (cover ? Math.floor((i + 1) / 2) : Math.floor(i / 2));
   let paper = null;
+  // The revision the interactive page was last drawn at.
+  let paperRevision = null;
   let destroyed = false;
   let sizeRequest = 0;
   const rendering = new Map(); // slot index -> render task
@@ -52,13 +60,28 @@ export function createPageStack({
     }
     cancelAll();
     const keep = paper?.parentNode;
-    slots = Array.from({ length: count }, (_, i) =>
-      el(
+    // A page's picture stands in until the page is drawn again, so pages added or removed do
+    // not blank the others in view. Pictures are matched to pages by the page objects of the
+    // revision each was drawn at; a new slot has none of its own, so the page is redrawn.
+    const ids = getPageIds(getRevision());
+    const known = ids?.length === count ? ids : null;
+    const pictures = new Map();
+    if (known)
+      for (const slot of slots) {
+        const canvas = slot.querySelector('.page-image');
+        if (!canvas?.width || !slot.dataset.revision) continue;
+        const id = getPageIds(Number(slot.dataset.revision))?.[Number(slot.dataset.page)];
+        if (id != null && !pictures.has(id)) pictures.set(id, canvas);
+      }
+    slots = Array.from({ length: count }, (_, i) => {
+      const picture = known ? pictures.get(known[i]) : null;
+      if (picture) pictures.delete(known[i]);
+      return el(
         'div',
         { class: 'page-slot', 'data-page': i },
-        el('canvas', { class: 'page-image', 'aria-hidden': 'true' }),
-      ),
-    );
+        picture || el('canvas', { class: 'page-image', 'aria-hidden': 'true' }),
+      );
+    });
     container.querySelectorAll(':scope > .page-slot').forEach((slot) => slot.remove());
     container.prepend(...slots);
     if (keep && paper && !paper.isConnected) container.prepend(paper);
@@ -69,34 +92,54 @@ export function createPageStack({
     }
   }
 
-  /** Read every page's size once per document, a few at a time, keeping the view in place. */
-  async function loadSizes(pdf) {
+  /**
+   * Read every page's size once per document, a few at a time, keeping the view in place.
+   * Pages of the same `geometry` as the ones read before (an edit that resized no page) keep
+   * their sizes meanwhile, so the page is fitted to the widest page from the start, and the
+   * pages are laid out again only where a size changed.
+   */
+  async function loadSizes(pdf, geometry = null) {
     const request = ++sizeRequest;
     const count = pdf.numPages;
-    sizes = new Array(count);
+    if (geometry === null || geometry !== sizesGeometry || sizes.length !== count)
+      sizes = new Array(count);
+    sizesGeometry = geometry;
     for (let i = 0; i < count; i += 16) {
       const batch = [];
+      let changed = false;
       for (let k = i; k < Math.min(count, i + 16); k++)
         batch.push(
           pdf.getPage(k + 1).then((page) => {
             const view = page.getViewport({ scale: 1 });
+            const known = sizes[k];
+            if (known?.width !== view.width || known?.height !== view.height) changed = true;
             sizes[k] = { width: view.width, height: view.height };
           }),
         );
       await Promise.all(batch).catch(() => {});
       if (destroyed || request !== sizeRequest || getPdf() !== pdf) return;
       if (i === 0 && sizes[0]) fallback = sizes[currentIndex()] || sizes[0];
-      keepInPlace(() => layout());
+      if (changed) keepInPlace(() => layout());
     }
   }
 
-  /** Apply a layout change without moving the current page on screen. */
+  /**
+   * Apply a layout change without moving the current page on screen. When the page is read
+   * part way down (its top above the view), the place being read stays at the top of the view
+   * as the page changes size, as when a refit follows a wider page turned elsewhere; otherwise
+   * the page's top stays put.
+   */
   function keepInPlace(change) {
     const anchor = slots[currentIndex()];
-    const before = anchor?.getBoundingClientRect().top;
+    const box = anchor?.getBoundingClientRect();
+    const top = workspace.getBoundingClientRect().top;
+    const fraction =
+      box && box.top < top && box.bottom > top && box.height ? (top - box.top) / box.height : 0;
     change();
-    if (anchor && before != null) {
-      const after = anchor.getBoundingClientRect().top;
+    if (box) {
+      const now = anchor.getBoundingClientRect();
+      const after = now.top + fraction * now.height,
+        before = box.top + fraction * box.height;
       if (Math.abs(after - before) > 0.5) {
         workspace.scrollTop += after - before;
         quiet();
@@ -118,8 +161,7 @@ export function createPageStack({
       slot.style.height = `${height}px`;
       // One page at a time, or its spread when pages are side by side.
       const current = currentIndex();
-      slot.hidden =
-        !continuous && (twoUp ? Math.floor(i / 2) !== Math.floor(current / 2) : i !== current);
+      slot.hidden = !continuous && (twoUp ? pairOf(i) !== pairOf(current) : i !== current);
       // A picture drawn at another zoom keeps showing, stretched, until it is redrawn.
       if (slot.dataset.zoom && Number(slot.dataset.zoom) !== zoom) slot.dataset.stale = 'true';
     });
@@ -141,11 +183,16 @@ export function createPageStack({
       if (node.parentNode !== container) container.prepend(node);
       return;
     }
-    if (node.parentNode === slot) return layout();
+    const drawn = paperRevision;
+    paperRevision = getRevision();
+    // Redrawn where it is at another zoom (a refit after the window or a panel changed size),
+    // every page above it changes height: the page stays where it is on screen.
+    if (node.parentNode === slot) return keepInPlace(layout);
     const previous = node.parentNode?.classList?.contains('page-slot') ? node.parentNode : null;
     // A page left by a jump is already out of the keep margin, whose observer passed it over
-    // while it held the interactive page, so its picture would never be released.
-    if (previous && !nearView(previous)) release(previous);
+    // while it held the interactive page, so its picture would never be released. A page
+    // left by moving it (or deleting one before it) shows a page that is no longer there.
+    if (previous && (!nearView(previous) || drawn !== paperRevision)) release(previous);
     else if (previous) {
       const source = node.querySelector(':scope > canvas');
       const target = previous.querySelector('.page-image');
@@ -191,8 +238,9 @@ export function createPageStack({
     let task = null;
     const marker = { cancel: () => task?.cancel() };
     rendering.set(index, marker);
+    let page = null;
     try {
-      const page = await pdf.getPage(index + 1);
+      page = await pdf.getPage(index + 1);
       if (destroyed || rendering.get(index) !== marker || getPdf() !== pdf) return;
       const viewport = page.getViewport({ scale: zoom });
       // Within a pixel budget per picture, as for the page being edited.
@@ -220,11 +268,13 @@ export function createPageStack({
       slot.dataset.revision = revision;
       slot.dataset.zoom = String(zoom);
       delete slot.dataset.stale;
-      page.cleanup();
     } catch {
       /* A cancelled or failed picture leaves the blank page; the next pass retries. */
     } finally {
       if (rendering.get(index) === marker) rendering.delete(index);
+      // PDF.js keeps a page's decoded pictures until told otherwise, also from a picture
+      // abandoned part way (scrolled past, or superseded); the page being worked on keeps them.
+      if (page && getPdf() === pdf && index !== currentIndex()) page.cleanup();
     }
   }
 
@@ -341,6 +391,18 @@ export function createPageStack({
       container.classList.toggle('two-up', on);
       layout();
     },
+    get cover() {
+      return cover;
+    },
+    /** Side by side, show the first page alone, as a cover, so later spreads face as in a book. */
+    setCover(on) {
+      cover = on;
+      container.classList.toggle('cover', on);
+      layout();
+    },
+    pairOf,
+    /** The first page of a spread. */
+    firstOfPair: (pair) => (cover ? Math.max(0, pair * 2 - 1) : pair * 2),
     rebuild,
     loadSizes,
     layout: () => keepInPlace(layout),

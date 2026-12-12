@@ -66,9 +66,12 @@
   height: calc(40px + var(--safe-t)); padding: var(--safe-t) calc(10px + var(--safe-r)) 0 calc(8px + var(--safe-l));
 }
 .ed-quick { display: flex; align-items: center; gap: 2px; min-width: 0; }
+/* Commands that do not fit leave the end of the toolbar (title-bar.js) rather than run over the menu bar. */
+.ed-quick { overflow-x: clip; }
+.ed-quick > .is-overflow { display: none !important; }
 .ed-header .canvas-title-wrap { justify-content: center; flex: none; gap: 6px; min-width: 0; }
 .ed-header .canvas-title { font: 400 13px/1.3 var(--font); text-align: center; padding: 3px 8px; color: var(--ed-ink); }
-.ed-header .canvas-title:hover { background: var(--ed-hover); }
+@media (hover: hover) { .ed-header .canvas-title:hover { background: var(--ed-hover); } }
 .ed-header .canvas-save-status { font-size: 12px; color: var(--ed-ink-3); }
 /* Quiet while all is well; a save that failed, or cannot go out offline, stands out as the editor's own pill does. */
 .ed-header .canvas-save-status:is(.error, .offline) { color: var(--critical); }
@@ -94,7 +97,7 @@
   position: relative; flex: none; height: 30px; padding: 0 10px 2px; border: 0; border-radius: 4px 4px 0 0;
   background: transparent; color: var(--ed-ink-2); font: 400 13px/1 var(--font); cursor: default; white-space: nowrap;
 }
-.ribbon-tab:hover, .ribbon-file:hover { color: var(--ed-ink); background: var(--ed-hover); }
+@media (hover: hover) { .ribbon-tab:hover, .ribbon-file:hover { color: var(--ed-ink); background: var(--ed-hover); } }
 .ribbon-tab[aria-selected="true"] { color: var(--ed-ink); font-weight: 600; }
 .ribbon-tab[aria-selected="true"]::after {
   content: ''; position: absolute; left: 10px; right: 10px; bottom: 0; height: 3px; border-radius: 2px; background: var(--ed-accent);
@@ -131,7 +134,13 @@
 }
 .ribbon-small.has-label { padding: 0 7px 0 5px; }
 .ribbon-small svg.ico { width: 16px; height: 16px; }
-.ribbon-card button:not(:disabled):hover, .ribbon-flyout button:not(:disabled):hover, .ed-quick button:not(:disabled):hover { background: var(--ed-hover); }
+/* Hover tints only where a pointer can hover: on a touch screen a tapped command kept its tint until the next tap.
+   A finger sees the tint while it presses instead. */
+@media (hover: hover) { .ribbon-card button:not(:disabled):hover, .ribbon-flyout button:not(:disabled):hover, .ed-quick button:not(:disabled):hover { background: var(--ed-hover); } }
+@media (hover: none) {
+  :is(.ribbon-card, .ribbon-flyout, .ed-quick) button:not(:disabled):active, button.ed-status-item:active, .ed-status-view:active,
+  .ribbon-tab:active, .ribbon-file:active, .ed-menus-button:active, .ed-pill:not(:disabled):active, .ed-header .canvas-title:active { background: var(--ed-hover); }
+}
 .ribbon-card button[aria-pressed="true"], .ribbon-flyout button[aria-pressed="true"], .ribbon-card button[aria-expanded="true"], .ribbon-flyout button[aria-expanded="true"] { background: var(--ed-press); border-color: transparent; color: var(--ed-ink); box-shadow: none; }
 .ribbon-card button[aria-pressed="mixed"], .ribbon-flyout button[aria-pressed="mixed"] { border: 1px dashed var(--ed-ink-3); }
 .ribbon-card button:disabled, .ribbon-flyout button:disabled, .ed-quick button:disabled { opacity: 1; color: var(--ed-ink-3); }
@@ -171,7 +180,7 @@
 .ribbon-split-arrow .ribbon-caret { margin: 0; }
 .ribbon-split.is-small > button:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .ribbon-split.is-small > .ribbon-split-arrow { border-top-left-radius: 0; border-bottom-left-radius: 0; }
-.ribbon-split:hover > button:not(:disabled) { box-shadow: inset 0 0 0 1px var(--ed-line); }
+@media (hover: hover) { .ribbon-split:hover > button:not(:disabled) { box-shadow: inset 0 0 0 1px var(--ed-line); } }
 
 /* Colour commands keep the current colour as a bar under the letter. */
 :is(.ribbon-card, .ribbon-flyout) .ribbon-color.canvas-color-tool { width: auto; gap: 1px; padding: 0 2px 0 4px; }
@@ -265,6 +274,17 @@
 .ed-status-right { margin-left: auto; flex: none; }
 /* Between phone and desktop widths the language gives way, so the zoom controls stay whole. */
 .ed-status-left { flex: 0 1 auto; overflow: hidden; }
+/* Editing a header or footer adds the editing area, which wrapped the status bar to a second row on a desktop and
+   moved the pages up and down. From 1024px the bar keeps one row: the language, the accessibility summary and Track
+   Changes shorten first, then the word count, each keeping its full words as its accessible name; the page count
+   and the editing area stay whole. Narrower windows still give the right half a row of its own when they must. */
+@media (min-width: 1024px) {
+  .ed-statusbar.canvas-statusbar:has(.canvas-story-area:not([hidden])) { flex-wrap: nowrap; }
+  .ed-status-left > * { flex: none; }
+  .ed-status-left > :is(.ed-status-language, .ed-status-accessibility, .ed-status-track) { flex: 0 100 auto; min-width: 34px; overflow: hidden; }
+  .ed-status-left > .ed-word-count { flex: 0 1 auto; min-width: 40px; overflow: hidden; }
+  .ed-status-left > :is(.ed-status-language, .ed-status-accessibility, .ed-status-track, .ed-word-count) > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+}
 /* The narrowest phones (and a desktop window zoomed to 400%) have no room for both halves on one line: the
    right half goes under the left rather than cutting the page and word counts off. */
 @media (max-width: 420px) {
@@ -272,7 +292,7 @@
   .ed-status-left { flex-shrink: 0; max-width: 100%; }
 }
 .ed-status-item { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border: 0; border-radius: 4px; background: transparent; color: inherit; font: inherit; white-space: nowrap; }
-button.ed-status-item:hover, .ed-status-view:hover, .ed-zoom-step:hover { background: var(--ed-hover); }
+@media (hover: hover) { button.ed-status-item:hover, .ed-status-view:hover, .ed-zoom-step:hover { background: var(--ed-hover); } }
 .ed-statusbar .canvas-text-mode { margin-left: 0; padding: 0 6px; }
 .ed-status-view.icon-btn { width: 28px; height: 24px; border-radius: 4px; }
 .ed-status-view[aria-pressed="true"] { background: var(--ed-press); }
@@ -302,7 +322,7 @@ button.ed-status-item:hover, .ed-status-view:hover, .ed-zoom-step:hover { backgr
 .ed-zoom-presets { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 
 /* ---- Narrow windows and phones ---- */
-@media (max-width: 900px) {
+@media (max-width: 1320px) {
   .ed-search span { display: none; }
   .ed-search { min-width: 0; padding: 0 6px; }
 }
@@ -349,6 +369,27 @@ button.ed-status-item:hover, .ed-status-view:hover, .ed-zoom-step:hover { backgr
   .ed-header .canvas-title { min-height: 44px; }
   :is(.ed-search, .ed-header .canvas-save-status, .ed-header .user-btn) { position: relative; }
   :is(.ed-search, .ed-header .canvas-save-status, .ed-header .user-btn)::after {
+    content: ''; position: absolute; top: 50%; left: 50%; width: max(100%, 44px); height: max(100%, 44px); transform: translate(-50%, -50%);
+  }
+  /* So does puter.js's account picture, which stands in for the account button; the pills and small buttons between
+     their neighbours reach a fingertip's height (28px high, a tap just above or below them was lost). */
+  /* The picture clips what overflows it, so it reaches with a clear border instead, its look unchanged. */
+  .ed-header puter-user-menu::part(avatar) { width: 44px; height: 44px; margin: -8px; border: 8px solid transparent; background-clip: padding-box; }
+  .ed-header puter-user-menu::part(avatar):focus-visible { outline-offset: -8px; }
+  .ed-header puter-user-menu::part(sign-in) { position: relative; }
+  .ed-header puter-user-menu::part(sign-in)::after {
+    content: ''; position: absolute; top: 50%; left: 50%; width: max(100%, 44px); height: max(100%, 44px); transform: translate(-50%, -50%);
+  }
+  :is(.ed-header .ed-pill, .ed-menus-button, .ed-quick-customize, .ed-title-details, .ed-autosave, .ed-header .settings-btn, .ed-header .apps-btn),
+  .ed-header puter-user-menu::part(apps-button), .ed-header puter-user-menu::part(upgrade-button) { position: relative; }
+  :is(.ed-header .ed-pill, .ed-menus-button, .ed-quick-customize, .ed-title-details, .ed-autosave, .ed-header .settings-btn, .ed-header .apps-btn)::after {
+    content: ''; position: absolute; top: 50%; left: 0; width: 100%; height: max(100%, 44px); transform: translateY(-50%);
+  }
+  .ed-header puter-user-menu::part(apps-button)::after {
+    content: ''; position: absolute; top: 50%; left: 0; width: 100%; height: max(100%, 44px); transform: translateY(-50%);
+  }
+  /* Upgrade, an icon 32px wide in most title bars, reaches as wide too: half the gaps beside it. */
+  .ed-header puter-user-menu::part(upgrade-button)::after {
     content: ''; position: absolute; top: 50%; left: 50%; width: max(100%, 44px); height: max(100%, 44px); transform: translate(-50%, -50%);
   }
 }

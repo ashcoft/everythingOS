@@ -17,7 +17,7 @@ import {
   documentProperties,
   CORE_TYPES,
 } from './ooxml-zip.js';
-import { textOf } from './export-layout.js';
+import { linkStretches, textOf } from './export-layout.js';
 
 const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -36,6 +36,23 @@ const FORMATS = {
 };
 const BULLET_CHARS = ['•', 'o', '▪'];
 
+// Word tags Chinese, Japanese, and Korean characters with the East Asian language, and the
+// characters of complex scripts (right-to-left and Indic, Thai, and their kin) with the "bidi"
+// one; the plain language covers the rest.
+const EAST_ASIAN = new Set(['ja', 'zh', 'ko']);
+const RIGHT_TO_LEFT = 'ar he iw fa ur yi ps sd ug dv ckb syr';
+const COMPLEX = new Set(
+  `${RIGHT_TO_LEFT} th lo km my hi mr ne sa bn as pa gu or ta te kn ml si bo`.split(' '),
+);
+/** The document's default languages, from the PDF's own (US English when it names none). */
+function languageXml(lang) {
+  lang ||= 'en-US';
+  const primary = lang.split('-')[0].toLowerCase();
+  const eastAsia = EAST_ASIAN.has(primary) ? lang : 'en-US';
+  const bidi = COMPLEX.has(primary) ? lang : 'ar-SA';
+  return `<w:lang w:val="${xml(lang)}" w:eastAsia="${xml(eastAsia)}" w:bidi="${xml(bidi)}"/>`;
+}
+
 class DocxWriter {
   constructor(model, options) {
     this.model = model;
@@ -43,6 +60,7 @@ class DocxWriter {
     this.body = model.body;
     this.media = new Map(); // picture key -> { rid, name }
     this.rels = [];
+    this.links = new Map(); // web address -> relationship id
     this.nextRel = 1;
     this.drawingId = 1;
     this.lists = new Map(); // instance -> { levels: [{ format, pattern, start }] }
@@ -88,6 +106,22 @@ class DocxWriter {
   }
 
   runs(runs, options = {}) {
+    // Web links of the PDF stay links, each address one relationship of the document.
+    return linkStretches(runs)
+      .map(({ link, runs: stretch }) => {
+        const content = this.plainRuns(stretch, options);
+        if (!link || !content) return content;
+        if (!this.links.has(link)) {
+          const id = `rId${this.nextRel++}`;
+          this.rels.push({ id, type: 'hyperlink', target: link, external: true });
+          this.links.set(link, id);
+        }
+        return `<w:hyperlink r:id="${this.links.get(link)}" w:history="1">${content}</w:hyperlink>`;
+      })
+      .join('');
+  }
+
+  plainRuns(runs, options = {}) {
     let out = '';
     for (const run of runs) {
       const props = this.runProps(run, options);
@@ -274,7 +308,7 @@ class DocxWriter {
     return out + '</w:tbl>';
   }
 
-  sectionProps(page, { type, columns, first, headers }) {
+  sectionProps(page, { type, columns, first, headers, change }) {
     const landscape = page.width > page.height;
     const m = page.margins;
     let refs = '';
@@ -285,6 +319,10 @@ class DocxWriter {
       if (headers.footer) refs += `<w:footerReference w:type="default" r:id="${headers.footer}"/>`;
       if (headers.footerFirst)
         refs += `<w:footerReference w:type="first" r:id="${headers.footerFirst}"/>`;
+    } else if (change) {
+      // A later page whose running head reads differently starts using its own.
+      if (change.header) refs += `<w:headerReference w:type="default" r:id="${change.header}"/>`;
+      if (change.footer) refs += `<w:footerReference w:type="default" r:id="${change.footer}"/>`;
     }
     const headerDistance =
       page.headerTop != null
@@ -310,10 +348,22 @@ class DocxWriter {
     );
   }
 
-  /** Header and footer parts from the running heads of the first page that has them. */
+  /**
+   * Header and footer parts from the running heads of the first page that has them, and, in
+   * `changes`, parts for later pages whose heads read differently (other than in page numbers),
+   * such as Bates numbers, which their sections then use.
+   */
   headersAndFooters(parts) {
     const pages = this.model.pages;
-    const pick = (key) => pages.find((p) => p[key].length || p[`${key}Images`]?.length);
+    const hasHead = (p, key) => p[key].length || p[`${key}Images`]?.length;
+    const pick = (key) => pages.find((p) => hasHead(p, key));
+    const signature = (kind, page) =>
+      JSON.stringify([
+        page[kind].map((block) =>
+          withPageFields(block.runs, page.index + 1, pages.length).map((r) => r.field || r.text),
+        ),
+        (page[`${kind}Images`] || []).map((image) => image.picture.key),
+      ]);
     const make = (kind, page, partRels) => {
       const tag = kind === 'header' ? 'hdr' : 'ftr';
       let body = '';
@@ -328,7 +378,11 @@ class DocxWriter {
         );
       if (page) {
         for (const block of page[kind]) {
-          const runs = withPageFields(block.runs, page.index + 1, pages.length);
+          // Links in running heads would need relationships of the header's own.
+          const runs = withPageFields(block.runs, page.index + 1, pages.length).map((run) => ({
+            ...run,
+            link: null,
+          }));
           body += this.paragraph({
             ...block,
             runs,
@@ -352,11 +406,9 @@ class DocxWriter {
       if (!body) body = '<w:p/>';
       return XML_HEADER + `<w:${tag} ${NS}>${body}</w:${tag}>`;
     };
-    const result = {};
+    const result = { changes: new Map() };
     let index = 1;
-    for (const kind of ['header', 'footer']) {
-      const page = pick(kind);
-      if (!page) continue;
+    const part = (kind, page) => {
       const name = `${kind}${index++}.xml`;
       const partRels = [];
       parts.push({
@@ -366,7 +418,21 @@ class DocxWriter {
       });
       if (partRels.length)
         parts.push({ name: `word/_rels/${name}.rels`, data: relationships(partRels) });
-      result[kind] = this.rel(kind, name);
+      return this.rel(kind, name);
+    };
+    for (const kind of ['header', 'footer']) {
+      const page = pick(kind);
+      if (!page) continue;
+      result[kind] = part(kind, page);
+      let shown = signature(kind, page);
+      for (const later of pages.slice(pages.indexOf(page) + 1)) {
+        if (!hasHead(later, kind)) continue;
+        const own = signature(kind, later);
+        if (own === shown) continue;
+        shown = own;
+        if (!result.changes.has(later)) result.changes.set(later, {});
+        result.changes.get(later)[kind] = part(kind, later);
+      }
       if (pages[0][kind].length === 0 && page !== pages[0]) {
         const blank = `${kind}${index++}.xml`;
         parts.push({
@@ -423,6 +489,7 @@ class DocxWriter {
           columns: section.band?.count === 2 ? section.band : null,
           first: pageIndex === 0 && s === 0,
           headers,
+          change: s === 0 ? headers.changes.get(page) : null,
         });
         // A section ends with the paragraph holding its properties; the last one lives in body.
         const holder = isLastSection ? '' : props;
@@ -540,7 +607,7 @@ class DocxWriter {
     return (
       XML_HEADER +
       `<w:styles xmlns:w="${W}">` +
-      `<w:docDefaults><w:rPrDefault><w:rPr>${rFonts}<w:sz w:val="${sz}"/><w:szCs w:val="${sz}"/><w:lang w:val="en-US" w:eastAsia="en-US" w:bidi="ar-SA"/></w:rPr></w:rPrDefault>` +
+      `<w:docDefaults><w:rPrDefault><w:rPr>${rFonts}<w:sz w:val="${sz}"/><w:szCs w:val="${sz}"/>${languageXml(this.options.lang)}</w:rPr></w:rPrDefault>` +
       `<w:pPrDefault><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>` +
       `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/><w:rPr>${rFonts}<w:sz w:val="${sz}"/><w:szCs w:val="${sz}"/></w:rPr></w:style>` +
       headings +

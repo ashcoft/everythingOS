@@ -119,7 +119,8 @@ function patternDefs(interp) {
 
 /**
  * A new document from PDF pages.
- * opts: { name, pages: [indices] (default all), families, textMode, onProgress }
+ * opts: { name, pages: [indices] (default all), families, textMode, onProgress,
+ * signal (an AbortSignal: aborting stops between pages with its AbortError) }
  */
 export async function pdfToDocument(bytes, opts = {}) {
   const pdf = openPDF(bytes);
@@ -134,6 +135,7 @@ export async function pdfToDocument(bytes, opts = {}) {
     const box = page.cropBox;
     const size = page.size('crop');
     const base = pageMatrix(page, box, x, 0);
+    if (page.oversized) interp.warn('A page was too large for an artboard; the artboard covers part of it.');
     artboards.push({ x, y: 0, w: size.w, h: size.h, name: indices.length > 1 || pdf.pages.length > 1 ? `Page ${indices[k] + 1}` : 'Artboard 1' });
     try {
       interp.renderPage(page, base);
@@ -144,6 +146,7 @@ export async function pdfToDocument(bytes, opts = {}) {
     x += size.w + gap;
     opts.onProgress?.((k + 1) / (indices.length + 1));
     await nextTask();
+    opts.signal?.throwIfAborted();
   }
   const { layers, nodes } = builder.finish();
   const assets = new Map();

@@ -247,7 +247,7 @@ describe('creating avatars', () => {
   it('speaks a script, adds the avatar and its voice grouped together', async () => {
     const { store, ctx, imported } = env();
     const c = await createAvatar(ctx, { character: 'noor', framing: 'waist', position: 'br', script: 'Hello there', voice: 'openai-nova', start: s(1) });
-    expect(ctx.avatarServices.synthesize).toHaveBeenCalledWith('Hello there', 'openai-nova');
+    expect(ctx.avatarServices.synthesize).toHaveBeenCalledWith('Hello there', 'openai-nova', { signal: expect.any(AbortSignal) });
     expect(imported[0].name).toMatch(/^Speech - Hello there/);
     const av = findClip(store.project, c.id);
     expect(av.track.kind).toBe('video');
@@ -315,6 +315,10 @@ describe('avatar panel', () => {
     expect(tab.el.textContent).toMatch(/Sign in for spoken scripts/);
     const add = tab.el.querySelector('.avatar-add');
     expect(add.disabled).toBe(true);
+    // The reason sits next to the button and describes it.
+    const hint = tab.el.querySelector(`#${add.getAttribute('aria-describedby')}`);
+    expect(hint.closest('.avatar-actions')).toBe(add.closest('.avatar-actions'));
+    expect(hint.textContent).toMatch(/Sign in to Puter to speak a script/);
     [...tab.el.querySelectorAll('[role=radio]')].find((b) => b.textContent === 'Audio clip').click();
     expect(tab.el.querySelector('#avatar-clip').value).toBe(voice.id);
     expect(add.disabled).toBe(false);
@@ -331,12 +335,16 @@ describe('avatar panel', () => {
     const tab = avatarsTab(ctx);
     document.body.append(tab.el);
     [...tab.el.querySelectorAll('[role=radio]')].find((b) => b.textContent === 'Script').click();
+    const hint = tab.el.querySelector('#avatar-add-hint');
+    expect(tab.el.querySelector('.avatar-add').disabled).toBe(true);
+    expect(hint.textContent).toBe('Write a script under Voice first.');
     const text = tab.el.querySelector('#avatar-script');
     text.value = 'Welcome to the show';
     text.dispatchEvent(new Event('input'));
+    expect(hint.textContent).toMatch(/added at the playhead/);
     tab.el.querySelector('.avatar-add').click();
     await vi.waitFor(() => expect(allClips(store.project).some((x) => x.type === 'avatar')).toBe(true));
-    expect(ctx.avatarServices.synthesize).toHaveBeenCalledWith('Welcome to the show', expect.any(String));
+    expect(ctx.avatarServices.synthesize).toHaveBeenCalledWith('Welcome to the show', expect.any(String), { signal: expect.any(AbortSignal) });
     tab.dispose();
   });
 });

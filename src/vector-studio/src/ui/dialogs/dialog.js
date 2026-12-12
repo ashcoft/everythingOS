@@ -101,7 +101,13 @@ function showDialog({ title, body, buttons = [], className = '', onOpen, onClose
     makeDraggable(dialog, header);
     document.body.append(dialog);
     dialog.showModal();
-    const focusEl = initialFocus?.() || content.querySelector('input:not([type=hidden]), select, textarea, button') || footer.querySelector('.btn.primary');
+    // With no field and no safe default (a danger button such as Replace or
+    // Delete), focus starts on the dismissing button, as in system alerts.
+    const focusEl =
+      initialFocus?.() ||
+      content.querySelector('input:not([type=hidden]), select, textarea, button') ||
+      footer.querySelector('.btn.primary') ||
+      footer.querySelector('.btn:not(.danger):not(.left)');
     focusEl?.focus();
     if (focusEl?.select && focusEl.type !== 'checkbox' && focusEl.type !== 'range') focusEl.select();
     onOpen?.({ dialog, close, footer, content });
@@ -119,12 +125,18 @@ function makeDraggable(dialog, handle) {
   handle.addEventListener('pointermove', (e) => {
     if (!start) return;
     dialog.style.margin = '0';
-    dialog.style.left = `${Math.max(0, start.left + e.clientX - start.x)}px`;
-    dialog.style.top = `${Math.max(0, start.top + e.clientY - start.y)}px`;
+    // The title bar stays on screen, so the dialog can always be dragged back.
+    const maxLeft = Math.max(0, window.innerWidth - 80);
+    const maxTop = Math.max(0, window.innerHeight - handle.offsetHeight);
+    dialog.style.left = `${Math.min(maxLeft, Math.max(0, start.left + e.clientX - start.x))}px`;
+    dialog.style.top = `${Math.min(maxTop, Math.max(0, start.top + e.clientY - start.y))}px`;
   });
-  handle.addEventListener('pointerup', () => {
+  const end = () => {
     start = null;
-  });
+  };
+  handle.addEventListener('pointerup', end);
+  handle.addEventListener('pointercancel', end);
+  handle.addEventListener('lostpointercapture', end);
 }
 
 const NUMERIC = ['length', 'number', 'angle', 'percent'];
@@ -266,7 +278,7 @@ export function refPointPicker({ value = { x: 0.5, y: 0.5 }, label = 'Reference 
  *   inline: true             shares a line with the previous checkbox/radio
  * `onChange(values)` runs on every edit (for live previews).
  */
-export function formDialog(app, { title, fields, okLabel = 'OK', extraButtons = [], onChange, description, previewToggle = false, className = '' }) {
+export function formDialog(app, { title, fields, okLabel = 'OK', extraButtons = [], onChange, onOpen, description, previewToggle = false, className = '' }) {
   fields = dialogHooks.fields?.(title, fields) || fields;
   const unit = app?.editor?.doc.root.units || 'pt';
   const inputs = new Map();
@@ -482,16 +494,39 @@ export function formDialog(app, { title, fields, okLabel = 'OK', extraButtons = 
   if (onChange) body.addEventListener('input', () => valid().ok && onChange(read()));
   if (onChange) body.addEventListener('change', () => valid().ok && onChange(read()));
   syncDisabled();
+  /** What is wrong with a field's value, naming the allowed range. */
+  const problem = (f) => {
+    const v = readOne(f);
+    const name = String(f.label).replace(/:$/, '');
+    if (!Number.isFinite(v)) return `Enter a number for ${name}.`;
+    const show = (x) => String(showValue(f, x, unit));
+    if (f.min != null && f.max != null) return `${name} must be between ${show(f.min)} and ${show(f.max)}.`;
+    if (f.min != null) return `${name} must be at least ${show(f.min)}.`;
+    return `${name} must be at most ${show(f.max)}.`;
+  };
+  let invalidEl = null;
   const validate = () => {
     const r = valid();
+    invalidEl?.removeAttribute('aria-invalid');
+    invalidEl = null;
     if (!r.ok) {
-      error.textContent = `Enter a valid value for ${r.field.label}.`;
-      inputs.get(r.field.key)?.focus();
+      error.textContent = problem(r.field);
+      invalidEl = inputs.get(r.field.key);
+      invalidEl?.setAttribute('aria-invalid', 'true');
+      invalidEl?.focus();
       return false;
     }
     error.textContent = '';
     return true;
   };
+  // The message goes away once the value is fixed.
+  body.addEventListener('input', () => {
+    if (error.textContent && valid().ok) {
+      error.textContent = '';
+      invalidEl?.removeAttribute('aria-invalid');
+      invalidEl = null;
+    }
+  });
   return openDialog({
     title,
     body,
@@ -501,8 +536,9 @@ export function formDialog(app, { title, fields, okLabel = 'OK', extraButtons = 
       { label: 'Cancel', value: null },
       { label: okLabel, primary: true, value: () => read(), validate },
     ],
-    onOpen: () => {
-      if (previewToggle && onChange) onChange(read());
+    onOpen: (context) => {
+      onOpen?.(context);
+      if (context.dialog.open && previewToggle && onChange) onChange(read());
     },
   });
 }

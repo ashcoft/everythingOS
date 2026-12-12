@@ -95,7 +95,8 @@ export function createLayoutTab({ editor, pkg, error, onChange = () => {}, comma
       const doc = engine.model, section = doc.sectionIndexAt(doc.range[0]), current = doc.sectionPageSettings;
       const definition = engine.pageStories;
       const stories = { firstPageDifferent: !!definition?.sections?.[section]?.firstPageDifferent, evenAndOdd: !!definition?.evenAndOdd };
-      return openPageSetup(current, (patch, { scope, stories: storyPatch }) => {
+      // Apply is one undo step, the page settings with the header and footer options.
+      return openPageSetup(current, (patch, { scope, stories: storyPatch }) => engine.transact(() => {
         let failure = null;
         if (Object.keys(patch).length) {
           const ok = engine.execute(() => engine.model.setPageSettings(patch, { scope, section, breakType: 'nextPage' }), e => { failure = e; }, undefined, true);
@@ -108,7 +109,7 @@ export function createLayoutTab({ editor, pkg, error, onChange = () => {}, comma
         if (storyPatch) setStories(engine, section, storyPatch);
         queueMicrotask(() => engine.focus());
         return true;
-      }, { tab, scopes: scopes(), scope: defaultScope(), firstSection: section === 0, stories,
+      }), { tab, scopes: scopes(), scope: defaultScope(), firstSection: section === 0, stories,
         lineNumbers: base.lineNumberOptions || commands.lineNumberOptions ? () => (commands.lineNumberOptions || base.lineNumberOptions)() : null,
         borders: base.bordersAndShading || commands.bordersAndShading ? () => (commands.bordersAndShading || base.bordersAndShading)('page') : null,
         setDefault: value => { if (saveDefaultPageSettings(value)) toast('New documents will use these page settings', { icon: 'check' }); else error(new Error('Page defaults could not be saved in this browser.')); } });
@@ -153,20 +154,18 @@ export function createLayoutTab({ editor, pkg, error, onChange = () => {}, comma
       const s = settings();
       return [['Portrait', 'portrait'], ['Landscape', 'landscape']].map(([label, value]) => ({
         label, picture: value, radio: true, checked: s?.orientation === value,
-        onSelect: () => {
-          const current = settings(); if (!current || current.orientation === value) return;
-          // Turning the page swaps its sides and rotates the margins with it.
-          setPage({ orientation: value, width: current.height, height: current.width,
-            ...(value === 'landscape' ? { top: current.left, bottom: current.right, left: current.bottom, right: current.top }
-              : { top: current.right, bottom: current.left, left: current.top, right: current.bottom }) });
-        },
+        // Turning the page swaps its sides and rotates the margins with it: each selected section its own.
+        onSelect: () => setPage(current => current.orientation === value ? {} : { orientation: value, width: current.height, height: current.width,
+          ...(value === 'landscape' ? { top: current.left, bottom: current.right, left: current.bottom, right: current.top }
+            : { top: current.right, bottom: current.left, left: current.top, right: current.bottom }) }),
       }));
     },
     sizeItems() {
       const s = settings();
       return [...PAPER_PRESETS.map(([label, hint, width, height]) => {
         const [w, h] = s?.orientation === 'landscape' ? [height, width] : [width, height];
-        return { label, hint, radio: true, checked: !!s && near(s.width, w) && near(s.height, h), onSelect: () => setPage({ width: w, height: h }) };
+        // Each selected section keeps its own orientation.
+        return { label, hint, radio: true, checked: !!s && near(s.width, w) && near(s.height, h), onSelect: () => setPage(current => current.orientation === 'landscape' ? { width: height, height: width } : { width, height }) };
       }), { separator: true }, { label: 'More Paper Sizes…', icon: 'pageSetup', disabled: !ready(), onSelect: () => commands.openPageSetup('page') }];
     },
     columnItems() {
@@ -178,7 +177,11 @@ export function createLayoutTab({ editor, pkg, error, onChange = () => {}, comma
         // With text selected, the columns go to that text alone, between two continuous section breaks.
         onSelect: () => { const current = settings(); setPage({ columns: presetColumns(id, writingWidth(current), current.columns?.space || 720) }, selected ? { scope: 'selection', breakType: 'continuous' } : undefined); },
       })), { separator: true },
-      { label: 'Line Between', checked: !!s?.columns?.separator, disabled: !ready() || (s?.columns?.count || 1) < 2, onSelect: () => setPage({ columns: { ...settings().columns, separator: !settings().columns.separator } }) },
+      // Each selected section keeps its own columns; one without columns has no line to draw.
+      { label: 'Line Between', checked: !!s?.columns?.separator, disabled: !ready() || (s?.columns?.count || 1) < 2, onSelect: () => {
+        const on = !settings().columns.separator;
+        setPage(current => (current.columns?.count || 1) < 2 ? {} : { columns: { ...current.columns, separator: on } });
+      } },
       { label: 'More Columns…', icon: 'columnsDialog', disabled: !ready(), onSelect: () => commands.columnsDialog() }];
     },
     breakItems() {
@@ -208,9 +211,11 @@ export function createLayoutTab({ editor, pkg, error, onChange = () => {}, comma
   }
   function setStories(engine, section, patch) {
     try {
-      if ('firstPageDifferent' in patch) { pkg().setTitlePage(section, patch.firstPageDifferent); engine.setStoryOptions({ section, firstPageDifferent: patch.firstPageDifferent }); }
-      if ('evenAndOdd' in patch) { pkg().setEvenAndOdd(patch.evenAndOdd); engine.setStoryOptions({ evenAndOdd: patch.evenAndOdd }); }
-      engine.onChange(); onChange();
+      engine.changeSettings(() => {
+        if ('firstPageDifferent' in patch) { pkg().setTitlePage(section, patch.firstPageDifferent); engine.setStoryOptions({ section, firstPageDifferent: patch.firstPageDifferent }); }
+        if ('evenAndOdd' in patch) { pkg().setEvenAndOdd(patch.evenAndOdd); engine.setStoryOptions({ evenAndOdd: patch.evenAndOdd }); }
+      });
+      onChange();
     } catch (e) { error(e); }
   }
 

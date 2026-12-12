@@ -364,6 +364,30 @@ it('keeps lists, indents, wider lines, paragraph gaps and graphics boundaries se
   }
 });
 
+it('keeps list items with dashes, dots, letters or bracketed numbers apart', async () => {
+  // Word, Google Docs and others mark items with these as well as with "•", "-" and "1.".
+  for (const [marker, shown] of [
+    ['\\226', '\u2013'],
+    ['\\227', '\u2014'],
+    ['\\267', '\u00b7'],
+    ['b\\)', 'b)'],
+    ['B.', 'B.'],
+    ['\\(2\\)', '(2)'],
+    ['ii.', 'ii.'],
+  ]) {
+    const r = await read(
+      await fixture(
+        `BT /F 18 Tf 22 TL 40 300 Td (This is the first item) Tj T* (${marker} Another list item) Tj ET`,
+      ),
+    );
+    const blocks = groupTextParagraphs(r.groups);
+    expect(
+      blocks.map((block) => block.text),
+      shown,
+    ).toEqual(['This is the first item', `${shown} Another list item`]);
+  }
+});
+
 it('reflows an unchanged paragraph onto one baseline only when explicitly requested', async () => {
   const r = await read(
     await fixture(
@@ -766,12 +790,570 @@ it('shares one fallback font across every line re-encoded in the same edit', asy
     .entries()
     .filter(([key]) => key.toString().startsWith('/LineFont'))
     .map(([, ref]) => ref.toString());
-  expect(lineFonts.length).toBeGreaterThan(1);
-  expect(new Set(lineFonts).size).toBe(1);
+  // Every line drawn in the fallback font names it the same way.
+  expect(lineFonts).toHaveLength(1);
   // One content stream now; the shared standard font is materialized on save.
   expect(r.doc.context.enumerateIndirectObjects().length).toBe(objects + 1);
   const next = await read(await r.doc.save());
   expect(groupTextParagraphs(next.groups)[0].text).toBe(
     'one two three four five six seven eight nine eleven',
   );
+});
+
+// Word exports every text chunk inside its own structure tag and a page-sized clip, and sets
+// default paint state between chunks (issue #167).
+async function wordFixture(source) {
+  const doc = await PDFDocument.create(),
+    p = doc.addPage([400, 400]);
+  const f = await doc.embedFont(StandardFonts.Helvetica);
+  p.node.set(
+    PDFName.of('Resources'),
+    doc.context.obj({
+      Font: { F: f.ref },
+      ExtGState: {
+        G0: { Type: 'ExtGState', BM: 'Normal', ca: 1 },
+        G1: { Type: 'ExtGState', BM: 'Normal', CA: 1 },
+        Half: { Type: 'ExtGState', ca: 0.5 },
+      },
+    }),
+  );
+  p.node.set(PDFName.of('Contents'), doc.context.register(doc.context.flateStream(source)));
+  return { bytes: await doc.save(), font: f };
+}
+let mcid = 0;
+const wordChunk = (x, y, text, before = '/G0 gs 0 g /G1 gs 0 G') =>
+  `/Span <</MCID ${mcid++}/Lang (en-US)>> BDC q 0.00000912 0 400 400 re W* n BT /F 12 Tf 1 0 0 1 ${x} ${y} Tm ${before}[(${text})] TJ ET Q EMC `;
+
+it('joins Word-exported chunks into lines and edits a highlighted list item as one line', async () => {
+  const { font } = await wordFixture(''),
+    width = (text) => font.widthOfTextAtSize(text, 12);
+  const items = [
+    ['Characterize', ' a parallelogram.'],
+    ['Compare', ' between a parallelogram and a square.'],
+    ['Draw', ' a parallelogram.'],
+  ];
+  let source = '';
+  items.forEach(([word, rest], i) => {
+    const y = 300 - i * 16;
+    source +=
+      wordChunk(60, y, '\\225') +
+      wordChunk(60 + width('•'), y, ' ') +
+      `/P <</MCID ${mcid++}>> BDC 1 1 0 rg 80 ${y - 3} ${width(word)} 14 re f* EMC ` +
+      wordChunk(80, y, word) +
+      wordChunk(80 + width(word), y, rest);
+  });
+  const r = await read((await wordFixture(source)).bytes);
+  const blocks = groupTextParagraphs(r.groups);
+  expect(blocks.map((b) => b.text)).toEqual([
+    '• ',
+    'Characterize a parallelogram.',
+    '• ',
+    'Compare between a parallelogram and a square.',
+    '• ',
+    'Draw a parallelogram.',
+  ]);
+  const line = blocks[3];
+  await replaceTextGroup(r.doc, 0, line, 'Contrast between a parallelogram and a square.');
+  const next = await read(await r.doc.save());
+  expect(groupTextParagraphs(next.groups).map((b) => b.text)).toEqual([
+    '• ',
+    'Characterize a parallelogram.',
+    '• ',
+    'Contrast between a parallelogram and a square.',
+    '• ',
+    'Draw a parallelogram.',
+  ]);
+  const edited = visible(next).find((run) => run.text.startsWith('Contrast'));
+  expect(edited.transform.slice(4)).toEqual([80, 284]);
+  // The rest of the line moved with the edit; no stale copy remains at its old position.
+  expect(visible(next).some((run) => run.text.startsWith(' between'))).toBe(false);
+  for (const run of visible(r).filter((run) => run.transform[5] !== 284))
+    expect(
+      visible(next).find((n) => n.text === run.text && n.transform[5] === run.transform[5]),
+    ).toBeTruthy();
+});
+
+it('still splits Word-style chunks at real clips, artifacts, optional content and paint changes', async () => {
+  const chunk = (x, text, open, close = '') =>
+    `${open} q 0.00000912 0 400 400 re W* n BT /F 12 Tf 1 0 0 1 ${x} 300 Tm 0 g [(${text})] TJ ET Q ${close} `;
+  const { font } = await wordFixture(''),
+    x = 40 + font.widthOfTextAtSize('Hello', 12);
+  const span = '/Span <</MCID 0>> BDC';
+  for (const [label, second] of [
+    ['artifact', chunk(x, ' world', '/Artifact <</MCID 1>> BDC', 'EMC')],
+    ['optional content', chunk(x, ' world', '/OC <</MCID 1>> BDC', 'EMC')],
+    ['named properties', chunk(x, ' world', '/Span /P0 BDC', 'EMC')],
+    ['transparency', chunk(x, ' world', '/Span <</MCID 1>> BDC /Half gs', 'EMC')],
+    [
+      'small clip',
+      `${span} q 0 0 200 400 re W* n BT /F 12 Tf 1 0 0 1 ${x} 300 Tm 0 g ( world) Tj ET Q EMC`,
+    ],
+  ]) {
+    const r = await read((await wordFixture(chunk(40, 'Hello', span, 'EMC') + second)).bytes);
+    expect(
+      r.groups.filter((g) => g.text).map((g) => g.text),
+      label,
+    ).toEqual(['Hello', ' world']);
+  }
+  // A default-valued state after a transparent one changes what is painted.
+  const r = await read(
+    (
+      await wordFixture(
+        `/Half gs ${chunk(40, 'Hello', span, 'EMC')}/G0 gs ${chunk(x, ' world', '/Span <</MCID 1>> BDC', 'EMC')}`,
+      )
+    ).bytes,
+  );
+  expect(r.groups.map((g) => g.text)).toEqual(['Hello', ' world']);
+  const joined = await read(
+    (
+      await wordFixture(
+        chunk(40, 'Hello', span, 'EMC') + chunk(x, ' world', '/Span <</MCID 1>> BDC', 'EMC'),
+      )
+    ).bytes,
+  );
+  expect(joined.groups.map((g) => g.text)).toEqual(['Hello world']);
+});
+
+it('keeps a Word list label apart from its tabbed text and edits operators written without spaces', async () => {
+  const { font } = await wordFixture(''),
+    width = (text) => font.widthOfTextAtSize(text, 12);
+  // Word writes `0.048 Tc[(1.)] TJ`, and a tab as a space followed by a jump to the tab stop.
+  const source =
+    wordChunk(60, 300, '1.', '0 g 0.048 Tc') +
+    wordChunk(60 + width('1.') + 0.1, 300, ' ') +
+    wordChunk(78, 300, 'First item') +
+    wordChunk(78 + width('First item'), 300, ' text');
+  const r = await read((await wordFixture(source)).bytes);
+  expect(r.groups.map((g) => g.text)).toEqual(['1. ', 'First item text']);
+  for (const [index, hex] of [
+    [0, '#ff0000'],
+    [1, '#0000ff'],
+  ]) {
+    const current = await read(await r.doc.save());
+    await replaceTextGroup(r.doc, 0, current.groups[index], current.groups[index].text, { hex });
+  }
+  const next = await read(await r.doc.save());
+  expect(next.groups.map((g) => g.text)).toEqual(['1. ', 'First item text']);
+  expect(next.groups.map((g) => g.fillColor)).toEqual(['#ff0000', '#0000ff']);
+  // The text after the tab keeps its tab stop.
+  expect(next.groups[1].transform[4]).toBeCloseTo(78, 5);
+});
+
+it('keeps text drawn inside a clip apart from text after the clip is restored', async () => {
+  const { font } = await wordFixture(''),
+    x = 40 + font.widthOfTextAtSize('Hello', 12);
+  // A table cell clips "Hello"; " world" follows outside it. One rewrite at "Hello" would draw
+  // " world" inside the cell's clip, where it is cut off.
+  const clipped = (open = '', close = '') =>
+    `${open} q 40 290 30 20 re W n BT /F 12 Tf 1 0 0 1 40 300 Tm 0 g (Hello) Tj ET Q ${close} `;
+  for (const [label, source] of [
+    ['plain', `${clipped()}BT /F 12 Tf 1 0 0 1 ${x} 300 Tm 0 g ( world) Tj ET`],
+    ['Word', clipped('/Span <</MCID 90>> BDC', 'EMC') + wordChunk(x, 300, ' world')],
+  ]) {
+    const r = await read((await wordFixture(source)).bytes);
+    expect(
+      r.groups.map((g) => g.text),
+      label,
+    ).toEqual(['Hello', ' world']);
+  }
+  // Text that stays inside the same clip still forms one line.
+  const inside = await read(
+    (
+      await wordFixture(
+        `q 40 290 300 20 re W n BT /F 12 Tf 1 0 0 1 40 300 Tm 0 g (Hello) Tj ET BT /F 12 Tf 1 0 0 1 ${x} 300 Tm ( world) Tj ET Q`,
+      )
+    ).bytes,
+  );
+  expect(inside.groups.map((g) => g.text)).toEqual(['Hello world']);
+});
+
+it('keeps a Word bullet apart from the paragraph above it', async () => {
+  const { font } = await wordFixture(''),
+    width = (text) => font.widthOfTextAtSize(text, 12);
+  // The bullet is flush with the paragraph; Word writes its tab as a space and a jump, so the
+  // bullet stands alone on its line, separate from the item's text.
+  let source = wordChunk(60, 320, 'Here is the intro paragraph that leads into the list.');
+  for (const [y, text] of [
+    [300, 'Characterize a parallelogram.'],
+    [284, 'Draw a square.'],
+  ])
+    source +=
+      wordChunk(60, y, '\\225') + wordChunk(60 + width('•'), y, ' ') + wordChunk(80, y, text);
+  const r = await read((await wordFixture(source)).bytes);
+  expect(groupTextParagraphs(r.groups).map((b) => b.text)).toEqual([
+    'Here is the intro paragraph that leads into the list.',
+    '• ',
+    'Characterize a parallelogram.',
+    '• ',
+    'Draw a square.',
+  ]);
+});
+
+it('tells a page-sized clip from a small one when the page box lists its corners reversed', async () => {
+  const { font } = await wordFixture(''),
+    x = 40 + font.widthOfTextAtSize('Hello', 12);
+  const doc = await PDFDocument.load(
+    (
+      await wordFixture(
+        '/Span <</MCID 90>> BDC q 40 290 30 20 re W n BT /F 12 Tf 1 0 0 1 40 300 Tm 0 g (Hello) Tj ET Q EMC ' +
+          wordChunk(x, 300, ' world'),
+      )
+    ).bytes,
+  );
+  doc.getPage(0).node.set(PDFName.of('MediaBox'), doc.context.obj([400, 400, 0, 0]));
+  const r = await read(await doc.save());
+  expect(r.groups.map((g) => g.text)).toEqual(['Hello', ' world']);
+  // Word's own page-sized clips still join, whichever way the box is written.
+  const joined = await PDFDocument.load(
+    (await wordFixture(wordChunk(40, 300, 'Hello') + wordChunk(x, 300, ' world'))).bytes,
+  );
+  joined.getPage(0).node.set(PDFName.of('MediaBox'), joined.context.obj([400, 400, 0, 0]));
+  expect((await read(await joined.save())).groups.map((g) => g.text)).toEqual(['Hello world']);
+});
+
+it('ends a paragraph where its last line stops short of a word that would have fit', async () => {
+  // Two paragraphs with no space between them: the first ends well before the column edge,
+  // where the next paragraph's first word would have fit had the break been a soft wrap.
+  const r = await read(
+    await fixture(
+      'BT /F 12 Tf 15 TL 40 330 Td (The first paragraph fills this line with words) Tj T* (and its last line ends here, early.) Tj T* (The next paragraph starts on this line too and) Tj T* (wraps onto a second line below it.) Tj ET',
+    ),
+  );
+  expect(groupTextParagraphs(r.groups).map((b) => b.text)).toEqual([
+    'The first paragraph fills this line with words and its last line ends here, early.',
+    'The next paragraph starts on this line too and wraps onto a second line below it.',
+  ]);
+});
+
+it('keeps the paragraphs of a tagged PDF apart, and the lines of one paragraph together', async () => {
+  const doc = await PDFDocument.load(
+    await fixture(
+      [
+        ['First paragraph has a long line', 0],
+        ['that wraps onto another line.', 1],
+        ['Second paragraph is set below', 2],
+        ['with the very same line spacing.', 3],
+      ]
+        .map(
+          ([text, mcid], i) =>
+            `/P <</MCID ${mcid}>> BDC BT /F 12 Tf 1 0 0 1 40 ${300 - i * 15} Tm (${text}) Tj ET EMC`,
+        )
+        .join(' '),
+    ),
+  );
+  const { context } = doc;
+  const page = doc.getPage(0);
+  const root = context.register(context.obj({ Type: 'StructTreeRoot' }));
+  const first = context.register(context.obj({ Type: 'StructElem', S: 'P', P: root })),
+    second = context.register(context.obj({ Type: 'StructElem', S: 'P', P: root }));
+  // A styled span inside the first paragraph holds its second line.
+  const span = context.register(context.obj({ Type: 'StructElem', S: 'Span', P: first }));
+  context
+    .lookup(root)
+    .set(PDFName.of('ParentTree'), context.obj({ Nums: [0, [first, span, second, second]] }));
+  doc.catalog.set(PDFName.of('StructTreeRoot'), root);
+  page.node.set(PDFName.of('StructParents'), context.obj(0));
+  const r = await read(await doc.save());
+  expect(groupTextParagraphs(r.groups).map((b) => b.text)).toEqual([
+    'First paragraph has a long line that wraps onto another line.',
+    'Second paragraph is set below with the very same line spacing.',
+  ]);
+});
+
+it('keeps a paragraph whole across a line that ends in a hyphenated word', async () => {
+  // Ragged right: the second line ends mid-word because the whole word did not fit, though
+  // the fragment that starts the next line would fit within the widest line.
+  for (const hyphen of ['-', '\\255']) {
+    const r = await read(
+      await fixture(
+        `BT /F 12 Tf 15 TL 40 330 Td (This first line of the paragraph is quite wide indeed) Tj T* (and here is a short exam${hyphen}) Tj T* (ple of the text that follows on.) Tj ET`,
+      ),
+    );
+    const blocks = groupTextParagraphs(r.groups);
+    expect(
+      blocks.map((b) => b.text.slice(0, 20)),
+      hyphen,
+    ).toEqual(['This first line of t']);
+    // The word is edited whole: no space opens inside it where the line broke.
+    expect(blocks[0].text, hyphen).toContain('a short exam-ple of');
+  }
+});
+
+it('joins a justified line drawn word by word, where every space stretches alike', async () => {
+  const doc = await PDFDocument.create(),
+    font = await doc.embedFont(StandardFonts.Helvetica);
+  // Chrome and other renderers place each word of a justified line on its own, after the
+  // space that ends the word before it, and stretch each space by the same amount.
+  const words = ['Each ', 'word ', 'of ', 'this ', 'justified ', 'line'];
+  const line = (y, stretch) => {
+    let x = 40,
+      out = '';
+    for (const word of words) {
+      out += `1 0 0 1 ${x} ${y} Tm (${word}) Tj `;
+      x += font.widthOfTextAtSize(word, 18) + stretch;
+    }
+    return out;
+  };
+  const r = await read(
+    await fixture(
+      `BT /F 18 Tf ${line(300, 4)} ET BT /F 18 Tf 1 0 0 1 40 250 Tm (1. ) Tj 1 0 0 1 80 250 Tm (Item) Tj ET`,
+    ),
+  );
+  expect(r.groups.map((g) => g.text)).toEqual(['Each word of this justified line', '1. ', 'Item']);
+  // Spaces that stretch by different amounts are tabs to their stops, and stay apart.
+  const tabs = await read(
+    await fixture(
+      'BT /F 18 Tf 1 0 0 1 40 300 Tm (Name: ) Tj 1 0 0 1 106 300 Tm (Ada ) Tj 1 0 0 1 148 300 Tm (Lovelace) Tj ET',
+    ),
+  );
+  expect(tabs.groups.map((g) => g.text)).toEqual(['Name: ', 'Ada ', 'Lovelace']);
+});
+
+/** Lines set in Helvetica 12 from x = 40, each spaced out to `column` by Tw unless it is last. */
+async function justifiedFixture(lines, { column = 300, indent = 0, last = lines.length - 1 } = {}) {
+  const doc = await PDFDocument.create(),
+    font = await doc.embedFont(StandardFonts.Helvetica);
+  const ops = lines.map((line, i) => {
+    const start = i ? 0 : indent,
+      spaces = line.split(' ').length - 1;
+    // A plain Tj draws each glyph at its width, without the helper's pair kerning.
+    const natural = [...line].reduce((sum, c) => sum + font.widthOfTextAtSize(c, 12), 0);
+    const tw = i < last ? (column - start - natural) / spaces : 0;
+    return `${tw} Tw 1 0 0 1 ${40 + start} ${400 - i * 15} Tm (${line}) Tj`;
+  });
+  return fixture(`BT /F 12 Tf ${ops.join(' ')} ET`);
+}
+
+it('keeps a justified paragraph justified when it is edited and saved', async () => {
+  const lines = [
+    'Our team will review the revised schedule and',
+    'prepare a clear summary for the next meeting of',
+    'the board.',
+  ];
+  const r = await read(await justifiedFixture(lines));
+  const [block] = groupTextParagraphs(r.groups);
+  expect(block.text).toBe(lines.join(' '));
+  expect(block.paragraph.align).toBe('justify');
+  // Its lines reach the column's edge, so that edge is the paragraph's exact width.
+  expect(block.paragraph.width).toBeCloseTo(300, 3);
+  // The editor wraps the new text at the width; each wrapped line is spread across it.
+  const text =
+    'Our team will review the long revised schedule \nand prepare a clear summary for the \nnext meeting of the board.';
+  const softBreaks = [...text.matchAll(/\n/g)].map((m) => m.index);
+  await replaceTextGroup(r.doc, 0, block, text, {
+    reflow: true,
+    paragraph: { width: 300, leading: block.paragraph.leading, softBreaks, align: 'justify' },
+  });
+  const saved = await read(await r.doc.save());
+  const runs = visible(saved);
+  expect(runs.map((run) => run.text)).toEqual(text.split('\n'));
+  const end = (run) => {
+    const trailing = run.text.length - run.text.trimEnd().length;
+    return run.transform[4] + run.advance - trailing * 0.278 * 12;
+  };
+  expect(end(runs[0])).toBeCloseTo(340, 2);
+  expect(end(runs[1])).toBeCloseTo(340, 2);
+  // The last line keeps its natural spacing.
+  const font = await PDFDocument.create().then((d) => d.embedFont(StandardFonts.Helvetica));
+  expect(runs[2].advance).toBeCloseTo(
+    [...runs[2].text].reduce((sum, c) => sum + font.widthOfTextAtSize(c, 12), 0),
+    3,
+  );
+  // Reopened, it is still one justified paragraph with its words intact.
+  const [again] = groupTextParagraphs(saved.groups);
+  expect(again.paragraph.align).toBe('justify');
+  expect(again.text.replaceAll('\n', '')).toBe(text.replaceAll('\n', ''));
+  expect(again.paragraph.width).toBeCloseTo(300, 3);
+});
+
+it('tells a justified paragraph from a ragged one whose lines happen to end together', async () => {
+  const doc = await PDFDocument.create(),
+    font = await doc.embedFont(StandardFonts.Helvetica);
+  const width = (line) => [...line].reduce((sum, c) => sum + font.widthOfTextAtSize(c, 12), 0);
+  const a = 'Each line of this paragraph has its own ',
+    b = 'natural spacing, and both end at the same ',
+    c = 'point.';
+  // Letter spacing makes the second line end exactly where the first does, at natural spacing.
+  const tc = (width(a) - width(b)) / b.length;
+  const r = await read(
+    await fixture(
+      `BT /F 12 Tf 15 TL 40 400 Td (${a}) Tj ${tc} Tc T* (${b}) Tj 0 Tc T* (${c}) Tj ET`,
+    ),
+  );
+  const [block] = groupTextParagraphs(r.groups);
+  expect(block.text).toBe(a + b + c);
+  expect(block.paragraph.align).toBeUndefined();
+});
+
+it('edits a paragraph with an indented first line as one, and keeps the indent when saved', async () => {
+  const r = await read(
+    await fixture(
+      'BT /F 12 Tf 15 TL 64 400 Td (A paragraph whose first line starts further) Tj -24 0 Td T* (in than the lines that follow it, as many) Tj T* (documents set them.) Tj ET',
+    ),
+  );
+  const [block, ...rest] = groupTextParagraphs(r.groups);
+  expect(rest).toEqual([]);
+  expect(block.text).toBe(
+    'A paragraph whose first line starts further in than the lines that follow it, as many documents set them.',
+  );
+  // The paragraph's frame starts at its other lines; the first line is indented within it.
+  expect(block.transform.slice(4)).toEqual([40, 400]);
+  expect(block.paragraph.indent).toBeCloseTo(24, 5);
+  const text =
+    'A paragraph whose first line starts \nfurther in than the lines that follow it, as \nmany documents set them.';
+  const softBreaks = [...text.matchAll(/\n/g)].map((m) => m.index);
+  await replaceTextGroup(r.doc, 0, block, text, {
+    reflow: true,
+    paragraph: { width: block.paragraph.width, leading: 1.25, softBreaks, indent: 24 },
+  });
+  const saved = await read(await r.doc.save());
+  expect(visible(saved).map((run) => run.transform[4])).toEqual([64, 40, 40]);
+  const [again] = groupTextParagraphs(saved.groups);
+  expect(again.paragraph.stored).toBe(true);
+  expect(again.transform.slice(4)).toEqual([40, 400]);
+  expect(again.paragraph.indent).toBeCloseTo(24, 5);
+  // Edited again without a new layout, its first line keeps the indent.
+  await replaceTextGroup(saved.doc, 0, again, 'Short now.', { reflow: true });
+  expect(visible(await read(await saved.doc.save()))[0].transform[4]).toBeCloseTo(64, 5);
+});
+
+it('keeps a line set further in than a first-line indent, or ending short, apart from the text below', async () => {
+  for (const source of [
+    // Further in than any first-line indent: a separate, right-aligned or centered line.
+    'BT /F 12 Tf 15 TL 200 400 Td (Dated the first of the month) Tj -160 0 Td T* (and a paragraph that follows on the next line) Tj ET',
+    // A first line that ends where the next word would still have fit ends its paragraph.
+    'BT /F 12 Tf 15 TL 64 400 Td (A heading in body text) Tj -24 0 Td T* (and a paragraph that follows on the next line) Tj ET',
+  ])
+    expect(groupTextParagraphs((await read(await fixture(source))).groups)).toHaveLength(2);
+});
+
+it('keeps the glyphs of a justified line it still fills, and spreads a line it now wraps', async () => {
+  const doc = await PDFDocument.create(),
+    font = await doc.embedFont(StandardFonts.Helvetica);
+  const natural = (text) => [...text].reduce((sum, c) => sum + font.widthOfTextAtSize(c, 12), 0);
+  // Word justifies with a TJ adjustment after each space of a line.
+  const tj = (line, column) => {
+    const words = line.trimEnd().split(' ');
+    const gap = column ? ((column - natural(line.trimEnd())) / (words.length - 1) / 12) * 1000 : 0;
+    return `[${words.map((w, i) => `(${w}${i < words.length - 1 || line.endsWith(' ') ? ' ' : ''})`).join(` ${-gap} `)}] TJ`;
+  };
+  const lines = [
+    'Our team will review the revised schedule and ',
+    'prepare a clear summary for the next meeting of ',
+    'the board. ',
+  ];
+  const r = await read(
+    await fixture(
+      `BT /F 12 Tf 15 TL 40 400 Td ${tj(lines[0], 300)} T* ${tj(lines[1], 300)} T* ${tj(lines[2])} ET`,
+    ),
+  );
+  const [block] = groupTextParagraphs(r.groups);
+  expect(block.paragraph.align).toBe('justify');
+  const added = 'It meets on Monday.';
+  const segments = [
+    { text: lines[0] + '\n', part: 0 },
+    { text: lines[1] + '\n', part: 1 },
+    { text: `${lines[2]}\n${added}`, part: 2 },
+  ];
+  const text = segments.map((s) => s.text).join('');
+  await replaceTextGroup(r.doc, 0, block, text, {
+    segments,
+    reflow: true,
+    paragraph: {
+      width: block.paragraph.width,
+      leading: block.paragraph.leading,
+      softBreaks: [...text.matchAll(/\n/g)].map((m) => m.index),
+      align: 'justify',
+    },
+  });
+  const runs = visible(await read(await r.doc.save()));
+  expect(runs.map((run) => run.text)).toEqual([...lines, added]);
+  // The lines that already reached the edge keep their own commands; the old last line,
+  // now wrapped, is spread to the edge; the new last line keeps its natural spacing.
+  expect(runs[0].source).toBe(visible(r)[0].source);
+  expect(runs[1].source).toBe(visible(r)[1].source);
+  const end = (run) => run.transform[4] + run.advance - natural(' ');
+  expect(end(runs[2])).toBeCloseTo(340, 2);
+  expect(runs[3].advance).toBeCloseTo(natural(added), 3);
+});
+
+it('does not take two lines for justified when only kerning tightened the last one', async () => {
+  // Word's numbered lines: the first at its natural spacing, the second kerned a little tighter.
+  const r = await read(
+    await fixture(
+      'BT /F 12 Tf 18 TL 40 400 Td [(10 [Page 001] )] TJ T* [(11) 60 ( [001%] )] TJ ET',
+    ),
+  );
+  for (const block of groupTextParagraphs(r.groups)) expect(block.paragraph?.align).toBeUndefined();
+});
+
+it('joins a word that a renderer split at a tightly kerned pair', async () => {
+  const doc = await PDFDocument.create(),
+    font = await doc.embedFont(StandardFonts.Helvetica);
+  // Chrome starts a new text command where kerning pulls a letter back: "W" + "ords", "A" + "VOID".
+  for (const [head, tail, kern, joined] of [
+    ['W', 'ords', 0.09, true],
+    ['A', 'VOID', 0.135, true],
+    // Drawn back over the letter before it, as an overstruck mark is: a separate line.
+    ['A', 'VOID', 0.4, false],
+  ]) {
+    const x = 40 + font.widthOfTextAtSize(head, 18) - kern * 18;
+    const r = await read(
+      await fixture(
+        `BT /F 18 Tf 1 0 0 1 40 300 Tm (${head}) Tj 1 0 0 1 ${x} 300 Tm (${tail}) Tj ET`,
+      ),
+    );
+    expect(
+      r.groups.map((g) => g.text),
+      `${head}${tail} ${kern}`,
+    ).toEqual(joined ? [head + tail] : [head, tail]);
+  }
+});
+
+it('edits a line with a superscript and a subscript as one, keeping them raised and lowered', async () => {
+  const doc = await PDFDocument.create(),
+    font = await doc.embedFont(StandardFonts.Helvetica);
+  const w = (text, size) => [...text].reduce((sum, c) => sum + font.widthOfTextAtSize(c, size), 0);
+  // As browsers and word processors draw them: smaller text on its own raised or lowered baseline.
+  let x = 40;
+  const draw = (text, size, y) => {
+    const op = `/F ${size} Tf 1 0 0 1 ${x} ${y} Tm (${text}) Tj `;
+    x += w(text, size);
+    return op;
+  };
+  const source =
+    draw('The result was significant', 12, 400) +
+    draw('1', 8, 404.5) +
+    draw(' and water is H', 12, 400) +
+    draw('2', 8, 397) +
+    draw('O in every sample.', 12, 400);
+  const r = await read(
+    await fixture(`BT ${source} ET BT /F 12 Tf 1 0 0 1 40 300 Tm (Apart) Tj ET`),
+  );
+  expect(r.groups.map((g) => g.text)).toEqual([
+    'The result was significant1 and water is H2O in every sample.',
+    'Apart',
+  ]);
+  const [line] = r.groups;
+  const segments = line.segments.map((s, i) =>
+    i ? s : { ...s, text: 'This result was significant' },
+  );
+  await replaceTextGroup(r.doc, 0, line, segments.map((s) => s.text).join(''), { segments });
+  const runs = visible(await read(await r.doc.save()));
+  expect(runs.map((run) => run.text)).toEqual([
+    'This result was significant',
+    '1',
+    ' and water is H',
+    '2',
+    'O in every sample.',
+    'Apart',
+  ]);
+  expect(runs.map((run) => run.transform[5])).toEqual([
+    400,
+    expect.closeTo(404.5, 5),
+    400,
+    expect.closeTo(397, 5),
+    400,
+    300,
+  ]);
 });

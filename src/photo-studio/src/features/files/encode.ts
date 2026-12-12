@@ -90,7 +90,9 @@ export function outputSize(w: number, h: number, s: Pick<ExportSettings, 'sizeMo
     nw = s.width || w;
     nh = s.height || h;
   }
-  return [Math.max(1, Math.min(8192, Math.round(nw))), Math.max(1, Math.min(8192, Math.round(nh)))];
+  // Scaled sizes keep their proportions within the 8192-pixel limit.
+  const k = s.sizeMode === 'exact' ? 1 : Math.min(1, 8192 / nw, 8192 / nh);
+  return [Math.max(1, Math.min(8192, Math.round(nw * k))), Math.max(1, Math.min(8192, Math.round(nh * k)))];
 }
 /** Largest size that fits within w × h, keeping the aspect ratio (never enlarges unless asked). */
 export function fitSize(w: number, h: number, maxW: number, maxH: number, enlarge = false): [number, number] {
@@ -141,11 +143,28 @@ export function hasTransparency(data: Uint8ClampedArray | Uint16Array) {
   return false;
 }
 
-/** Resample, place, convert and matte the source for the given settings. */
-export function prepareExport(src: SourceImage, s: ExportSettings, ctx: ExportContext): SourceImage {
+/** Whether pixels in a profiled color space are converted to sRGB: always
+ * for formats that cannot carry the profile, whose samples would otherwise be
+ * read as sRGB and show the wrong colors. */
+export function convertsToSrgb(s: Pick<ExportSettings, 'format' | 'convertSrgb'>) {
+  return s.convertSrgb || !formatInfo[s.format].icc;
+}
+
+/** Resample, place, convert and matte the source for the given settings.
+ * The source's pixels are left alone (it may be cached) unless the caller
+ * hands it over (`owned`): then they are converted in place, not in a copy. */
+export function prepareExport(
+  src: SourceImage,
+  s: ExportSettings,
+  ctx: ExportContext,
+  owned = false,
+): SourceImage {
   const info = formatInfo[s.format];
   const [nw, nh] = outputSize(src.width, src.height, s);
-  let data = resampleRGBA(src.data, src.width, src.height, nw, nh, s.resample);
+  // Resampling to the same size copies; an owned source is used as it is.
+  const same = nw === src.width && nh === src.height;
+  let data =
+    owned && same ? src.data : resampleRGBA(src.data, src.width, src.height, nw, nh, s.resample);
   let img: SourceImage = { width: nw, height: nh, data };
   const cw = s.canvasWidth > 0 ? Math.min(8192, Math.round(s.canvasWidth)) : nw,
     ch = s.canvasHeight > 0 ? Math.min(8192, Math.round(s.canvasHeight)) : nh;
@@ -153,8 +172,8 @@ export function prepareExport(src: SourceImage, s: ExportSettings, ctx: ExportCo
   data = img.data;
   const deep = s.depth === 16 && info.deep && data instanceof Uint16Array;
   if (!deep && data instanceof Uint16Array) data = rgba16To8(data);
-  else if (deep && data === src.data) data = data.slice();
-  if (ctx.profile && s.convertSrgb) convertToSrgb(data, ctx.profile);
+  else if (deep && data === src.data && !owned) data = data.slice();
+  if (ctx.profile && convertsToSrgb(s)) convertToSrgb(data, ctx.profile);
   if (!info.alpha || !s.transparency) applyMatte(data, hexColor(s.matte));
   return { width: img.width, height: img.height, data };
 }
@@ -226,7 +245,7 @@ export async function encodeExport(
   browser: (img: SourceImage, mime: string, quality: number) => Promise<Uint8Array> = canvasEncode,
 ): Promise<Uint8Array> {
   const info = formatInfo[s.format];
-  const toSrgb = !ctx.profile || s.convertSrgb;
+  const toSrgb = !ctx.profile || convertsToSrgb(s);
   const icc = s.embedIcc && !toSrgb ? ctx.icc : undefined;
   const text = metadataText(s, ctx.info);
   const rgba8 = () => ({ width: img.width, height: img.height, data: img.data instanceof Uint16Array ? rgba16To8(img.data) : img.data });
@@ -294,6 +313,10 @@ export function encodeIcon(img: { width: number; height: number; data: Uint8Clam
   return encodeIco(entries);
 }
 
+/** What exports are named after: the File Info title, else the document's name. */
+export function exportBaseName(doc: { name: string; info?: { title?: string } }) {
+  return doc.info?.title?.trim() || doc.name;
+}
 export function exportFileName(base: string, format: ExportFormat) {
   return `${base.replace(/[\\/:*?"<>|]+/g, '_') || 'Untitled'}.${formatInfo[format].ext}`;
 }

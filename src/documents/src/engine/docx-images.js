@@ -23,7 +23,7 @@ import { readDrawingEffects } from './docx-drawing-effects.js';
 import { pictureResolution } from './picture-resolution.js';
 import { readPictureTile } from './picture-tiles.js';
 import { DGM, readDiagramDrawing } from './docx-diagram-drawing.js';
-import { partPathForUrl, relationshipPartPath, relativePartTarget } from './package-part-paths.js';
+import { contentTypeOverride, partPathForUrl, relationshipPartPath, relativePartTarget } from './package-part-paths.js';
 
 const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 export const WP = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing';
@@ -248,6 +248,13 @@ export function imageReader(parts, assets, readParagraph, readSchemeColor, readS
   const readDrawingStyle = drawingStyleReader(parts, readSchemeColor);
   const relPath = sourcePart.replace(/([^/]+)$/, '_rels/$1.rels');
   const rels = parts[relPath] ? parseXml(parts[relPath]) : null;
+  // The relationships by id, gathered once: looking through all of them for each picture took seconds in a document
+  // with thousands of pictures.
+  let relationsById = null;
+  const relationsWithId = id => {
+    if (!relationsById) { relationsById = new Map(); for (const n of rels?.getElementsByTagNameNS(REL, 'Relationship') || []) { const key = n.getAttribute('Id'); relationsById.set(key, [...(relationsById.get(key) || []), n]); } }
+    return relationsById.get(id) || [];
+  };
   const drawingAssetId = id => sourcePart === 'word/document.xml' ? `drawing:${id}` : `${sourcePart}:drawing:${id}`;
   const types = parseXml(parts['[Content_Types].xml']), usedIds = new Set();
   let nestedReader, nestedId = 0;
@@ -438,7 +445,7 @@ export function imageReader(parts, assets, readParagraph, readSchemeColor, readS
     }
     if (threeD || geom?.getAttribute('prst') === 'rect') { check(geom, A, ['avLst']); check(child(geom, A, 'avLst'), A, []); }
     const readAsset = (reference, vector = false) => {
-      const relId = reference.getAttributeNS(R, 'embed'), matches = [...(rels?.getElementsByTagNameNS(REL, 'Relationship') || [])].filter(n => n.getAttribute('Id') === relId);
+      const relId = reference.getAttributeNS(R, 'embed'), matches = relationsWithId(relId);
       if (!relId || matches.length !== 1) fail('missing or ambiguous image relationships');
       const rel = matches[0]; if (rel.getAttribute('Type') !== `${R}/image` || rel.hasAttribute('TargetMode') && rel.getAttribute('TargetMode') !== 'Internal') fail('external or non-image relationships');
       let url, path;
@@ -446,7 +453,7 @@ export function imageReader(parts, assets, readParagraph, readSchemeColor, readS
       if (url.origin !== 'https://docx.invalid' || url.search || url.hash || !parts[path]) fail('missing or external image parts');
       const bytes = parts[path],wmfViewport={width:width/9525,height:height/9525}; let info;
       try { info = vector ? svgInfo(bytes) : isEmf(bytes) ? emfInfo(bytes,{inspectText:opacity!==1}) : isWmf(bytes) ? wmfInfo(bytes,wmfViewport) : imageInfo(bytes); } catch (e) { fail(e.message); }
-      const override = [...types.getElementsByTagNameNS('*', 'Override')].find(n => n.getAttribute('PartName') === `/${path}`);
+      const override = contentTypeOverride(types.documentElement, path);
       const fallback = [...types.getElementsByTagNameNS('*', 'Default')].find(n => n.getAttribute('Extension')?.toLowerCase() === path.split('.').at(-1).toLowerCase());
       const declared = (override || fallback)?.getAttribute('ContentType');
       const extensionMime = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg' }[path.split('.').at(-1).toLowerCase()];

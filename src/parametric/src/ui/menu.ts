@@ -1,6 +1,6 @@
 // Popup menus (dropdowns, context menus, menubar) with full keyboard support.
 
-import { h, formatShortcut } from './dom';
+import { h, formatShortcut, ancestors, refocus, titleWhenClipped } from './dom';
 import { icon } from './icons';
 
 export interface MenuItem {
@@ -18,7 +18,7 @@ export interface MenuItem {
 }
 
 let open: { el: HTMLElement; close: () => void; parent?: HTMLElement | null } | null = null;
-const stack: { el: HTMLElement; close: () => void }[] = [];
+const stack: { el: HTMLElement; close: () => void; anchor?: HTMLElement | null }[] = [];
 
 export function closeMenus() {
   while (stack.length) stack.pop()!.close();
@@ -38,17 +38,32 @@ export interface MenuOptions {
   onNavigate?: (dir: -1 | 1) => void;
   level?: number;
   focusFirst?: boolean;
+  /** Focus starts on the last item (Up on a menubar's menu). */
+  focusLast?: boolean;
   label?: string;
 }
 
-/** Opens a menu at a viewport position (x, y = top-left preference). */
+/**
+ * Opens a menu at a viewport position (x, y = top-left preference). A menu
+ * button clicked again while its menu is open closes it instead (the closed
+ * menu is returned).
+ */
 export function openMenu(items: MenuItem[], x: number, y: number, opts: MenuOptions = {}): HTMLElement {
   const level = opts.level ?? 0;
+  const shown = stack[0];
+  if (level === 0 && opts.anchor && shown?.anchor === opts.anchor) { closeMenus(); return shown.el; }
   while (stack.length > level) stack.pop()!.close();
   const el = h('div', { class: 'menu', role: 'menu', 'aria-label': opts.label ?? 'Menu', tabindex: '-1' });
   const buttons: HTMLElement[] = [];
+  // Focus goes back where it came from, so a command run from the menu (and
+  // any dialog it opens) does not leave keyboard focus on the page body.
+  // A design tree row re-rendered while its context menu is open has a replacement.
+  const returnFocus = opts.anchor ?? (level === 0 ? document.activeElement as HTMLElement | null : null);
+  const returnParents = ancestors(returnFocus);
   const closeThis = () => {
+    const hadFocus = el.contains(document.activeElement);
     el.remove();
+    if (hadFocus) refocus(returnFocus, returnParents, true);
     opts.anchor?.setAttribute('aria-expanded', 'false');
     document.removeEventListener('pointerdown', outside, true);
     opts.onClose?.();
@@ -63,13 +78,16 @@ export function openMenu(items: MenuItem[], x: number, y: number, opts: MenuOpti
     if (it.separator) { el.append(h('div', { class: 'sep', role: 'separator' })); continue; }
     if (it.group) { el.append(h('div', { class: 'group-label', role: 'presentation' }, it.group)); continue; }
     const role = it.checked !== undefined ? (it.radio ? 'menuitemradio' : 'menuitemcheckbox') : 'menuitem';
+    // A long label (a recent part's name) is clipped: its tooltip has all of it.
+    const lbl = h('span', { class: 'lbl' }, it.label ?? '');
+    titleWhenClipped(lbl);
     const b = h('button', {
       role,
       tabindex: '-1',
       'aria-disabled': it.disabled ? 'true' : null,
       'aria-checked': it.checked !== undefined ? String(!!it.checked) : null,
       'aria-haspopup': it.submenu ? 'menu' : null,
-    }, h('span', { class: 'ic' }, it.checked ? icon('check', 16) : it.icon ? icon(it.icon, 16) : null), h('span', { class: 'lbl' }, it.label ?? ''),
+    }, h('span', { class: 'ic' }, it.checked ? icon('check', 16) : it.icon ? icon(it.icon, 16) : null), lbl,
     it.shortcut ? h('span', { class: 'kbd' }, formatShortcut(it.shortcut)) : null,
     it.submenu ? h('span', { class: 'sub-caret' }, icon('chevronRight', 14)) : null);
     const openSub = () => {
@@ -84,7 +102,11 @@ export function openMenu(items: MenuItem[], x: number, y: number, opts: MenuOpti
       closeMenus();
       it.run?.();
     });
-    b.addEventListener('pointerenter', () => {
+    b.addEventListener('pointerenter', (e) => {
+      // A tap fires pointerenter before its click: opening the submenu then
+      // would put it under the finger (over its parent on a phone), and the
+      // click would run the submenu's first item. Touch opens on the click.
+      if (e.pointerType === 'touch') return;
       b.focus({ preventScroll: true });
       if (it.submenu) openSub();
       else while (stack.length > level + 1) stack.pop()!.close();
@@ -97,19 +119,21 @@ export function openMenu(items: MenuItem[], x: number, y: number, opts: MenuOpti
   }
   el.addEventListener('keydown', (e) => {
     const i = buttons.indexOf(document.activeElement as HTMLElement);
+    // Disabled items stay visible but keyboard focus skips them everywhere.
+    const enabled = (b: HTMLElement) => b.getAttribute('aria-disabled') !== 'true';
     const move = (d: number) => {
       if (!buttons.length) return;
       let j = i;
       for (let k = 0; k < buttons.length; k++) {
         j = (j + d + buttons.length) % buttons.length;
-        if (buttons[j].getAttribute('aria-disabled') !== 'true') break;
+        if (enabled(buttons[j])) break;
       }
       buttons[j].focus();
     };
     if (e.key === 'ArrowDown') { e.preventDefault(); move(1); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
-    else if (e.key === 'Home') { e.preventDefault(); buttons[0]?.focus(); }
-    else if (e.key === 'End') { e.preventDefault(); buttons[buttons.length - 1]?.focus(); }
+    else if (e.key === 'Home') { e.preventDefault(); buttons.find(enabled)?.focus(); }
+    else if (e.key === 'End') { e.preventDefault(); buttons.findLast(enabled)?.focus(); }
     else if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -129,7 +153,7 @@ export function openMenu(items: MenuItem[], x: number, y: number, opts: MenuOpti
       const start = i + 1;
       for (let n = 0; n < buttons.length; n++) {
         const b = buttons[(start + n) % buttons.length];
-        if ((b.textContent || '').trim().toLowerCase().startsWith(k)) { b.focus(); break; }
+        if (enabled(b) && (b.textContent || '').trim().toLowerCase().startsWith(k)) { b.focus(); break; }
       }
     }
   });
@@ -138,15 +162,23 @@ export function openMenu(items: MenuItem[], x: number, y: number, opts: MenuOpti
   const r = el.getBoundingClientRect();
   const vw = window.innerWidth, vh = window.innerHeight;
   let left = x, top = y;
-  if (left + r.width > vw - 8) left = Math.max(8, level > 0 ? x - r.width - 200 : vw - r.width - 8);
-  if (top + r.height > vh - 8) top = Math.max(8, vh - r.height - 8);
+  // A submenu that does not fit on the right opens to the left of its parent menu.
+  const parentLeft = level > 0 ? opts.anchor?.closest('.menu')?.getBoundingClientRect().left : undefined;
+  if (left + r.width > vw - 8) left = Math.max(8, parentLeft !== undefined ? parentLeft - r.width + 2 : vw - r.width - 8);
+  if (top + r.height > vh - 8) {
+    // No room below its button (the status bar's): it opens above it rather than over it.
+    const a = level === 0 ? opts.anchor?.getBoundingClientRect() : undefined;
+    top = a && a.top - r.height - 2 >= 8 ? a.top - r.height - 2 : Math.max(8, vh - r.height - 8);
+  }
   el.style.left = `${left}px`;
   el.style.top = `${top}px`;
   opts.anchor?.setAttribute('aria-expanded', 'true');
-  stack.push({ el, close: closeThis });
+  stack.push({ el, close: closeThis, anchor: opts.anchor });
   open = { el, close: closeThis, parent: opts.anchor };
   setTimeout(() => document.addEventListener('pointerdown', outside, true), 0);
-  if (opts.focusFirst !== false) (buttons.find((b) => b.getAttribute('aria-disabled') !== 'true') ?? el).focus({ preventScroll: true });
+  const usable = (b: HTMLElement) => b.getAttribute('aria-disabled') !== 'true';
+  if (opts.focusLast) (buttons.findLast(usable) ?? el).focus({ preventScroll: true });
+  else if (opts.focusFirst !== false) (buttons.find(usable) ?? el).focus({ preventScroll: true });
   else el.focus({ preventScroll: true });
   return el;
 }

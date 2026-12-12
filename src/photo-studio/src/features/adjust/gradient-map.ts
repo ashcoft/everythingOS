@@ -143,6 +143,8 @@ export function gradientMapEditor(body: HTMLElement, host: AdjustHost<'gradient-
       ev.stopPropagation();
       selected = i;
       (del as HTMLButtonElement).click();
+      // The stops were redrawn: keep the keyboard on the one now selected.
+      lane.querySelector<HTMLElement>(`[data-i="${selected}"]`)?.focus();
       return;
     }
     if (!d) return;
@@ -162,16 +164,16 @@ export function gradientMapEditor(body: HTMLElement, host: AdjustHost<'gradient-
   });
   colorIn.addEventListener('change', () => host.change(true));
   locIn.addEventListener('change', () => {
-    const v = Number(locIn.value);
-    if (!Number.isFinite(v)) return;
+    const v = locIn.value.trim() === '' ? NaN : Number(locIn.value);
+    if (!Number.isFinite(v)) return draw();
     g.stops[selected].location = clamp01(v / 100);
     resort();
     draw();
     host.change(true);
   });
   midIn.addEventListener('change', () => {
-    const v = Number(midIn.value);
-    if (!Number.isFinite(v)) return;
+    const v = midIn.value.trim() === '' ? NaN : Number(midIn.value);
+    if (!Number.isFinite(v)) return draw();
     g.stops[selected].midpoint = Math.min(0.99, Math.max(0.01, v / 100));
     draw();
     host.change(true);

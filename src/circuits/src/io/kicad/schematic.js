@@ -12,7 +12,7 @@
 // graphics and pins; the board footprint is attached to the lowest unit.
 
 import { parseSexpr, find, findAll, val, hasFlag, points, property } from './sexpr.js';
-import { nm, norm360, slug, arcFrom3, fontSize, strokeWidth } from './common.js';
+import { nm, norm360, slug, arcFrom3, fontSize, strokeWidth, textAlign } from './common.js';
 import { uid } from '../../core/emitter.js';
 import { sheetExtents, defaultSheet } from '../../model/project.js';
 import { textWidth } from '../../render/font.js';
@@ -68,7 +68,7 @@ function libGraphic(item, warnings) {
       if (!at) return null;
       let ang = Number(at[3]) || 0;
       if (Math.abs(ang) > 360) ang /= 10;
-      return { t: 'text', x: nm(at[1]), y: nm(at[2]), text: String(item[1] ?? ''), size: nm(fontSize(item)), rot: rot90(ang), align: { h: 'center', v: 'middle' } };
+      return { t: 'text', x: nm(at[1]), y: nm(at[2]), text: String(item[1] ?? ''), size: nm(fontSize(item)), rot: rot90(ang), align: textAlign(item) };
     }
     case 'bezier': {
       warnings.add('Bezier curves in symbols were imported as straight segments.');
@@ -206,7 +206,7 @@ function propHidden(p) {
 export function importSchematics(files, warnings) {
   const parsed = [];
   for (const f of files) {
-    try { parsed.push({ ...f, root: parseSexpr(f.text) }); } catch (err) { warnings.add(`${f.name}: ${err.message}`); }
+    try { parsed.push({ ...f, root: f.root || parseSexpr(f.text) }); } catch (err) { warnings.add(`${f.name}: ${err.message}`); }
   }
   // Root sheet first: the one no other sheet refers to.
   const referenced = new Set();
@@ -250,7 +250,8 @@ export function importSchematics(files, warnings) {
       switch (item[0]) {
         case 'symbol': {
           const libId = String(val(item, 'lib_id', 1, ''));
-          const lib = libs.get(libId);
+          // A symbol that differs from its library is kept under its own name.
+          const lib = libs.get(String(val(item, 'lib_name', 1, ''))) || libs.get(libId);
           if (!lib) { warnings.add(`Symbol ${libId} is missing from the file's symbol library and was skipped.`); break; }
           const tr = instanceTransform(item, H);
           const refProp = property(item, 'Reference'), valProp = property(item, 'Value');

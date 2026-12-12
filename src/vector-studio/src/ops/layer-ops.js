@@ -51,12 +51,22 @@ export function nextLayerName(doc) {
 }
 
 function layerColor(doc) {
+  return layerColorPicker(doc)();
+}
+
+/** Colors for new layers, one per call: colors no layer uses yet first (one look at the document for any number of layers). */
+function layerColorPicker(doc) {
   const used = new Set();
   doc.walk((n) => {
     if (n.type === 'layer') used.add(n.color);
     return n.type === 'layer';
   });
-  return LAYER_COLORS.find((c) => !used.has(c)) || LAYER_COLORS[used.size % LAYER_COLORS.length];
+  return () => {
+    const color =
+      LAYER_COLORS.find((c) => !used.has(c)) || LAYER_COLORS[used.size % LAYER_COLORS.length];
+    used.add(color);
+    return color;
+  };
 }
 
 /** Insert a new (sub)layer under `parentId` at `index`. Returns the layer node. */
@@ -66,18 +76,68 @@ export function insertLayer(doc, parentId, index = Infinity, props = {}) {
   return doc.insert(layer, parentId, index);
 }
 
-/** Copies of nodes, each placed right above its original. Returns the copies' ids. */
+/**
+ * New Layer: a layer right above `layerId` (the active layer) at its level,
+ * so a sublayer gets a sibling sublayer; on top when there is none.
+ */
+export function addLayerAbove(doc, layerId, name) {
+  const active = doc.layerOf(layerId);
+  if (active && active.parent !== 'root' && doc.get(active.parent)) {
+    const parent = doc.get(active.parent);
+    return insertLayer(
+      doc,
+      parent.id,
+      parent.children.indexOf(active.id) + 1,
+      name ? { name } : {},
+    );
+  }
+  const idx = doc.root.children.indexOf(active?.id);
+  return doc.addLayer(name || nextLayerName(doc), idx < 0 ? Infinity : idx + 1);
+}
+
+/** Selected roots only: a selected ancestor already carries its descendants. */
+function selectedRoots(doc, ids) {
+  const selected = new Set(ids.filter((id) => doc.has(id)));
+  return doc.sortByPaintOrder([...selected].filter((id) => !doc.ancestors(id).some((n) => selected.has(n.id))));
+}
+
+/** Prepare feature data before duplication; return a callback receiving the original -> copy id map. */
+export const duplicateHooks = [];
+
+/** Copies of nodes, each placed right above its original. Returns the copies' ids (back to front). */
 export function duplicateNodes(doc, ids) {
   const out = [];
-  for (const id of doc.sortByPaintOrder(ids)) {
+  const roots = selectedRoots(doc, ids);
+  const placed = duplicateHooks.map((prepare) => prepare(doc, roots)).filter(Boolean);
+  const copiedIds = new Map();
+  const byParent = new Map(); // parent id -> Map(original id -> copy id)
+  for (const id of roots) {
     const n = doc.get(id);
-    const parent = n && doc.get(n.parent);
-    if (!parent) continue;
-    const { node, descendants } = doc.cloneSubtree(id);
+    // (has, not get: reading the parent between inserts would make each insert copy its list.)
+    const pid = n?.parent;
+    if (!pid || !doc.has(pid)) continue;
+    const idMap = placed.length ? new Map() : undefined;
+    const { node, descendants } = doc.cloneSubtree(id, idMap);
+    if (idMap) for (const [from, to] of idMap) copiedIds.set(from, to);
     if (n.type === 'layer') node.name = `${n.name || 'Layer'} copy`;
-    doc.insert(node, parent.id, parent.children.indexOf(id) + 1, descendants);
+    doc.insert(node, pid, Infinity, descendants);
+    if (!byParent.has(pid)) byParent.set(pid, new Map());
+    byParent.get(pid).set(id, node.id);
     out.push(node.id);
   }
+  // Each copy moves right above its original in one pass per parent
+  // (inserting each at its index would be quadratic for thousands of copies).
+  for (const [pid, copies] of byParent) {
+    const added = new Set(copies.values());
+    const next = [];
+    for (const c of doc.get(pid).children) {
+      if (added.has(c)) continue;
+      next.push(c);
+      if (copies.has(c)) next.push(copies.get(c));
+    }
+    doc.update(pid, { children: next });
+  }
+  for (const after of placed) after(copiedIds);
   return out;
 }
 
@@ -87,7 +147,7 @@ export function deleteLayers(doc, ids) {
   for (const id of ids) {
     const layer = doc.get(id);
     if (!layer || layer.type !== 'layer') continue;
-    if (layer.parent === 'root' && doc.layers().length <= 1) break;
+    if (layer.parent === 'root' && doc.layers().length <= 1) continue;
     doc.remove(id);
     n++;
   }
@@ -119,7 +179,11 @@ export function flattenLayers(doc, targetId) {
   const target = doc.layerOf(targetId);
   let top = target;
   while (top && top.parent !== 'root') top = doc.get(top.parent);
+  // Templates keep their artwork and settings even when the active layer is one.
+  if (top?.template) top = doc.layers().find((l) => !l.template);
   if (!top) return false;
+  // The destination survives, but its hidden artwork follows the same discard rule.
+  if (top.hidden && !top.template) for (const id of top.children) doc.remove(id);
   const others = doc.layers().filter((l) => l.id !== top.id && !l.template);
   const items = [];
   for (const l of [top, ...others]) if (!l.hidden) for (const c of l.children) items.push(c);
@@ -139,7 +203,9 @@ export function flattenDiscards(doc) {
  * created where the frontmost of them was. Returns the new layer id.
  */
 export function collectInNewLayer(doc, ids) {
-  const sorted = doc.sortByPaintOrder(ids.filter((id) => doc.get(id)));
+  // Moving a selected parent already carries its selected descendants.
+  // Choose the insertion point from these roots too, so it cannot be inside one.
+  const sorted = selectedRoots(doc, ids);
   if (!sorted.length) return null;
   const front = doc.get(sorted.at(-1));
   let parent = doc.get(front.parent);
@@ -183,10 +249,14 @@ export function releaseToLayers(doc, containerId, mode = 'sequence') {
     index = 0;
   }
   const made = [];
+  const color = layerColorPicker(doc);
   kids.forEach((kid, i) => {
     const node = doc.get(kid);
     if (!node || node.type === 'layer') return;
-    const layer = insertLayer(doc, parentId, index + made.length, { name: `${defaultLabel(c)} ${made.length + 1}` });
+    const layer = insertLayer(doc, parentId, index + made.length, {
+      name: `${defaultLabel(c)} ${made.length + 1}`,
+      color: color(),
+    });
     if (mode === 'build') {
       for (let j = 0; j < i; j++) {
         const below = doc.get(kids[j]);
@@ -259,13 +329,27 @@ export function othersAllSet(doc, keepIds, key) {
   return others.length > 0 && others.every((l) => l[key]);
 }
 
-/** Template on or off for layers: a template is locked, does not print and dims its images. */
+/**
+ * Template on or off for layers: a template is locked, does not print and dims its images. Turning
+ * it off brings back the lock and print settings the layer had before (kept in `templatePrev`).
+ */
 export function setTemplate(doc, ids, on) {
   for (const id of ids) {
     const l = doc.get(id);
-    if (l?.type !== 'layer') continue;
-    doc.update(id, on ? { template: true, locked: true, print: false } : { template: false, locked: false, print: true });
+    if (l?.type !== 'layer' || Boolean(l.template) === on) continue;
+    if (on) {
+      doc.update(id, { template: true, locked: true, print: false, templatePrev: templatePrevOf(l) });
+    } else {
+      const prev = l.templatePrev || {};
+      const back = { locked: Boolean(prev.locked), print: prev.print ?? true };
+      doc.update(id, { template: false, ...back, templatePrev: undefined });
+    }
   }
+}
+
+/** The settings a layer about to become a template gets back when it stops being one. */
+export function templatePrevOf(layer) {
+  return { locked: Boolean(layer.locked), print: layer.print ?? true };
 }
 
 /** The layer each top-level id lives in, by name (for Paste Remembers Layers). */

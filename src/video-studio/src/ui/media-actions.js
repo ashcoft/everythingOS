@@ -7,8 +7,10 @@ import { h, announce } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 import * as T from '../model/timeline.js';
 import { allClipsDeep } from '../model/compound.js';
+import { preserveMotionClock } from '../model/inherited-motion.js';
 import { storedTimelineTracks } from '../model/timelines.js';
 import { openDialog, confirmDialog, toast } from './dialog.js';
+import { ACCEPT_FOR } from '../media/media-types.js';
 
 /** Assets no clip refers to (directly, or through a reversed copy in use). */
 export function unusedAssets(project) {
@@ -42,7 +44,10 @@ function soundClips(project, assetId) {
  */
 export function swapAsset(project, oldId, asset) {
   const old = project.assets[oldId];
-  project.assets[asset.id] = { ...asset, ...(old?.folder ? { folder: old.folder } : {}) };
+  // The same file chosen again (relinking a missing one): a reversed copy and its original stay paired.
+  const same = Boolean(old?.hash && asset.hash === old.hash && oldId !== asset.id);
+  project.assets[asset.id] = { ...asset, ...(old?.folder ? { folder: old.folder } : {}), ...(same && old.reversedOf ? { reversedOf: old.reversedOf } : {}) };
+  if (same) for (const a of Object.values(project.assets)) if (a.reversedOf === oldId) a.reversedOf = asset.id;
   const toImage = asset.kind === 'image' && old?.kind !== 'image';
   if (toImage && oldId !== asset.id) {
     const sound = new Set(soundClips(project, oldId).map((c) => c.id));
@@ -63,10 +68,12 @@ export function swapAsset(project, oldId, asset) {
       c.assetId = asset.id;
       if (c.name === old?.name) c.name = asset.name;
       if (toImage && c.type === 'video') {
-        c.type = 'image';
-        c.in = 0;
-        c.freeze = false;
-        c.reversed = false;
+        preserveMotionClock(c, () => {
+          c.type = 'image';
+          c.in = 0;
+          c.freeze = false;
+          c.reversed = false;
+        });
       }
       n++;
     }
@@ -91,7 +98,6 @@ function pickFile(accept) {
   });
 }
 
-const ACCEPT = { video: 'video/*,.mkv,.mov,.m4v,.webm', audio: 'audio/*,.mp3,.wav,.m4a,.flac,.ogg,.opus', image: 'image/*' };
 
 export function createMediaActions(ctx) {
   const { store } = ctx;
@@ -101,9 +107,43 @@ export function createMediaActions(ctx) {
     if (!media?.missing) return;
     const next = new Set(list.map((x) => x.hash));
     if (next.size === media.missing.size && [...next].every((x) => media.missing.has(x))) return;
+    const found = [...media.missing].filter((hash) => !next.has(hash));
     media.missing = next;
     media.emit?.('missing');
+    // A file that is back gets its thumbnails, poster and waveform read again.
+    for (const hash of found) media.forget?.(hash);
   };
+  /** Read and apply a replacement, including any audio-removal confirmation. */
+  async function replaceAssetFileNow(assetId) {
+    const old = store.project.assets[assetId];
+    if (!old) return null;
+    const file = await pickFile(ACCEPT_FOR[old.kind] || '');
+    if (!file) return null;
+    let asset;
+    try {
+      asset = await ctx.library.importFile(file);
+    } catch (err) {
+      toast(importErrorText(file, err), { kind: 'error' });
+      return null;
+    }
+    if (asset.kind !== old.kind && !(old.kind === 'video' && asset.kind === 'image')) {
+      toast(`${file.name} is ${asset.kind === 'audio' ? 'an audio file' : asset.kind === 'image' ? 'a photo' : 'a video'}, not ${old.kind === 'audio' ? 'audio' : old.kind === 'image' ? 'a photo' : 'a video'}.`, { kind: 'error' });
+      return null;
+    }
+    // A photo can't play the video's sound: its audio clips go, after asking.
+    const sound = asset.kind === 'image' && old.kind === 'video' ? soundClips(store.projectForSave?.() || store.project, assetId).length : 0;
+    if (sound && !(await confirmDialog({ title: 'Replace with a photo?', message: `${sound} audio clip${sound === 1 ? '' : 's'} playing the sound of ${old.name} will be removed, since a photo has no sound.`, confirm: 'Replace', danger: true }))) return null;
+    // Clips outside the compound clip being edited use it too: switch them all.
+    if (a.usedOutsideCompound([assetId]).length) while (store.nest.length) store.closeCompound();
+    let n = 0;
+    store.update('Replace media file', (p) => {
+      n = swapAsset(p, assetId, asset);
+    });
+    if (asset.duration && old.duration && asset.duration < old.duration) toast('The new file is shorter, so some clips may now run past its end.', { kind: 'info' });
+    announce(`${n} clip${n === 1 ? '' : 's'} now use ${asset.name}`);
+    return asset;
+  }
+
   const a = {
     async removeUnusedMedia() {
       // Inside a compound clip, media used anywhere in the project counts.
@@ -139,9 +179,14 @@ export function createMediaActions(ctx) {
 
     /** Select every clip using an asset and jump to the first. */
     revealAsset(assetId) {
-      const clips = T.allClips(store.project).filter((c) => c.assetId === assetId).sort((x, y) => x.start - y.start);
+      const top = T.allClips(store.project);
+      let clips = top.filter((c) => c.assetId === assetId || c.transitionSlices?.some(s => s.partner.assetId === assetId));
+      // Only inside compound clips: those are what shows on the timeline.
+      if (!clips.length) clips = top.filter((c) => c.type === 'compound' && allClipsDeep({ tracks: c.sequence.tracks }).some((x) => x.assetId === assetId));
+      clips.sort((x, y) => x.start - y.start);
       if (!clips.length) {
-        toast('This item is not on the timeline.', { kind: 'info' });
+        const other = (store.project.timelines || []).find((t) => t.id !== store.project.timelineId && Array.isArray(t.tracks) && allClipsDeep({ tracks: t.tracks }).some((x) => x.assetId === assetId));
+        toast(other ? `This item is only used on the timeline ${other.name}.` : 'This item is not on the timeline.', { kind: 'info' });
         return;
       }
       store.select(clips.map((c) => c.id));
@@ -149,35 +194,13 @@ export function createMediaActions(ctx) {
       announce(`${clips.length} clip${clips.length === 1 ? '' : 's'} selected`);
     },
 
-    /** Choose a new file for an asset; every clip using it switches over. */
-    async replaceAssetFile(assetId) {
-      const old = store.project.assets[assetId];
-      if (!old) return null;
-      const file = await pickFile(ACCEPT[old.kind] || '');
-      if (!file) return null;
-      let asset;
-      try {
-        asset = await ctx.library.importFile(file);
-      } catch (err) {
-        toast(importErrorText(file, err), { kind: 'error' });
-        return null;
-      }
-      if (asset.kind !== old.kind && !(old.kind === 'video' && asset.kind === 'image')) {
-        toast(`${file.name} is ${asset.kind === 'audio' ? 'an audio file' : asset.kind === 'image' ? 'a photo' : 'a video'}, not ${old.kind === 'audio' ? 'audio' : old.kind === 'image' ? 'a photo' : 'a video'}.`, { kind: 'error' });
-        return null;
-      }
-      // A photo can't play the video's sound: its audio clips go, after asking.
-      const sound = asset.kind === 'image' && old.kind === 'video' ? soundClips(store.projectForSave?.() || store.project, assetId).length : 0;
-      if (sound && !(await confirmDialog({ title: 'Replace with a photo?', message: `${sound} audio clip${sound === 1 ? '' : 's'} playing the sound of ${old.name} will be removed, since a photo has no sound.`, confirm: 'Replace', danger: true }))) return null;
-      // Clips outside the compound clip being edited use it too: switch them all.
-      if (a.usedOutsideCompound([assetId]).length) while (store.nest.length) store.closeCompound();
-      let n = 0;
-      store.update('Replace media file', (p) => {
-        n = swapAsset(p, assetId, asset);
-      });
-      if (asset.duration && old.duration && asset.duration < old.duration) toast('The new file is shorter, so some clips may now run past its end.', { kind: 'info' });
-      announce(`${n} clip${n === 1 ? '' : 's'} now use ${asset.name}`);
-      return asset;
+    /** Replacements are pending imports too: leaving must wait before saving. */
+    replaceAssetFile(assetId) {
+      const job = replaceAssetFileNow(assetId);
+      const imports = (ctx.imports ||= new Set());
+      imports.add(job);
+      job.finally(() => imports.delete(job)).catch(() => {});
+      return job;
     },
 
     /**

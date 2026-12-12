@@ -43,6 +43,11 @@ async function boot() {
   const root = document.getElementById('app');
   const puter = await waitForPuter();
   const env = puter?.env || 'web';
+  // In a browser tab the Puter desktop opened, the session is handed over a moment after load:
+  // wait for it (briefly), so the app starts signed in and the file it was opened with can be read.
+  if (typeof puter?.openerLaunch_?.then === 'function') {
+    await Promise.race([Promise.resolve(puter.openerLaunch_).catch(() => {}), new Promise((r) => setTimeout(r, 4000))]);
+  }
   let user = null;
   let picture = null;
   if (puter && (env === 'app' || puter.auth.isSignedIn())) ({ user, picture } = await profile(puter));
@@ -70,6 +75,13 @@ async function boot() {
             app.setUser(null, null);
           }
         : null,
+    // puter.js's <puter-user-menu> signed in or out by itself (ui/user-menu.js).
+    onSessionChange: puter
+      ? async () => {
+          const p = puter.auth.isSignedIn() ? await profile(puter) : { user: null, picture: null };
+          app.setUser(p.user, p.picture);
+        }
+      : null,
   });
   app.puter = puter;
   installFeatures(app);

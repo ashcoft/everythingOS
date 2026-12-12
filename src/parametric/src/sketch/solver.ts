@@ -13,7 +13,7 @@
 import type { Id, SkConstraint, SkDimension, SkEntity, SkRelation } from '../model/types';
 import { isDimension } from '../model/types';
 import { type Vec2, wrapAngle } from '../math/vec';
-import { ORIGIN_ID } from './geom';
+import { ORIGIN_ID, bezierPoint, splineBeziers } from './geom';
 
 export type SketchStatus = 'under' | 'full' | 'over';
 
@@ -49,6 +49,8 @@ interface Eq {
 }
 
 const TOL = 1e-9;
+/** A residual above this means a constraint is not met (reported as conflicting). */
+const CONFLICT_TOL = 1e-6;
 
 type PtAcc = (x: Float64Array) => Vec2;
 type RAcc = (x: Float64Array) => number;
@@ -63,6 +65,8 @@ export class SketchSystem {
   private nVars = 0;
   /** Variables owned by each entity (for definition status). */
   private entityVars = new Map<Id, number[]>();
+  /** Driving dimensions whose value is not a finite number (an expression that does not evaluate). */
+  private unresolved = new Set<Id>();
 
   constructor(private entities: SkEntity[], private constraints: SkConstraint[], private opts: SolveOptions) {
     // Origin point is two fixed variables at zero.
@@ -85,6 +89,8 @@ export class SketchSystem {
       } else if (e.t === 'circle') this.x[this.radiusVar.get(e.id)!] = e.r;
     }
     for (const e of entities) this.entityVars.set(e.id, this.varsOfEntity(e));
+    // Geometry projected from the model is where the model puts it.
+    for (const e of entities) if (e.ext) for (const v of this.entityVars.get(e.id)!) this.fixed[v] = 1;
     this.buildEquations();
   }
 
@@ -148,8 +154,9 @@ export class SketchSystem {
 
   private buildEquations() {
     // Internal: arc end points stay on the arc's circle.
+    const mirrored = this.mirroredArcs();
     for (const e of this.entities) {
-      if (e.t !== 'arc') continue;
+      if (e.t !== 'arc' || mirrored.has(e.id)) continue;
       const c = this.P(e.c), a = this.P(e.a), b = this.P(e.b);
       if (!c || !a || !b) continue;
       this.add([...c.v, ...a.v, ...b.v], (x) => {
@@ -164,6 +171,57 @@ export class SketchSystem {
     }
   }
 
+  /**
+   * Arcs whose centre and end points are mirror images (symmetric relations
+   * about one line, as Mirror Entities makes them) of an earlier arc's. Their
+   * end points stay on their circle because the source arc's do, so that
+   * equation would only make every mirrored arc redundant (over defined).
+   */
+  private mirroredArcs(): Set<Id> {
+    const out = new Set<Id>();
+    const partners = new Map<string, Set<Id>>();
+    const key = (axis: Id, p: Id) => `${axis}\n${p}`;
+    const pair = (axis: Id, p: Id, q: Id) => {
+      const k = key(axis, p);
+      const set = partners.get(k);
+      if (set) set.add(q); else partners.set(k, new Set([q]));
+    };
+    const axes = new Set<Id>();
+    const onAxis = new Set<string>();
+    for (const c of this.constraints) {
+      if (isDimension(c) || c.refs.length < 2) continue;
+      if (c.type === 'symmetric' && c.refs.length === 3) {
+        const [p, q, axis] = c.refs;
+        if (!this.isPointLike(p) || !this.isPointLike(q) || !this.line(axis)) continue;
+        pair(axis, p, q);
+        pair(axis, q, p);
+        axes.add(axis);
+      } else if (c.type === 'coincident' && c.refs.length === 2) {
+        onAxis.add(key(c.refs[1], c.refs[0]));
+        onAxis.add(key(c.refs[0], c.refs[1]));
+      }
+    }
+    if (!axes.size) return out;
+    // A point held on the axis is its own mirror image.
+    const mirrors = (axis: Id, p: Id, q: Id) => {
+      if (partners.get(key(axis, p))?.has(q)) return true;
+      if (p !== q) return false;
+      const l = this.entity.get(axis) as Extract<SkEntity, { t: 'line' }>;
+      return p === l.a || p === l.b || onAxis.has(key(axis, p));
+    };
+    const arcs = this.entities.filter((e): e is Extract<SkEntity, { t: 'arc' }> => e.t === 'arc');
+    for (let j = 1; j < arcs.length; j++) {
+      const f = arcs[j];
+      search: for (const axis of axes) {
+        for (let i = 0; i < j; i++) {
+          const e = arcs[i];
+          if (mirrors(axis, e.c, f.c) && mirrors(axis, e.a, f.b) && mirrors(axis, e.b, f.a)) { out.add(f.id); break search; }
+        }
+      }
+    }
+    return out;
+  }
+
   private pointOnCurve(pid: Id, cid: Id, owner: Id) {
     const p = this.P(pid);
     if (!p) return;
@@ -174,6 +232,12 @@ export class SketchSystem {
     } else if (k === 'circle' || k === 'arc') {
       const c = this.circ(cid)!;
       this.add([...p.v, ...c.v], (x) => { const pp = p.get(x), cc = c.c(x); return Math.hypot(pp[0] - cc[0], pp[1] - cc[1]) - c.r(x); }, owner);
+    } else if (k === 'spline') {
+      const e = this.entity.get(cid) as Extract<SkEntity, { t: 'spline' }>;
+      const ps = e.pts.map((id) => this.P(id));
+      if (ps.length < 2 || ps.some((q) => !q)) return;
+      const pa = ps as { v: number[]; get: PtAcc }[];
+      this.add([...p.v, ...pa.flatMap((q) => q.v)], (x) => splineSignedDist(p.get(x), pa.map((q) => q.get(x))), owner);
     }
   }
 
@@ -315,7 +379,21 @@ export class SketchSystem {
         const pairs: [Id, Id][] = [];
         const ea = this.entity.get(r0), eb = this.entity.get(r1);
         if (this.isPointLike(r0) && this.isPointLike(r1)) pairs.push([r0, r1]);
-        else if (ea?.t === 'line' && eb?.t === 'line') pairs.push([ea.a, eb.a], [ea.b, eb.b]);
+        else if (ea?.t === 'line' && eb?.t === 'line') {
+          // Each end pairs with the end nearer its mirror image: two lines
+          // drawn in the same direction pair crosswise, and pairing them
+          // start-to-start would fold both lines onto the axis.
+          const at = (id: Id) => this.P(id)?.get(this.x) ?? [NaN, NaN] as Vec2;
+          const la = l.a(this.x), lb = l.b(this.x);
+          // The two residuals of a symmetric point pair, as below.
+          const miss = (p: Id, q: Id) => {
+            const a = at(p), b = at(q), d = dir(la, lb);
+            return Math.abs(signedDist([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], la, lb))
+              + Math.abs((b[0] - a[0]) * d[0] + (b[1] - a[1]) * d[1]) / (len(la, lb) || 1e-12);
+          };
+          if (miss(ea.a, eb.b) + miss(ea.b, eb.a) < miss(ea.a, eb.a) + miss(ea.b, eb.b)) pairs.push([ea.a, eb.b], [ea.b, eb.a]);
+          else pairs.push([ea.a, eb.a], [ea.b, eb.b]);
+        }
         else if ((ea?.t === 'circle' || ea?.t === 'arc') && (eb?.t === 'circle' || eb?.t === 'arc')) {
           pairs.push([ea.c, eb.c]);
           const ca = this.circ(r0)!, cb = this.circ(r1)!;
@@ -348,7 +426,13 @@ export class SketchSystem {
   }
 
   private buildDimension(d: SkDimension) {
-    const val = () => this.opts.value(d);
+    // Evaluated once per solve: an expression's value cannot change while
+    // solving, and re-evaluating it (and the variables it uses) in every
+    // residual and Jacobian column made each drag frame pay for it thousands
+    // of times. A value that cannot be resolved holds nothing and is reported.
+    const value = this.opts.value(d);
+    if (!Number.isFinite(value)) { this.unresolved.add(d.id); return; }
+    const val = () => value;
     const id = d.id;
     const refs = d.refs;
     const kinds = refs.map((r) => this.kind(r));
@@ -499,7 +583,26 @@ export class SketchSystem {
     if (norm < TOL) return true;
     if (n === 0) return false;
     let lambda = 1e-10;
-    const A = new Float64Array(m * m);
+    // J J^T is stored by rows, each from the first row sharing a variable with
+    // it to the diagonal (its envelope, the only part the factorisation
+    // touches). A full m x m array cost hundreds of megabytes for a large
+    // connected sketch, allocated and cleared on every drag frame.
+    const first = new Int32Array(m);
+    const minRow = new Int32Array(n).fill(-1);
+    for (let i = 0; i < m; i++) {
+      let f = i;
+      for (const v of eqs[i].vars) {
+        const k = this.fixed[v] ? undefined : local.get(v);
+        if (k === undefined) continue;
+        if (minRow[k] < 0) minRow[k] = i;
+        if (minRow[k] < f) f = minRow[k];
+      }
+      first[i] = f;
+    }
+    const off = new Int32Array(m + 1);
+    for (let i = 0; i < m; i++) off[i + 1] = off[i] + i - first[i] + 1;
+    const at = (i: number, j: number) => off[i] + j - first[i];
+    const A = new Float64Array(off[m]);
     const y = new Float64Array(m);
     const dx = new Float64Array(n);
     const saved = new Float64Array(n);
@@ -514,18 +617,17 @@ export class SketchSystem {
           const ra = list[a];
           for (let b = a; b < list.length; b++) {
             const rb = list[b];
-            const p = ra.v * rb.v;
-            A[ra.row * m + rb.row] += p;
-            if (ra.row !== rb.row) A[rb.row * m + ra.row] += p;
+            // Rows are listed in order, so rb.row >= ra.row: the lower triangle.
+            A[at(rb.row, ra.row)] += ra.v * rb.v;
           }
         }
       }
       let trace = 0;
-      for (let i = 0; i < m; i++) trace += A[i * m + i];
+      for (let i = 0; i < m; i++) trace += A[at(i, i)];
       const mu = lambda * Math.max(trace / m, 1e-12);
-      for (let i = 0; i < m; i++) A[i * m + i] += mu;
+      for (let i = 0; i < m; i++) A[at(i, i)] += mu;
       y.set(r);
-      if (!cholSolve(A, y, m)) { lambda *= 100; if (lambda > 1e6) return false; continue; }
+      if (!cholSolve(A, off, first, y, m)) { lambda *= 100; if (lambda > 1e6) return false; continue; }
       dx.fill(0);
       for (let i = 0; i < m; i++) {
         const yi = y[i];
@@ -561,7 +663,8 @@ export class SketchSystem {
   }
 
   /** Splits equations into clusters connected through free variables. */
-  private clusters(): { eqs: Eq[]; vars: number[] }[] {
+  /** `eqs` in solving order; `added` in the order the equations were built (for blame). */
+  private clusters(): { eqs: Eq[]; vars: number[]; added: Eq[] }[] {
     const parent = new Int32Array(this.nVars).map((_, i) => i);
     const find = (a: number): number => { while (parent[a] !== a) { parent[a] = parent[parent[a]]; a = parent[a]; } return a; };
     for (const eq of this.eqs) {
@@ -582,8 +685,17 @@ export class SketchSystem {
       g.eqs.push(eq);
       for (const v of free) g.vars.add(v);
     }
-    const out = [...groups.values()].map((g) => ({ eqs: g.eqs, vars: [...g.vars] }));
-    if (orphan.length) out.push({ eqs: orphan, vars: [] });
+    // Equations in the order of the geometry they act on: neighbouring rows
+    // of J J^T then overlap, which keeps its envelope (all the Cholesky
+    // factorisation touches) narrow. In the order the constraints were added
+    // it could span the whole cluster: 2000 chained lines took over a second
+    // per drag frame.
+    const first = (eq: Eq) => { let m = Infinity; for (const v of eq.vars) if (!this.fixed[v] && v < m) m = v; return m; };
+    const out = [...groups.values()].map((g) => {
+      const keyed = g.eqs.map((eq) => ({ eq, k: first(eq) })).sort((a, b) => a.k - b.k);
+      return { eqs: keyed.map((x) => x.eq), vars: [...g.vars], added: g.eqs };
+    });
+    if (orphan.length) out.push({ eqs: orphan, vars: [], added: orphan });
     return out;
   }
 
@@ -596,7 +708,9 @@ export class SketchSystem {
   run(): SolveResult {
     const maxIter = this.opts.maxIterations ?? 60;
     const drag = this.opts.drag;
+    const initial = this.x.slice();
     let converged: boolean;
+    let folded: Id[] = [];
     if (drag) {
       const backup = this.x.slice();
       const fixedBackup = this.fixed.slice();
@@ -628,12 +742,55 @@ export class SketchSystem {
           if (!converged) { this.x.set(backup); converged = this.solveAll(maxIter); }
         }
       }
-    } else converged = this.solveAll(maxIter);
+    } else {
+      // A large angle change solved in one go swings the line along its
+      // tangent and lands it far longer than it was (90 degrees more made a
+      // free line half as long again, 150 degrees three times as long). Turning
+      // there in steps keeps its length close to what it was.
+      converged = this.largeAngleChange() ? this.solveByContinuation(maxIter, true) : false;
+      if (!converged) { this.x.set(initial); converged = this.solveAll(maxIter); }
+      // A big change (a dimension well below its old value) can jump to a
+      // solution where a fillet or tangent arc folds back over its line. Walk
+      // there in small steps from the old shape instead; if the shape still
+      // folds, the values cannot be met without inverting it: keep the old
+      // shape and report the conflict rather than inverted geometry.
+      if (this.newCusps(initial).length) {
+        // An arc whose radius nothing sets shrinks through zero and flips:
+        // first try keeping such radii (they are free, so any value solves).
+        let cusps: Id[] = [];
+        for (const attempt of [() => this.solveKeepingRadii(maxIter), () => this.solveByContinuation(maxIter)]) {
+          this.x.set(initial);
+          converged = attempt();
+          cusps = this.newCusps(initial);
+          if (converged && !cusps.length) break;
+        }
+        if (cusps.length) {
+          this.x.set(initial);
+          converged = false;
+          folded = cusps;
+        }
+      }
+    }
+    // Constraints that cannot all be met (a relation or dimension that
+    // conflicts with the others) leave their geometry where it was, as the
+    // cusps above do, and a drag cannot pull it into a compromise either. A
+    // least-squares compromise between them distorted the whole shape (a
+    // rectangle no longer square, its sides at odd lengths) and spread the
+    // blame over every constraint it bent.
+    if (!converged) this.keepUnsolvedClusters(initial);
+    // Overflow (e.g. from an absurd dimension value) must never reach the
+    // document as NaN coordinates: keep the geometry as it was instead.
+    if (!this.x.every(Number.isFinite)) {
+      this.x.set(initial);
+      converged = false;
+    }
 
     const r = new Float64Array(this.eqs.length);
     const residual = this.residuals(this.eqs, r);
     const conflicting = new Set<Id>();
-    for (let i = 0; i < this.eqs.length; i++) if (Math.abs(r[i]) > 1e-6 && this.eqs[i].cid) conflicting.add(this.eqs[i].cid!);
+    for (let i = 0; i < this.eqs.length; i++) if (Math.abs(r[i]) > CONFLICT_TOL && this.eqs[i].cid) conflicting.add(this.eqs[i].cid!);
+    for (const id of folded) conflicting.add(id);
+    for (const id of this.unresolved) conflicting.add(id);
 
     const res: SolveResult = {
       converged,
@@ -649,62 +806,219 @@ export class SketchSystem {
     return res;
   }
 
+  /** Puts every cluster that still misses one of its equations back where it started. */
+  private keepUnsolvedClusters(initial: Float64Array) {
+    for (const c of this.clusters()) {
+      if (!c.vars.length) continue;
+      const r = new Float64Array(c.eqs.length);
+      this.residuals(c.eqs, r);
+      if (r.some((v) => Math.abs(v) > CONFLICT_TOL)) for (const v of c.vars) this.x[v] = initial[v];
+    }
+  }
+
+  /** Whether an angle dimension is far (over 10 degrees) from its value. */
+  private largeAngleChange(): boolean {
+    const angles = new Set<Id>();
+    for (const c of this.constraints) if (isDimension(c) && c.type === 'angle' && !c.driven) angles.add(c.id);
+    if (!angles.size) return false;
+    return this.eqs.some((e) => e.cid !== null && angles.has(e.cid) && Math.abs(e.f(this.x)) > (10 * Math.PI) / 180);
+  }
+
+  /**
+   * Solves from the current values towards the real system through blended
+   * systems f(x) - (1 - t) f(x0) for t from 0 to 1 (each solved from the last),
+   * which follows the solution branch of the starting shape.
+   */
+  private solveByContinuation(maxIter: number, stopOnFailure = false): boolean {
+    const eqs = this.eqs;
+    const r0 = new Float64Array(eqs.length);
+    this.residuals(eqs, r0);
+    const steps = 16;
+    try {
+      for (let k = 1; k < steps; k++) {
+        const w = 1 - k / steps;
+        this.eqs = eqs.map((e, i) => (r0[i] ? { ...e, f: (x: Float64Array) => e.f(x) - w * r0[i] } : e));
+        // A step that cannot be met (conflicting constraints) will not lead
+        // anywhere better: let the caller solve directly instead of paying
+        // for every remaining step.
+        if (!this.solveAll(maxIter) && stopOnFailure) return false;
+      }
+    } finally {
+      this.eqs = eqs;
+    }
+    return this.solveAll(maxIter);
+  }
+
+  /** Solves with the radius of every arc in an end-point tangency held. */
+  private solveKeepingRadii(maxIter: number): boolean {
+    const eqs = this.eqs;
+    const held = new Set<Id>();
+    for (const c of this.constraints) {
+      if (c.type !== 'tangent' || !this.sharedEndPoint(c.refs)) continue;
+      for (const r of c.refs) if (this.kind(r) === 'arc') held.add(r);
+    }
+    this.eqs = [...eqs];
+    try {
+      for (const id of held) {
+        const cc = this.circ(id);
+        if (!cc) continue;
+        const r0 = cc.r(this.x);
+        this.add(cc.v, (x) => cc.r(x) - r0, null);
+      }
+      if (!this.solveAll(maxIter)) return false;
+    } finally {
+      this.eqs = eqs;
+    }
+    return this.solveAll(maxIter);
+  }
+
+  /**
+   * Tangent relations between curves sharing an end point (a fillet, a
+   * tangent arc) that leave the point smoothly in the shape \`before\` but
+   * double back on each other (a cusp) in the current one.
+   */
+  private newCusps(before: Float64Array): Id[] {
+    const out: Id[] = [];
+    const leaving = (x: Float64Array, id: Id, p: Id): Vec2 | null => {
+      const e = this.entity.get(id);
+      const at = this.P(p)!.get(x);
+      if (e?.t === 'line') {
+        const q = this.P(e.a === p ? e.b : e.a)?.get(x);
+        return q ? [q[0] - at[0], q[1] - at[1]] : null;
+      }
+      if (e?.t !== 'arc') return null;
+      const c = this.P(e.c)?.get(x);
+      if (!c) return null;
+      // Arcs run counter-clockwise from a to b.
+      const s = e.a === p ? 1 : -1;
+      return [-(at[1] - c[1]) * s, (at[0] - c[0]) * s];
+    };
+    const cosAt = (x: Float64Array, refs: Id[], p: Id): number | null => {
+      const u = leaving(x, refs[0], p), w = leaving(x, refs[1], p);
+      if (!u || !w) return null;
+      const l = Math.hypot(u[0], u[1]) * Math.hypot(w[0], w[1]);
+      return l > 1e-18 ? (u[0] * w[0] + u[1] * w[1]) / l : null;
+    };
+    for (const c of this.constraints) {
+      if (c.type !== 'tangent' || c.refs.length !== 2) continue;
+      const p = this.sharedEndPoint(c.refs);
+      if (!p || !this.P(p)) continue;
+      const was = cosAt(before, c.refs, p), now = cosAt(this.x, c.refs, p);
+      if (was !== null && now !== null && was < 0 && now > 0.5) out.push(c.id);
+    }
+    return out;
+  }
+
   /** Rank analysis: redundant constraints, free variables and entity status. */
   private analyze(res: SolveResult) {
-    const freeVars: number[] = [];
-    for (let v = 0; v < this.nVars; v++) if (!this.fixed[v]) freeVars.push(v);
-    const local = new Map<number, number>();
-    freeVars.forEach((v, i) => local.set(v, i));
-    const n = freeVars.length;
-    const { cols, vals } = this.jacobian(this.eqs, local);
-    // Incremental row reduction: a row that reduces to zero is redundant and
-    // is blamed on the later constraint.
-    const basis: { row: Float64Array; pivot: number }[] = [];
-    const undetermined = new Uint8Array(n);
-    for (let i = 0; i < this.eqs.length; i++) {
-      const row = new Float64Array(n);
-      for (let k = 0; k < cols[i].length; k++) row[cols[i][k]] += vals[i][k];
-      let scale = 0;
-      for (let k = 0; k < n; k++) scale = Math.max(scale, Math.abs(row[k]));
-      if (scale < 1e-12) {
-        if (this.eqs[i].cid) res.badConstraints.add(this.eqs[i].cid!);
-        continue;
-      }
-      for (const b of basis) {
-        const f = row[b.pivot];
-        if (f !== 0) {
-          const br = b.row;
-          for (let k = 0; k < n; k++) row[k] -= f * br[k];
-        }
-      }
-      let piv = -1, best = 0;
-      for (let k = 0; k < n; k++) { const a = Math.abs(row[k]); if (a > best) { best = a; piv = k; } }
-      if (best < 1e-8 * scale) {
-        if (this.eqs[i].cid) res.badConstraints.add(this.eqs[i].cid!);
-        continue;
-      }
-      const inv = 1 / row[piv];
-      for (let k = 0; k < n; k++) row[k] *= inv;
-      // Keep the basis fully reduced so the pivot column is zero elsewhere.
-      for (const b of basis) {
-        const f = b.row[piv];
-        if (f !== 0) for (let k = 0; k < n; k++) b.row[k] -= f * row[k];
-      }
-      basis.push({ row, pivot: piv });
-    }
-    const isPivot = new Uint8Array(n);
-    for (const b of basis) isPivot[b.pivot] = 1;
-    for (let k = 0; k < n; k++) if (!isPivot[k]) undetermined[k] = 1;
-    for (const b of basis) {
-      for (let k = 0; k < n; k++) {
-        if (!isPivot[k] && Math.abs(b.row[k]) > 1e-7) { undetermined[b.pivot] = 1; break; }
-      }
-    }
-    res.dof = n - basis.length;
+    // Clusters share no free variable, so each is analysed on its own columns
+    // (the same reduction as over the whole sketch, block by block). Rows as
+    // wide as every free variable of the sketch made each edit of a sketch
+    // with a thousand separate shapes take most of a second.
+    const undetermined = new Uint8Array(this.nVars);
+    let rank = 0, n = 0;
+    for (let v = 0; v < this.nVars; v++) if (!this.fixed[v]) { n++; undetermined[v] = 1; }
+    for (const c of this.clusters()) rank += this.analyzeCluster(c.added, c.vars, res, undetermined);
+    res.dof = n - rank;
     for (const [id, vs] of this.entityVars) {
-      if (vs.some((v) => !this.fixed[v] && undetermined[local.get(v)!])) res.freeEntities.add(id);
+      if (vs.some((v) => !this.fixed[v] && undetermined[v])) res.freeEntities.add(id);
     }
     res.status = res.badConstraints.size ? 'over' : res.dof === 0 ? 'full' : 'under';
+  }
+
+  /**
+   * Row-reduces one cluster's Jacobian in the order its equations were built.
+   * A row that reduces to zero is redundant and is blamed on the later
+   * constraint. Clears `undetermined` for the variables the cluster fixes and
+   * returns its rank.
+   *
+   * The basis is kept fully reduced (a pivot column is zero in every other
+   * basis row) and sparse. Pivots go to a column no basis row uses yet when
+   * one is large enough, so reducing the basis adds no entries: always taking
+   * the largest entry filled every row of a long dimensioned chain, which took
+   * seconds and hundreds of megabytes per edit at a thousand lines.
+   */
+  private analyzeCluster(eqs: Eq[], vars: number[], res: SolveResult, undetermined: Uint8Array): number {
+    const local = new Map<number, number>();
+    vars.forEach((v, i) => local.set(v, i));
+    const n = vars.length;
+    const { cols, vals } = this.jacobian(eqs, local);
+    const bCols: number[][] = [], bVals: number[][] = [], pivots: number[] = [];
+    const pivotRow = new Int32Array(n).fill(-1);
+    /** Basis rows with a non-zero in each (non-pivot) column. */
+    const holders: Set<number>[] = Array.from({ length: n }, () => new Set<number>());
+    const row = new Float64Array(n);
+    const mark = new Uint8Array(n);
+    const touched: number[] = [];
+    const touch = (c: number) => { if (!mark[c]) { mark[c] = 1; touched.push(c); } };
+    const clear = () => { for (const c of touched) { row[c] = 0; mark[c] = 0; } touched.length = 0; };
+    for (let i = 0; i < eqs.length; i++) {
+      for (let k = 0; k < cols[i].length; k++) { touch(cols[i][k]); row[cols[i][k]] += vals[i][k]; }
+      let scale = 0;
+      for (const c of touched) scale = Math.max(scale, Math.abs(row[c]));
+      if (scale < 1e-12) {
+        if (eqs[i].cid) res.badConstraints.add(eqs[i].cid!);
+        clear();
+        continue;
+      }
+      // Subtracting a basis row adds entries only in non-pivot columns, so
+      // the pivot columns the row starts with are all there is to clear.
+      for (const c of touched.slice()) {
+        const bi = pivotRow[c], f = row[c];
+        if (bi < 0 || f === 0) continue;
+        const bc = bCols[bi], bv = bVals[bi];
+        for (let k = 0; k < bc.length; k++) { touch(bc[k]); row[bc[k]] -= f * bv[k]; }
+        row[c] = 0;
+      }
+      let best = 0;
+      for (const c of touched) best = Math.max(best, Math.abs(row[c]));
+      if (best < 1e-8 * scale) {
+        if (eqs[i].cid) res.badConstraints.add(eqs[i].cid!);
+        clear();
+        continue;
+      }
+      let piv = -1, pivUsers = Infinity, pivMag = 0;
+      for (const c of touched) {
+        const a = Math.abs(row[c]);
+        if (a < 0.1 * best) continue;
+        const users = holders[c].size;
+        if (users < pivUsers || (users === pivUsers && a > pivMag)) { piv = c; pivUsers = users; pivMag = a; }
+      }
+      const inv = 1 / row[piv];
+      const nc: number[] = [], nv: number[] = [];
+      for (const c of touched) {
+        if (c === piv) { nc.push(c); nv.push(1); } else if (row[c] !== 0) { nc.push(c); nv.push(row[c] * inv); }
+      }
+      clear();
+      const idx = pivots.length;
+      // Keep the basis fully reduced: clear the new pivot column elsewhere.
+      for (const bi of [...holders[piv]]) {
+        const bc = bCols[bi], bv = bVals[bi];
+        const f = bv[bc.indexOf(piv)];
+        for (let k = 0; k < bc.length; k++) { touch(bc[k]); row[bc[k]] = bv[k]; }
+        for (let k = 0; k < nc.length; k++) { touch(nc[k]); row[nc[k]] -= f * nv[k]; }
+        row[piv] = 0;
+        const oc: number[] = [], ov: number[] = [];
+        for (const c of touched) if (row[c] !== 0) { oc.push(c); ov.push(row[c]); }
+        for (const c of bc) if (c !== pivots[bi]) holders[c].delete(bi);
+        for (const c of oc) if (c !== pivots[bi]) holders[c].add(bi);
+        bCols[bi] = oc;
+        bVals[bi] = ov;
+        clear();
+      }
+      bCols.push(nc);
+      bVals.push(nv);
+      pivots.push(piv);
+      pivotRow[piv] = idx;
+      for (const c of nc) if (c !== piv) holders[c].add(idx);
+    }
+    for (let bi = 0; bi < pivots.length; bi++) {
+      const bc = bCols[bi], bv = bVals[bi];
+      let free = false;
+      for (let k = 0; k < bc.length; k++) if (bc[k] !== pivots[bi] && Math.abs(bv[k]) > 1e-7) { free = true; break; }
+      if (!free) undetermined[vars[pivots[bi]]] = 0;
+    }
+    return pivots.length;
   }
 
   /** Writes solved coordinates back into the entity objects. */
@@ -734,29 +1048,94 @@ function signedDist(p: Vec2, a: Vec2, b: Vec2): number {
   return (dx * (p[1] - a[1]) - dy * (p[0] - a[0])) / l;
 }
 
-/** In-place Cholesky solve of a symmetric positive definite system. */
-function cholSolve(A: Float64Array, b: Float64Array, n: number): boolean {
-  for (let j = 0; j < n; j++) {
-    let s = A[j * n + j];
-    for (let k = 0; k < j; k++) s -= A[j * n + k] * A[j * n + k];
-    if (s <= 1e-300) return false;
-    const d = Math.sqrt(s);
-    A[j * n + j] = d;
-    for (let i = j + 1; i < n; i++) {
-      let t = A[i * n + j];
-      for (let k = 0; k < j; k++) t -= A[i * n + k] * A[j * n + k];
-      A[i * n + j] = t / d;
+/**
+ * Signed distance from p to a spline through pts: the distance along the
+ * normal at the closest point. Past an open end it is the distance to the end
+ * tangent, so the residual stays smooth there (like a line's infinite
+ * extension).
+ */
+export function splineSignedDist(p: Vec2, pts: Vec2[]): number {
+  const bz = splineBeziers(pts);
+  if (!bz.length) return 0;
+  // Coarse search for the closest segment and parameter.
+  let bi = 0, bt = 0, bd = Infinity;
+  const N = 16;
+  for (let i = 0; i < bz.length; i++) {
+    for (let j = 0; j <= N; j++) {
+      const q = bezierPoint(bz[i], j / N);
+      const d = (q[0] - p[0]) ** 2 + (q[1] - p[1]) ** 2;
+      if (d < bd) { bd = d; bi = i; bt = j / N; }
+    }
+  }
+  // Newton refinement of (B(t) - p) . B'(t) = 0 within that segment.
+  const b = bz[bi];
+  let t = bt;
+  for (let it = 0; it < 30; it++) {
+    const q = bezierPoint(b, t), d1 = bezD1(b, t), d2 = bezD2(b, t);
+    const ex = q[0] - p[0], ey = q[1] - p[1];
+    const g = ex * d1[0] + ey * d1[1];
+    const h = d1[0] * d1[0] + d1[1] * d1[1] + ex * d2[0] + ey * d2[1];
+    if (!(h > 0)) break;
+    const nt = Math.min(1, Math.max(0, t - g / h));
+    const done = Math.abs(nt - t) < 1e-15;
+    t = nt;
+    if (done) break;
+  }
+  const q = bezierPoint(b, t), d1 = bezD1(b, t);
+  const l = Math.hypot(d1[0], d1[1]);
+  if (l < 1e-12) return Math.hypot(p[0] - q[0], p[1] - q[1]);
+  return (d1[0] * (p[1] - q[1]) - d1[1] * (p[0] - q[0])) / l;
+}
+
+function bezD1(b: Vec2[], t: number): Vec2 {
+  const u = 1 - t;
+  const a = 3 * u * u, c = 6 * u * t, d = 3 * t * t;
+  return [
+    a * (b[1][0] - b[0][0]) + c * (b[2][0] - b[1][0]) + d * (b[3][0] - b[2][0]),
+    a * (b[1][1] - b[0][1]) + c * (b[2][1] - b[1][1]) + d * (b[3][1] - b[2][1]),
+  ];
+}
+
+function bezD2(b: Vec2[], t: number): Vec2 {
+  const u = 1 - t;
+  return [
+    6 * u * (b[2][0] - 2 * b[1][0] + b[0][0]) + 6 * t * (b[3][0] - 2 * b[2][0] + b[1][0]),
+    6 * u * (b[2][1] - 2 * b[1][1] + b[0][1]) + 6 * t * (b[3][1] - 2 * b[2][1] + b[1][1]),
+  ];
+}
+
+/**
+ * In-place Cholesky solve of a symmetric positive definite system stored by
+ * rows of its lower triangle, row i holding columns first[i]..i from off[i].
+ * Nothing left of a row's first entry fills in, so the factor fits in the
+ * same storage, at a fraction of the dense cost for the near-banded systems
+ * of chained sketch geometry.
+ */
+function cholSolve(A: Float64Array, off: Int32Array, first: Int32Array, b: Float64Array, n: number): boolean {
+  for (let i = 0; i < n; i++) {
+    const fi = first[i], oi = off[i] - fi;
+    for (let j = fi; j <= i; j++) {
+      const fj = first[j], oj = off[j] - fj;
+      let s = A[oi + j];
+      for (let k = Math.max(fi, fj); k < j; k++) s -= A[oi + k] * A[oj + k];
+      if (j < i) A[oi + j] = s / A[oj + j];
+      else {
+        if (s <= 1e-300) return false;
+        A[oi + i] = Math.sqrt(s);
+      }
     }
   }
   for (let i = 0; i < n; i++) {
+    const oi = off[i] - first[i];
     let t = b[i];
-    for (let k = 0; k < i; k++) t -= A[i * n + k] * b[k];
-    b[i] = t / A[i * n + i];
+    for (let k = first[i]; k < i; k++) t -= A[oi + k] * b[k];
+    b[i] = t / A[oi + i];
   }
   for (let i = n - 1; i >= 0; i--) {
-    let t = b[i];
-    for (let k = i + 1; k < n; k++) t -= A[k * n + i] * b[k];
-    b[i] = t / A[i * n + i];
+    const oi = off[i] - first[i];
+    const xi = b[i] / A[oi + i];
+    b[i] = xi;
+    for (let k = first[i]; k < i; k++) b[k] -= A[oi + k] * xi;
   }
   return true;
 }

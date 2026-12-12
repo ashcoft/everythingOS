@@ -38,12 +38,14 @@ export function compFieldPlacement(comp, name, def) {
   const fb = footprintBox(def);
   const h = f.h || mm(1);
   const hidden = f.hidden ?? name === 'value';
-  // Default: designator above the footprint, value below, in board orientation.
+  // Default: designator beyond the footprint's top edge, value beyond its bottom
+  // edge, turning with the part (the local offset has no x, so the bottom-side
+  // mirror leaves it as is).
   const dx = f.dx ?? 0;
   const dy = f.dy ?? (name === 'designator' ? fb.maxY + h * 0.5 : fb.minY - h * 1.5);
   const [rx, ry] = f.dx === undefined && f.dy === undefined ? rotate(dx, dy, comp.rot || 0) : [dx, dy];
   const bottom = comp.side === 'bottom';
-  const x = comp.x + (f.dx === undefined && bottom ? -rx : rx), y = comp.y + ry;
+  const x = comp.x + rx, y = comp.y + ry;
   return { x, y, h, rot: f.rot ?? norm360(comp.rot || 0), hidden, layer: bottom ? 'bottomOverlay' : 'topOverlay', mirror: bottom };
 }
 
@@ -131,7 +133,7 @@ export function pcbHitDistance(o, x, y, lib, { layers, copperCount = 2, pads = t
     case 'track': return vis(o.layer) ? Math.max(0, distPointSeg(x, y, o.x1, o.y1, o.x2, o.y2) - o.w / 2) : Infinity;
     case 'arc': return vis(o.layer) ? Math.max(0, distPointArc(x, y, o.cx, o.cy, o.r, o.a0, o.sweep) - o.w / 2) : Infinity;
     case 'via': return vis('multi') || copperLayers(copperCount).some(vis) ? Math.max(0, Math.hypot(x - o.x, y - o.y) - o.d / 2) : Infinity;
-    case 'pad': return Math.max(0, padDistance(o, x, y));
+    case 'pad': return pcbPickable(o, lib, layers, copperCount) ? Math.max(0, padDistance(o, x, y)) : Infinity;
     case 'fill': {
       if (!vis(o.layer)) return Infinity;
       const b = pcbBounds(o);
@@ -171,6 +173,19 @@ export function pcbHitDistance(o, x, y, lib, { layers, copperCount = 2, pads = t
     }
     default: return Infinity;
   }
+}
+
+/** Is any of the object on one of the given (visible) layers? No set: every layer counts. */
+export function pcbPickable(o, lib, layers, copperCount = 2) {
+  if (!layers) return true;
+  if (o.layer) return layers.has(o.layer);
+  const thru = () => layers.has('multi') || copperLayers(copperCount).some((l) => layers.has(l));
+  if (o.t === 'via') return thru();
+  if (o.t === 'pad') return o.side === 'thru' ? thru() : layers.has(o.side);
+  if (o.t !== 'comp') return true;
+  const bottom = o.side === 'bottom';
+  if (layers.has(bottom ? 'bottomOverlay' : 'topOverlay') || layers.has(bottom ? 'bottom' : 'top')) return true;
+  return (lib[o.comp]?.footprint?.pads || []).some((p) => (p.side === 'thru' ? thru() : layers.has(bottom ? flipLayer(p.side) : p.side)));
 }
 
 function polyOutlineDistance(pts, x, y) {
@@ -220,7 +235,14 @@ export function rotatePcb(o, px, py, deg) {
 
 /** Flips a component to the other side of the board (mirrors about its origin). */
 export function flipComp(o) {
-  const fields = o.fields ? Object.fromEntries(Object.entries(o.fields).map(([k, f]) => [k, f.dx === undefined ? f : { ...f, dx: -f.dx }])) : o.fields;
+  // A placed field mirrors too: its position across the part origin, its angle like the part's.
+  const flipField = (f) => {
+    if (f.dx === undefined) return f;
+    const out = { ...f, dx: -f.dx };
+    if (f.rot !== undefined) out.rot = norm360(-f.rot);
+    return out;
+  };
+  const fields = o.fields ? Object.fromEntries(Object.entries(o.fields).map(([k, f]) => [k, flipField(f)])) : o.fields;
   return { ...o, side: o.side === 'bottom' ? 'top' : 'bottom', rot: norm360(-(o.rot || 0)), fields };
 }
 

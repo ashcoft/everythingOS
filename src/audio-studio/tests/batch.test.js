@@ -1,6 +1,6 @@
 // Batch Process: queue, output names, export options, the runner and the
 // per-item pipeline (with fake load, encode and write).
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import './fx-wasm.js';
 import '../src/effects/index.js';
 import { registerEffect } from '../src/effects/registry.js';
@@ -31,10 +31,22 @@ describe('batch queue', () => {
     const s = batchSettings({ format: 'mp3', prefix: 'Clean ', suffix: '_v2' });
     expect(outputName('Interview.wav', s)).toBe('Clean Interview_v2.mp3');
     expect(outputName('a/b:c.wav', batchSettings({ format: 'flac' }))).toBe('a_b_c.flac');
+    expect(outputName('Take 2.1', batchSettings({ format: 'flac' }))).toBe('Take 2.1.flac');
     const items = [{ name: 'take.wav' }, { name: 'take.aif' }, { name: 'Take.mp3' }, { name: 'other.wav' }];
     expect(plannedNames(items, batchSettings({ format: 'wav' }))).toEqual(['take.wav', 'take 2.wav', 'Take 3.wav', 'other.wav']);
     const taken = new Set(['x.wav']);
     expect(uniqueName('x.wav', taken)).toBe('x 2.wav');
+  });
+
+  it("never plans an output over a later item's Puter source in the output folder", () => {
+    const puterItem = (path) => ({ name: path.split('/').pop(), source: { type: 'puter', path } });
+    const items = [puterItem('/u/In/a.mp3'), puterItem('/u/In/a.wav'), puterItem('/u/Other/b.mp3')];
+    const s = batchSettings({ format: 'wav', collision: 'overwrite' });
+    // a.mp3 would become a.wav and replace the a.wav source before it was converted.
+    expect(plannedNames(items, s)).toEqual(['a.wav', 'a 2.wav', 'b.wav']);
+    expect(plannedNames(items, s, { dir: '/u/In/' })).toEqual(['a 2.wav', 'a.wav', 'b.wav']);
+    // A file's own output may still replace it.
+    expect(plannedNames([puterItem('/u/In/a.wav')], s, { dir: '/u/In' })).toEqual(['a.wav']);
   });
 
   it('builds export options per source', () => {
@@ -85,6 +97,30 @@ describe('batch queue', () => {
     });
     expect(r.items.map((i) => i.status)).toEqual(['done', 'cancelled', 'cancelled']);
     expect(r.cancelled).toBe(2);
+  });
+
+  it('works on several items at once when asked, never more', async () => {
+    const { items } = addSources([], [1, 2, 3, 4, 5].map((i) => ({ type: 'local', file: file(`f${i}.wav`) })));
+    let running = 0;
+    let most = 0;
+    const gates = [];
+    const pending = runQueue(items, {
+      concurrency: 2,
+      process: async () => {
+        running++;
+        most = Math.max(most, running);
+        await new Promise((resolve) => gates.push(resolve));
+        running--;
+        return {};
+      },
+    });
+    for (let k = 0; k < 5; k++) {
+      await vi.waitFor(() => expect(gates.length).toBeGreaterThan(k));
+      gates[k]();
+    }
+    const r = await pending;
+    expect(most).toBe(2);
+    expect(r.done).toBe(5);
   });
 });
 

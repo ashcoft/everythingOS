@@ -5,6 +5,18 @@ import { type Vec2, angle2, cross2, dist2, dot2, sub2, wrap2Pi } from '../math/v
 
 export const ORIGIN_ID = 'O';
 
+/** Circle centre through three points; null when the points are collinear. */
+export function circumcenter(a: Vec2, b: Vec2, c: Vec2): Vec2 | null {
+  // Work relative to a picked point. Squaring world coordinates loses small
+  // radii when the sketch is far from the origin.
+  const bx = b[0] - a[0], by = b[1] - a[1];
+  const cx = c[0] - a[0], cy = c[1] - a[1];
+  const d = 2 * (bx * cy - by * cx);
+  if (Math.abs(d) < 1e-12) return null;
+  const b2 = bx * bx + by * by, c2 = cx * cx + cy * cy;
+  return [a[0] + (b2 * cy - c2 * by) / d, a[1] + (bx * c2 - cx * b2) / d];
+}
+
 export class SketchIndex {
   readonly byId = new Map<Id, SkEntity>();
   constructor(readonly entities: SkEntity[]) {
@@ -75,11 +87,14 @@ export function splineBeziers(pts: Vec2[]): Vec2[][] {
   }
   const out: Vec2[][] = [];
   const ext = (p: Vec2, q: Vec2): Vec2 => [2 * p[0] - q[0], 2 * p[1] - q[1]];
+  // A closed spline (ending where it starts) runs smoothly through that
+  // point, as through the others, instead of making a corner there.
+  const closed = n >= 4 && pts[0][0] === pts[n - 1][0] && pts[0][1] === pts[n - 1][1];
   for (let i = 0; i < n - 1; i++) {
-    const p0 = i === 0 ? ext(pts[0], pts[1]) : pts[i - 1];
+    const p0 = i > 0 ? pts[i - 1] : closed ? pts[n - 2] : ext(pts[0], pts[1]);
     const p1 = pts[i];
     const p2 = pts[i + 1];
-    const p3 = i + 2 < n ? pts[i + 2] : ext(pts[n - 1], pts[n - 2]);
+    const p3 = i + 2 < n ? pts[i + 2] : closed ? pts[1] : ext(pts[n - 1], pts[n - 2]);
     const d1 = Math.pow(Math.max(dist2(p0, p1), 1e-12), 0.5);
     const d2 = Math.pow(Math.max(dist2(p1, p2), 1e-12), 0.5);
     const d3 = Math.pow(Math.max(dist2(p2, p3), 1e-12), 0.5);
@@ -165,8 +180,14 @@ export function closestOnSegment(p: Vec2, a: Vec2, b: Vec2): { q: Vec2; t: numbe
   return { q, t, d: dist2(p, q) };
 }
 
-/** Distance from p to a curve (using its tessellation for splines). */
-export function distanceToCurve(ix: SketchIndex, e: SkCurve, p: Vec2): { d: number; q: Vec2 } {
+/**
+ * Distance from p to a curve (using its tessellation for splines). With
+ * `within`, a spline segment whose control points all lie farther away is
+ * skipped (a cubic stays inside their bounds) and the result may be Infinity:
+ * snapping and picking ask only about nearby curves, and tessellating every
+ * spline on each pointer move was most of their cost.
+ */
+export function distanceToCurve(ix: SketchIndex, e: SkCurve, p: Vec2, within = Infinity): { d: number; q: Vec2 } {
   switch (e.t) {
     case 'line': {
       const r = closestOnSegment(p, ix.pt(e.a), ix.pt(e.b));
@@ -192,11 +213,24 @@ export function distanceToCurve(ix: SketchIndex, e: SkCurve, p: Vec2): { d: numb
       return da < db ? { d: da, q: pa } : { d: db, q: pb };
     }
     case 'spline': {
-      const poly = tessellate(ix, e, 0.005);
       let best = { d: Infinity, q: p as Vec2 };
-      for (let i = 0; i + 1 < poly.length; i++) {
-        const r = closestOnSegment(p, poly[i], poly[i + 1]);
-        if (r.d < best.d) best = { d: r.d, q: r.q };
+      // The same points tessellate() makes at this tolerance, segment by segment.
+      const tol = 0.005;
+      for (const b of splineBeziers(e.pts.map((id) => ix.pt(id)))) {
+        if (within < Infinity) {
+          const x0 = Math.min(b[0][0], b[1][0], b[2][0], b[3][0]), x1 = Math.max(b[0][0], b[1][0], b[2][0], b[3][0]);
+          const y0 = Math.min(b[0][1], b[1][1], b[2][1], b[3][1]), y1 = Math.max(b[0][1], b[1][1], b[2][1], b[3][1]);
+          if (Math.hypot(Math.max(x0 - p[0], 0, p[0] - x1), Math.max(y0 - p[1], 0, p[1] - y1)) > within) continue;
+        }
+        const span = dist2(b[0], b[1]) + dist2(b[1], b[2]) + dist2(b[2], b[3]);
+        const n = Math.max(4, Math.min(64, Math.ceil(Math.sqrt(span / tol))));
+        let a = b[0];
+        for (let i = 1; i <= n; i++) {
+          const q = bezierPoint(b, i / n);
+          const r = closestOnSegment(p, a, q);
+          if (r.d < best.d) best = { d: r.d, q: r.q };
+          a = q;
+        }
       }
       return best;
     }
@@ -257,10 +291,19 @@ export function intersectPrims(p: Prim, q: Prim, extendFirst = false): Vec2[] {
     const d = dist2(p.c!, q.c!);
     const r0 = p.r!, r1 = q.r!;
     if (d < 1e-12 || d > r0 + r1 + 1e-9 || d < Math.abs(r0 - r1) - 1e-9) return [];
-    const a = (r0 * r0 - r1 * r1 + d * d) / (2 * d);
-    const h = Math.sqrt(Math.max(0, r0 * r0 - a * a));
+    // Anchor the chord on the smaller circle: subtracting its offset from a
+    // much larger radius can erase the chord entirely. Factor the difference
+    // of the two largest squared lengths before adding the smallest square.
+    const swapped = r0 > r1;
+    const small = swapped ? q : p;
+    const r = Math.min(r0, r1), R = Math.max(r0, r1);
+    const a = (d > r
+      ? (d - R) * (d + R) + r * r
+      : (r - R) * (r + R) + d * d) / (2 * d);
+    const h = Math.sqrt(Math.max(0, (r - a) * (r + a)));
     const ex: Vec2 = [(q.c![0] - p.c![0]) / d, (q.c![1] - p.c![1]) / d];
-    const m: Vec2 = [p.c![0] + ex[0] * a, p.c![1] + ex[1] * a];
+    const offset = swapped ? -a : a;
+    const m: Vec2 = [small.c![0] + ex[0] * offset, small.c![1] + ex[1] * offset];
     const pts: Vec2[] = h < 1e-12 ? [m] : [[m[0] - ex[1] * h, m[1] + ex[0] * h], [m[0] + ex[1] * h, m[1] - ex[0] * h]];
     return pts.filter((x) => (extendFirst || onArc(p, x)) && onArc(q, x));
   }
@@ -268,17 +311,26 @@ export function intersectPrims(p: Prim, q: Prim, extendFirst = false): Vec2[] {
   const circ = p.kind === 'seg' ? q : p;
   const d = sub2(seg.b!, seg.a!);
   const f = sub2(seg.a!, circ.c!);
-  const A = dot2(d, d);
-  const B = 2 * dot2(f, d);
-  const C = dot2(f, f) - circ.r! * circ.r!;
-  const disc = B * B - 4 * A * C;
-  if (disc < 0 || A < 1e-24) return [];
-  const sq = Math.sqrt(disc);
-  const ts = sq < 1e-12 ? [-B / (2 * A)] : [(-B - sq) / (2 * A), (-B + sq) / (2 * A)];
+  const length = Math.hypot(d[0], d[1]);
+  if (length < 1e-12) return [];
+  const ux = d[0] / length, uy = d[1] / length;
+  // Intersect around the circle's perpendicular projection onto the line.
+  // The quadratic discriminant subtracts enormous nearly equal products for
+  // long lines, losing both roots (or inventing an intersection on a miss).
+  const perpendicular = ux * f[1] - uy * f[0];
+  const distance = Math.abs(perpendicular), radius = circ.r!;
+  // A line tangent to the circle (a slot side ending where it touches) can
+  // miss it by rounding; it touches, as two circles within 1e-9 do.
+  if (distance > radius + 1e-9 * Math.max(1, radius)) return [];
+  const halfChord = distance >= radius ? 0 : Math.sqrt((radius - distance) * (radius + distance));
+  const along = -(f[0] * ux + f[1] * uy);
+  const center: Vec2 = [circ.c![0] - uy * perpendicular, circ.c![1] + ux * perpendicular];
+  const offsets = halfChord < 1e-12 ? [0] : [-halfChord, halfChord];
   const out: Vec2[] = [];
   const segIsFirst = p.kind === 'seg';
-  for (const t of ts) {
-    const pt: Vec2 = [seg.a![0] + d[0] * t, seg.a![1] + d[1] * t];
+  for (const offset of offsets) {
+    const t = (along + offset) / length;
+    const pt: Vec2 = [center[0] + ux * offset, center[1] + uy * offset];
     const segOk = (segIsFirst && extendFirst) || (t >= -1e-9 && t <= 1 + 1e-9);
     const arcOk = (!segIsFirst && extendFirst) || onArc(circ, pt);
     if (segOk && arcOk) out.push(pt);

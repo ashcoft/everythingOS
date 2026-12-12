@@ -9,7 +9,17 @@ import { markerOptions, markersOnlyChange } from './markers.js';
 
 let nextId = 1;
 
+/**
+ * Keeps an amplitude scroll offset inside full scale: the lane edges never pass +-1
+ * (no scrolling at all when zoomed out to full scale or beyond).
+ */
+export function clampAmpOffset(offset, amp) {
+  const max = Math.max(0, 1 - 1 / amp);
+  return Math.max(-max, Math.min(max, offset || 0)) || 0;
+}
+
 export class AudioFile extends Emitter {
+  savedStateKnown = true;
   /**
    * @param {object} o
    * @param {string} o.name file name shown in the Files panel and editor tab
@@ -29,7 +39,16 @@ export class AudioFile extends Emitter {
     this.origin = origin;
     this.history = new History({ sampleRate, channels, markers, meta });
     this.savedState = this.history.state;
+    let shown = this.history.state;
+    let shownIndex = this.history.index;
     this.history.on('change', () => {
+      // Undo or redo across a sample rate conversion keeps the view and playhead at the
+      // same times; the conversion itself (an apply) sets them.
+      const prev = shown;
+      const prevIndex = shownIndex;
+      shown = this.state;
+      shownIndex = this.history.index;
+      if (!this.#applying && prev.sampleRate !== shown.sampleRate) this.#rescale(this.#rateScale(prev, prevIndex));
       this.#syncBitDepth();
       this.clampView();
       this.emit('change', { kind: 'history' });
@@ -75,7 +94,7 @@ export class AudioFile extends Emitter {
   }
 
   get dirty() {
-    return this.state !== this.savedState;
+    return !this.savedStateKnown || this.state !== this.savedState;
   }
 
   get hasSelection() {
@@ -88,17 +107,60 @@ export class AudioFile extends Emitter {
     return m.every(Boolean) ? null : m;
   }
 
-  markSaved() {
-    this.savedState = this.state;
+  /** Marks `state` (by default the current one) as what the file holds. */
+  markSaved(state = this.state) {
+    this.savedStateKnown = true;
+    this.savedState = state;
     this.emit('change', { kind: 'saved' });
+  }
+
+  /** A completed upload may have replaced this file through an unresolved alias. */
+  invalidateSaved() {
+    this.savedStateKnown = false;
+    this.emit('change', { kind: 'saved' });
+  }
+
+  #applying = false;
+
+  /**
+   * How frames scale from `prev` (shown at history entry `prevIndex`) to the current state:
+   * each step between them that changed the sample rate scales by its change in length (a
+   * conversion resamples; Interpret Sample Rate keeps the frames). Steps that only edit
+   * (a crop after the conversion, when the History panel jumps back past both) do not scale.
+   */
+  #rateScale(prev, prevIndex) {
+    const { entries, index } = this.history;
+    if (entries[prevIndex]?.state !== prev) return lengthOf(this.state) / lengthOf(prev);
+    const lo = Math.min(prevIndex, index);
+    const hi = Math.max(prevIndex, index);
+    let k = 1;
+    for (let i = lo; i < hi; i++) {
+      const a = entries[i].state;
+      const b = entries[i + 1].state;
+      if (a.sampleRate !== b.sampleRate) k *= lengthOf(b) / lengthOf(a);
+    }
+    return index < prevIndex ? 1 / k : k;
+  }
+
+  /** Scales the view, playhead and selection by `k` (frames at a new sample rate). */
+  #rescale(k) {
+    if (!(k > 0) || !Number.isFinite(k) || k === 1) return;
+    this.view = { ...this.view, start: this.view.start * k, end: this.view.end * k };
+    this.cursor = Math.round(this.cursor * k);
+    this.selection = { ...this.selection, start: Math.round(this.selection.start * k), end: Math.round(this.selection.end * k) };
   }
 
   /** Commits a new state as one undo step. */
   apply(label, state, { selection, cursor } = {}) {
     if (state === this.state) return false;
     if (state.bitDepth !== undefined && this.state.bitDepth === undefined) this.baseBitDepth ??= this.info.bitDepth;
-    if (!markerOptions.undo && markersOnlyChange(this.state, state)) this.history.outside(state, (s) => ({ ...s, markers: state.markers }));
-    else this.history.push(label, state);
+    this.#applying = true;
+    try {
+      if (!markerOptions.undo && markersOnlyChange(this.state, state)) this.history.outside(state, (s) => ({ ...s, markers: state.markers }));
+      else this.history.push(label, state);
+    } finally {
+      this.#applying = false;
+    }
     this.#syncBitDepth();
     if (selection) this.setSelection(selection.start, selection.end, { silent: true });
     if (cursor !== undefined) this.setCursor(cursor, { silent: true });
@@ -117,6 +179,20 @@ export class AudioFile extends Emitter {
     else if (this.baseBitDepth !== undefined) this.info.bitDepth = this.baseBitDepth;
   }
 
+  /**
+   * Clears the undo history. Audio kept from processed ranges (a crop of a processed file)
+   * then gets buffers of its own, so the rest of those ranges can be freed.
+   */
+  clearHistory() {
+    const saved = this.state === this.savedState;
+    const state = this.state;
+    const channels = state.channels.map((c) => c.compact());
+    this.history.clear();
+    if (channels.every((c, i) => c === state.channels[i])) return;
+    this.history.amend({ ...state, channels });
+    if (saved) this.savedState = this.state;
+  }
+
   rename(name) {
     this.name = name;
     this.emit('change', { kind: 'rename' });
@@ -128,6 +204,9 @@ export class AudioFile extends Emitter {
     let b = Math.max(0, Math.min(len, Math.round(Math.max(start, end))));
     this.selection = { start: a, end: b, channels: channels ?? this.selection.channels.slice(0, this.channelCount) };
     while (this.selection.channels.length < this.channelCount) this.selection.channels.push(true);
+    // Undo to fewer channels can drop every enabled one (a stereo file with only Right enabled
+    // undone to mono); edits would then change nothing, so every channel is enabled again.
+    if (!this.selection.channels.some(Boolean)) this.selection.channels.fill(true);
     if (!silent) this.emit('change', { kind: 'selection' });
   }
 
@@ -155,8 +234,24 @@ export class AudioFile extends Emitter {
     if (!silent) this.emit('change', { kind: 'view' });
   }
 
-  setAmp(amp) {
-    this.view = { ...this.view, amp: Math.max(0.05, Math.min(1000, amp)) };
+  /**
+   * Amplitude zoom. With `anchor` (a sample value), that value stays at the same height
+   * on screen, as when zooming around the pointer; otherwise the centre value stays put.
+   */
+  setAmp(amp, { anchor } = {}) {
+    const prev = this.view.amp || 1;
+    const next = Math.max(0.05, Math.min(1000, amp));
+    const off = this.view.ampOffset || 0;
+    const at = anchor ?? off;
+    this.view = { ...this.view, amp: next, ampOffset: clampAmpOffset(at - ((at - off) * prev) / next, next) };
+    this.emit('change', { kind: 'view' });
+  }
+
+  /** Vertical scroll while zoomed in on amplitude: the sample value at the lane centre. */
+  setAmpOffset(offset) {
+    const ampOffset = clampAmpOffset(offset, this.view.amp || 1);
+    if (ampOffset === (this.view.ampOffset || 0)) return;
+    this.view = { ...this.view, ampOffset };
     this.emit('change', { kind: 'view' });
   }
 

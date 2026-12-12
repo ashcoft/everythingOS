@@ -50,6 +50,12 @@ export const MAX_PDF_PAGES = 100;
 /** All the files one request carries, as sent (base64): the API refuses a request over 32 MB. */
 export const MAX_REQUEST_FILE_BYTES = 24 * 1024 * 1024;
 export const MAX_TEXT_CHARS = 100000;
+/**
+ * Text files' characters one request carries (about 50k tokens). Every round
+ * of a reply sends them again, and past this a message's files would crowd
+ * its whole turn out of the conversation's budget in later requests.
+ */
+export const MAX_REQUEST_TEXT_CHARS = 200000;
 /** A message's files go with the requests of its own turn and the next two; after that they are named only. */
 export const ATTACHMENT_TURNS = 3;
 
@@ -131,6 +137,63 @@ export function estimatePdfPages(text: string, streams: { data: string; first: n
   return pages.size + loose;
 }
 
+/** Header variables a model needs to read a DXF's geometry: version, units and extents. */
+const DXF_HEADER_VARS = new Set(['$ACADVER', '$INSUNITS', '$MEASUREMENT', '$LUNITS', '$EXTMIN', '$EXTMAX']);
+/** Sections with geometry; the rest (classes, tables, objects, thumbnail) are drawing-program bookkeeping. */
+const DXF_SECTIONS = new Set(['HEADER', 'BLOCKS', 'ENTITIES']);
+
+/**
+ * An ASCII DXF as the model reads it best: each group code with its value on one line, only the
+ * units and extents from the header, the BLOCKS and ENTITIES sections, and without handles, owner
+ * references, subclass markers and application data. A DXF saved by a CAD program is mostly
+ * bookkeeping before its entities (tables, classes, objects): cut at the text limit, the model got
+ * the bookkeeping and none of the geometry. Null when the text is not an ASCII DXF.
+ */
+export function condenseDxf(text: string): string | null {
+  const lines = text.replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
+  if (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
+  if (lines.length < 4 || lines.length % 2) return null;
+  const out: string[] = [];
+  let section = '';
+  let headerVar = '';
+  let inAppGroup = false;
+  let sawSection = false;
+  for (let i = 0; i + 1 < lines.length; i += 2) {
+    const code = Number(lines[i].trim());
+    if (!Number.isInteger(code) || !/^\s*-?\d+\s*$/.test(lines[i])) return null;
+    const value = lines[i + 1].trim();
+    if (code === 0 && value === 'SECTION') {
+      sawSection = true;
+      section = (lines[i + 2]?.trim() === '2' ? lines[i + 3]?.trim() : '') ?? '';
+      if (DXF_SECTIONS.has(section)) out.push(`0 SECTION`, `2 ${section}`);
+      i += 2;
+      continue;
+    }
+    if (code === 0 && value === 'ENDSEC') {
+      if (DXF_SECTIONS.has(section)) out.push('0 ENDSEC');
+      section = '';
+      continue;
+    }
+    if (code === 0 && value === 'EOF') { out.push('0 EOF'); break; }
+    if (!DXF_SECTIONS.has(section)) continue;
+    if (section === 'HEADER') {
+      if (code === 9) headerVar = value;
+      if (DXF_HEADER_VARS.has(headerVar)) out.push(`${code} ${value}`);
+      continue;
+    }
+    // {ACAD_REACTORS … } and other application groups, handles, owners, subclass markers, extended data.
+    if (code === 102) { inAppGroup = value.startsWith('{') && !value.endsWith('}'); continue; }
+    if (inAppGroup) continue;
+    if (code === 5 || code === 105 || code === 100 || code === 330 || code === 360 || code >= 1000) continue;
+    out.push(`${code} ${value}`);
+  }
+  if (!sawSection) return null;
+  return `[DXF condensed for reading: one group code and its value per line; from the header only the version, units ($INSUNITS: 1 in, 4 mm, 5 cm, 6 m) and extents; the BLOCKS and ENTITIES sections; handles, owners and application data left out.]\n${out.join('\n')}`;
+}
+
+/** A DXF saved in binary form, which reads as nothing but noise. */
+export const isBinaryDxf = (head: Uint8Array) => new TextDecoder('latin1').decode(head.subarray(0, 18)) === 'AutoCAD Binary DXF';
+
 const cutText = (s: string, n: number) => (s.length > n ? s.slice(0, n) : s);
 const quoteTag = (s: string) => s.replace(/<(\s*\/?\s*attached_file)\b/gi, '‹$1');
 const quoteName = (s: string) => cutText(String(s ?? '').replace(/["\r\n<>]/g, ' '), 200);
@@ -155,16 +218,19 @@ export const pdfBlock = (data: string): FileBlock => ({ type: 'document', source
 export const sentBytes = (blocks: FileBlock[] = []) => blocks.reduce((n, b) => n + ('source' in b ? b.source.data.length : b.text.length), 0);
 
 const pdfPages = (list: { kind: AttachmentKind; pages?: number }[]) => list.reduce((n, a) => n + (a.kind === 'pdf' ? a.pages || 1 : 0), 0);
+const textChars = (list: { kind: AttachmentKind; chars?: number }[]) => list.reduce((n, a) => n + (a.kind === 'text' ? a.chars || 0 : 0), 0);
 
 /** Whether files fit in one request together. */
 export function attachmentsFit(list: AttachmentMeta[]): boolean {
-  return list.reduce((n, a) => n + a.bytes, 0) <= MAX_REQUEST_FILE_BYTES && pdfPages(list) <= MAX_PDF_PAGES;
+  return list.reduce((n, a) => n + a.bytes, 0) <= MAX_REQUEST_FILE_BYTES && pdfPages(list) <= MAX_PDF_PAGES && textChars(list) <= MAX_REQUEST_TEXT_CHARS;
 }
 
 /** Why a message's files cannot go together, in words for the user, or null when they can. */
 export function attachmentsTooLarge(list: Attachment[]): string | null {
   const pages = pdfPages(list);
   if (pages > MAX_PDF_PAGES) return `These PDFs have about ${pages} pages together; the assistant reads at most ${MAX_PDF_PAGES} with one message. Send some of them with your next message.`;
+  const chars = textChars(list);
+  if (chars > MAX_REQUEST_TEXT_CHARS) return `These text files come to ${chars.toLocaleString('en-US')} characters together; the assistant reads at most ${MAX_REQUEST_TEXT_CHARS.toLocaleString('en-US')} with one message. Send some of them with your next message.`;
   const bytes = list.reduce((n, a) => n + sentBytes(a.blocks), 0);
   if (bytes > MAX_REQUEST_FILE_BYTES) return `These files come to ${formatSize(bytes * 0.75)} together; the assistant takes at most ${formatSize(MAX_REQUEST_FILE_BYTES * 0.75)} with one message. Send some of them with your next message.`;
   return null;
@@ -187,9 +253,9 @@ export function attachmentsGone(list: { name: string }[]): string {
   return `[Attached to this message: ${names}. ${one ? 'It is' : 'They are'} no longer shown; if you need ${one ? 'it' : 'them'} again, ask the user to attach ${one ? 'it' : 'them'} again.]`;
 }
 
-/** About how much of the request an attachment takes, in transcript-budget characters (about four to a token). */
-export function attachmentWeight(a: AttachmentMeta): number {
-  if (a.kind === 'image') return 6400;
-  if (a.kind === 'pdf') return Math.max(1, a.pages || 1) * 8000;
-  return a.chars || 0;
+/** A message's files that the AI service refused: named, and why the model never saw them. */
+export function attachmentsRefused(list: { name: string }[]): string {
+  const names = list.map((a) => quoteName(a.name)).join(', ');
+  const one = list.length === 1;
+  return `[Attached to this message: ${names}. The AI service could not read ${one ? 'it' : 'them'}, so ${one ? 'it was' : 'they were'} not shown to you. Ask the user for what you need from ${one ? 'it' : 'them'}, for example as an image or typed in.]`;
 }

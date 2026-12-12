@@ -17,7 +17,7 @@ import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
  *
  * CompareResult = {
  *   summary: { pages: { old, new }, total, inserted, deleted, replaced, formatting,
- *              pagesAdded, pagesRemoved, pagesMoved, imageChanges },
+ *              pagesAdded, pagesRemoved, pagesMoved, imageChanges, otherChanges },
  *   pages: [{ oldIndex, newIndex, status: 'same'|'changed'|'added'|'removed'|'moved',
  *             notes: string[], changes: Change[] }],
  *   geometry: { old: { view, rotate }[], new: { view, rotate }[] },
@@ -60,7 +60,7 @@ const ASCII_WIDTHS = [
   667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500,
   222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
 ];
-function charWidth(code) {
+export function charWidth(code) {
   if (code >= 32 && code <= 126) return ASCII_WIDTHS[code - 32];
   // CJK, kana and full-width forms are square.
   if ((code >= 0x2e80 && code <= 0x9fff) || (code >= 0xac00 && code <= 0xd7af)) return 1000;
@@ -325,7 +325,7 @@ function graphicsOf(ops) {
 
 /**
  * Read what the comparison needs from every page of a PDF.js document. `renderPage(page, index)`
- * may return a hash of a small rendering, which lets pages without text be told apart.
+ * may return a hash of a small rendering, which tells apart pages without text or with pictures.
  */
 export async function extractComparable(pdf, { signal, onProgress, renderPage } = {}) {
   const pages = new Array(pdf.numPages);
@@ -346,15 +346,22 @@ export async function extractComparable(pdf, { signal, onProgress, renderPage } 
     }
     const view = [...page.view];
     const { width, height } = pageTransform({ view, rotate: page.rotate });
+    const words = wordsOf(content, fonts);
+    const graphics = graphicsOf(ops);
     pages[index] = {
       index,
       view,
       rotate: page.rotate,
       width,
       height,
-      words: wordsOf(content, fonts),
-      ...graphicsOf(ops),
-      renderHash: renderPage ? await renderPage(page, index) : null,
+      words,
+      ...graphics,
+      // Drawing every page would slow a long comparison down; only pages whose words cannot
+      // tell them apart are drawn: those without text, and those with pictures.
+      renderHash:
+        renderPage && (!words.length || graphics.images.length)
+          ? await renderPage(page, index)
+          : null,
     };
     page.cleanup?.();
     onProgress?.({ done: ++done, total: pdf.numPages });
@@ -910,7 +917,9 @@ export async function compareDocuments(oldDoc, newDoc, { signal, onProgress, ren
     const p = oldPages[entry.oldIndex],
       q = newPages[entry.newIndex];
     for (const change of compareImages(p.images, q.images)) add(k, change);
-    const sized = (page) => `${Math.round(page.width)}x${Math.round(page.height)}`;
+    // The page's own size, before its rotation: a page turned a quarter is not resized.
+    const sized = ({ view: [x1, y1, x2, y2] }) =>
+      `${Math.round(Math.abs(x2 - x1))}x${Math.round(Math.abs(y2 - y1))}`;
     if (sized(p) !== sized(q)) entry.notes.push('Page size changed');
     else if ((p.rotate - q.rotate) % 360) entry.notes.push('Page rotation changed');
     if (p.paths !== q.paths || p.pathHash !== q.pathHash)
@@ -930,6 +939,8 @@ export async function compareDocuments(oldDoc, newDoc, { signal, onProgress, ren
     pagesRemoved: 0,
     pagesMoved: 0,
     imageChanges: 0,
+    // Differences of a page as a whole: its size, rotation, drawing, or appearance.
+    otherChanges: 0,
   };
   const counter = {
     insert: 'inserted',
@@ -946,6 +957,7 @@ export async function compareDocuments(oldDoc, newDoc, { signal, onProgress, ren
       change.id = nextId++;
       summary[counter[change.type]]++;
     }
+    summary.otherChanges += entry.notes.length;
     if (entry.status === 'same' && (entry.changes.length || entry.notes.length))
       entry.status = 'changed';
     if (entry.status === 'added') summary.pagesAdded++;
@@ -960,7 +972,8 @@ export async function compareDocuments(oldDoc, newDoc, { signal, onProgress, ren
     summary.imageChanges +
     summary.pagesAdded +
     summary.pagesRemoved +
-    summary.pagesMoved;
+    summary.pagesMoved +
+    summary.otherChanges;
   onProgress?.({ phase: 'compare', done: 1, total: 1 });
   return {
     summary,
@@ -1032,6 +1045,7 @@ export function describeSummary(summary) {
     summary.pagesAdded && plural(summary.pagesAdded, 'page inserted', 'pages inserted'),
     summary.pagesRemoved && plural(summary.pagesRemoved, 'page deleted', 'pages deleted'),
     summary.pagesMoved && plural(summary.pagesMoved, 'page moved', 'pages moved'),
+    summary.otherChanges && plural(summary.otherChanges, 'other change'),
   ].filter(Boolean);
   return `${plural(summary.total, 'change')}: ${parts.join(', ')}`;
 }
@@ -1090,6 +1104,21 @@ const REPORT_COLORS = {
 };
 
 /**
+ * The comparison's date in the reader's own format, in digits the report's standard font can
+ * print. A format still in another script (an Arabic comma, a Korean or Arabic AM/PM) would
+ * print as question marks, so it falls back to a year-month-day date.
+ */
+function reportDate(date, known) {
+  const local = date
+    .toLocaleString(undefined, { numberingSystem: 'latn' })
+    .replace(/[\u200e\u200f\u061c]/g, '')
+    .replace(/\s+/g, ' ');
+  if ([...local].every((ch) => known.has(ch.codePointAt(0)))) return local;
+  const two = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`;
+}
+
+/**
  * A printable summary of a comparison, like Acrobat's compare report: the two files, the
  * counts, and every change listed by page. Returns the PDF bytes.
  */
@@ -1098,13 +1127,23 @@ export async function buildCompareReport(
   { oldName = 'Old', newName = 'New', date = new Date() } = {},
 ) {
   const doc = await PDFDocument.create();
-  const regular = await doc.embedFont(StandardFonts.Helvetica);
-  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  // The app's own text face writes the letters of most European languages, Greek and Cyrillic
+  // among them, where the standard fonts speak WinAnsi only (Western European); without it
+  // (offline, say) the standard fonts still write the report.
+  let regular, bold;
+  try {
+    const { embedFont } = await import('./document.js');
+    [regular, bold] = await Promise.all([embedFont(doc, 'regular'), embedFont(doc, 'bold')]);
+  } catch {
+    regular = await doc.embedFont(StandardFonts.Helvetica);
+    bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  }
   doc.setTitle('Compare report');
   doc.setSubject(`${oldName} compared with ${newName}`);
   doc.setCreator('PDF editor');
-  // The standard fonts speak WinAnsi only; anything else prints as a question mark.
-  const known = new Set(regular.getCharacterSet());
+  // Anything both faces cannot write prints as a question mark.
+  const boldSet = new Set(bold.getCharacterSet());
+  const known = new Set(regular.getCharacterSet().filter((code) => boldSet.has(code)));
   const safe = (text) =>
     [...String(text).replace(/\s+/g, ' ')]
       .map((ch) => (known.has(ch.codePointAt(0)) ? ch : ch === '→' ? '->' : '?'))
@@ -1161,7 +1200,7 @@ export async function buildCompareReport(
   write('Compare report', { font: bold, size: 20, gap: 10 });
   write(`Old file: ${oldName} (${plural(result.summary.pages.old, 'page')})`);
   write(`New file: ${newName} (${plural(result.summary.pages.new, 'page')})`);
-  write(`Compared: ${date.toLocaleString()}`, {
+  write(`Compared: ${reportDate(date, known)}`, {
     color: rgb(0.4, 0.4, 0.4),
     gap: 12,
   });

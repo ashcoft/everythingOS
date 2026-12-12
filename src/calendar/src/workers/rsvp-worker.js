@@ -648,8 +648,48 @@ async function recordAnswer(ctx, found, body) {
     body && typeof body.comment === 'string' ? body.comment.trim().slice(0, MAX_COMMENT) : '';
   const answer = { status, comment, respondedAt: Date.now() };
   await kvOf(ctx).set(respKey(found.eventId, found.email), answer);
+  const previous = found.answer;
   found.answer = answer;
+  if (status !== previous.status || (comment && comment !== previous.comment)) {
+    const sending = notifyHost(ctx, found, answer);
+    if (sending) await sending;
+  }
   return answer;
+}
+
+const ANSWER_VERBS = { accepted: 'accepted', declined: 'declined', tentative: 'said maybe to' };
+
+/**
+ * Tells the host — this worker's owner — that a guest answered, through the
+ * calendar's `calendar` notification channel. Only works while the worker runs
+ * as the app (`forbidden` otherwise), and is rate limited per host; either way
+ * the guest's answer is already saved. Returns a promise only when the runtime
+ * has no waitUntil to finish it after the response.
+ */
+function notifyHost(ctx, found, answer) {
+  const owner = (ctx && ctx.me) || (typeof me !== 'undefined' ? me : null);
+  const notifications = owner && owner.puter && owner.puter.notifications;
+  if (!notifications || typeof notifications.notify !== 'function') return null;
+  const sending = (async () => {
+    const s = found.record.snapshot || {};
+    const guest = (found.record.guests || {})[found.email] || {};
+    const title = `${guest.name || found.email} ${ANSWER_VERBS[answer.status]} ${s.title || 'your event'}`;
+    const text = answer.comment ? `“${answer.comment}”` : fmtWhen(s);
+    await notifications.notify({
+      title: Array.from(title).slice(0, 120).join(''),
+      ...(text ? { text: Array.from(text).slice(0, 240).join('') } : {}),
+      target: `/?event=${encodeURIComponent(found.eventId)}`,
+      data: { eventId: found.eventId },
+      // One per guest per event, so a changed answer replaces the last one.
+      group: `rsvp:${await sha256Hex(found.eventId + '\n' + found.email)}`,
+      channel: 'calendar',
+    });
+  })().catch((err) => console.warn('[calendar] RSVP notification not sent', (err && (err.code || err.error?.code)) || err));
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(sending);
+    return null;
+  }
+  return sending;
 }
 
 /* ---- Guest-facing JSON API ------------------------------------------------ */
@@ -898,7 +938,7 @@ function fmtWhen(s) {
  *     POST /admin/booking/cancel  host cancels; optionally emails the guest
  *
  * KV layout (booking half):
- *   bookw:cfg                 -> { pages, busy, organizerName, organizerEmail,
+ *   bookw:cfg                 -> { pages, busy, organizerName, addressedMail,
  *                                  organizerPicture, hour12, updatedAt }
  *   bookw:bkg:<id>            -> the booking record (incl. tokenHash)
  *   bookw:tok:<sha256(token)> -> { bookingId }
@@ -1236,7 +1276,7 @@ function sanitizeBookingSync(body) {
     pages,
     busy: merged,
     organizerName: str(src.organizerName, 200).trim(),
-    organizerEmail: lowerEmail(src.organizerEmail),
+    addressedMail: Boolean(lowerEmail(src.organizerEmail)),
     organizerPicture: bookPicture(src.organizerPicture),
     hour12: src.hour12 !== false,
     updatedAt: Date.now(),
@@ -1246,13 +1286,13 @@ function sanitizeBookingSync(body) {
 async function loadBookingCfg(kv) {
   const cfg = coerce(await kv.get(BOOK_CFG_KEY));
   if (!cfg || typeof cfg !== 'object') {
-    return { pages: {}, busy: [], organizerName: '', organizerEmail: '', organizerPicture: '', hour12: true };
+    return { pages: {}, busy: [], organizerName: '', addressedMail: false, organizerPicture: '', hour12: true };
   }
   return {
     pages: cfg.pages && typeof cfg.pages === 'object' ? cfg.pages : {},
     busy: Array.isArray(cfg.busy) ? cfg.busy : [],
     organizerName: typeof cfg.organizerName === 'string' ? cfg.organizerName : '',
-    organizerEmail: typeof cfg.organizerEmail === 'string' ? cfg.organizerEmail : '',
+    addressedMail: cfg.addressedMail ?? Boolean(cfg.organizerEmail),
     organizerPicture: typeof cfg.organizerPicture === 'string' ? cfg.organizerPicture : '',
     hour12: cfg.hour12 !== false,
   };
@@ -1719,10 +1759,28 @@ async function sendGuestConfirmMail(ctx, cfg, booking, token, origin) {
   });
 }
 
+/**
+ * The host's addresses, from the owner's session: `organizerEmail` names them
+ * to guests (senderEmail, else the confirmed email) and `hostEmail` takes their
+ * own notices (the confirmed email, else organizerEmail). A synced config only
+ * opts in to mail; an old one's organizer address is never used.
+ */
+async function bookingAddresses(ctx, cfg) {
+  if (!cfg.addressedMail) return { organizerEmail: '', hostEmail: '' };
+  try {
+    const who = await bookOwner(ctx).puter.auth.getUser();
+    const confirmed = who.email_confirmed === true || who.email_confirmed === 1 ? lowerEmail(who.email) : '';
+    const organizerEmail = lowerEmail(who.senderEmail) || confirmed;
+    return { organizerEmail, hostEmail: confirmed || organizerEmail };
+  } catch {
+    return { organizerEmail: '', hostEmail: '' };
+  }
+}
+
 /** New-booking notice to the host (their calendar shows it on next open; this
  *  is the "someone booked you" ping in between). */
 async function sendHostBookedMail(ctx, cfg, page, booking) {
-  if (!cfg.organizerEmail) return false;
+  if (!cfg.hostEmail) return false;
   const when = bookWhen(booking, page.tz, cfg.hour12);
   const who = booking.name ? `${booking.name} (${booking.email})` : booking.email;
   const joinUrl = meetingLink(booking.meetingUrl);
@@ -1753,12 +1811,12 @@ async function sendHostBookedMail(ctx, cfg, page, booking) {
     `<p style="margin:16px 0 0;font-size:13px;color:#6b7280">It will appear on your calendar the next time you open it.</p>` +
     bookFooterHtml() +
     `</div></div>`;
-  return sendBookingMail(ctx, { to: cfg.organizerEmail, subject, text, html, replyTo: booking.email });
+  return sendBookingMail(ctx, { to: cfg.hostEmail, subject, text, html, replyTo: booking.email });
 }
 
 /** Cancellation notice to the host, including a receipt for their own cancellation. */
 async function sendHostCancelMail(ctx, cfg, booking, cancelledBy) {
-  if (!cfg.organizerEmail) return false;
+  if (!cfg.hostEmail) return false;
   const who = booking.name ? `${booking.name} (${booking.email})` : booking.email;
   const hostWhen = bookWhen(booking, (cfg.pages[booking.pageId] || {}).tz || booking.tz, cfg.hour12);
   const hostCancelled = cancelledBy === 'host';
@@ -1767,7 +1825,7 @@ async function sendHostCancelMail(ctx, cfg, booking, cancelledBy) {
     ? `You cancelled the "${booking.pageTitle}" booking with ${who}.`
     : `${who} cancelled their "${booking.pageTitle}" booking.`;
   return sendBookingMail(ctx, {
-    to: cfg.organizerEmail,
+    to: cfg.hostEmail,
     subject: bookLine(`Cancelled: ${booking.name || booking.email} — ${hostWhen}`, 200),
     text: `${intro}\n\nWhen: ${hostWhen}${reason}\n\nThe time is open again, and the event will leave your calendar the next time you open it.`,
     html:
@@ -1990,6 +2048,7 @@ router.post('/admin/booking/cancel', async (ctx) => {
     // pull happened to clean it up.
     emailed = await loadBookingCfg(kv)
       .then(async (cfg) => {
+        Object.assign(cfg, await bookingAddresses(ctx, cfg));
         const guestEmailed = await sendCancelMail(ctx, cfg, booking, 'host', new URL(ctx.request.url).origin).catch(() => false);
         await sendHostCancelMail(ctx, cfg, booking, 'host').catch(() => false);
         return guestEmailed;
@@ -2266,6 +2325,7 @@ router.post('/api/book/:page', async (ctx) => {
   // Mail is best-effort by design, and that has to include THROWING: the
   // booking is committed by now, so a formatting or transport surprise must
   // cost the announcement, not the guest's reply.
+  Object.assign(cfg, await bookingAddresses(ctx, cfg));
   const emailedGuest = await sendGuestConfirmMail(ctx, cfg, booking, token, origin).catch(() => false);
   const emailedHost = await sendHostBookedMail(ctx, cfg, page, booking).catch(() => false);
 
@@ -2302,6 +2362,7 @@ router.post('/api/booking/:token/cancel', async (ctx) => {
   await markBookingCancelled(kv, booking, 'guest', body.reason);
   // Same reasoning as the host route: the cancellation is already recorded, so
   // a mail failure must not answer 500 and tell the guest it didn't happen.
+  Object.assign(cfg, await bookingAddresses(ctx, cfg));
   await sendCancelMail(ctx, cfg, booking, 'guest', new URL(ctx.request.url).origin).catch(() => false);
   return json({ ok: true, booking: guestBookingView(cfg, booking) });
 });

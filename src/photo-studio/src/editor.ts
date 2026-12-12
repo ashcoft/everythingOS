@@ -1,4 +1,4 @@
-import { newDocument, findLayer, allLayers, type PhotoDocument, type Layer } from './model/document';
+import { newDocument, findLayer, allLayers, MAX_LAYERS, type PhotoDocument, type Layer } from './model/document';
 import { ImageEngine } from './engine/engine';
 import { Renderer } from './renderer/renderer';
 import { FreeTransform } from './ui/transform';
@@ -6,15 +6,18 @@ import { selectedRoots, visibleRows } from './model/layers';
 import { layerLock, type LockOperation } from './model/locks';
 import { DocumentSession } from './app/session';
 import { appShell } from './app/shell';
+import { installUserMenu } from './app/user-menu';
 import { MenuBar } from './app/menubar';
 import { Toolbar } from './app/toolbar';
 import { Dock } from './app/dock';
 import { bindCanvas, type CanvasPointer } from './app/pointer';
 import { commands, findCommand, overlays, tools, type Tool } from './app/registry';
 import { brushSizeStep, eventShortcut, platformShortcut } from './app/shortcuts';
+import { SpringTools } from './app/spring-tools';
 import { watchOptionTips } from './app/option-tips';
+import { scrollableRow } from './app/scroll-row';
 import { svg } from './app/icons';
-import { startIdleWork } from './app/lazy';
+import { loadError, startIdleWork } from './app/lazy';
 import { emitActivity } from './app/activity';
 import { rulerTicks, rulerUnitScale } from './ui/rulers';
 import { DocumentView, WindowManager } from './app/views';
@@ -50,7 +53,7 @@ export class Editor {
   transform: FreeTransform;
   // A feature-owned modal edit (advanced transform, crop) that finishes before
   // any other edit and supplies the document shown on the canvas meanwhile.
-  modal?: { document?: PhotoDocument; apply(): void; cancel(): void };
+  modal?: { document?: PhotoDocument; readonly pendingChanges?: boolean; apply(): void | Promise<void>; cancel(): void };
   menubar!: MenuBar;
   toolbar!: Toolbar;
   dock!: Dock;
@@ -72,6 +75,7 @@ export class Editor {
   documentHooks: ((doc: PhotoDocument, before: PhotoDocument) => void)[] = [];
   constructor(public root: HTMLElement) {
     appShell(root);
+    installUserMenu(this);
     this.preferences = readPreferences();
     this.windows = new WindowManager(this);
     this.session = this.newSession();
@@ -81,11 +85,15 @@ export class Editor {
   // ----- Sessions -----
   newSession(doc = newDocument()) {
     const s = new DocumentSession(doc);
+    s.pendingEditsChanged = () => {
+      this.windows.updateDirtyIndicators(s);
+      if (s === this.activeView?.session) this.dock?.update();
+    };
     s.history.limit = this.preferences.historyStates;
     s.history.nonLinear = () => this.preferences.nonLinearHistory;
     s.history.normalize = (d, before) => {
       followLinkedMasks(before, d, s.assets.tiles);
-      this.normalizePixelLayers(d, s.assets);
+      this.normalizePixelLayers(d, s.assets, before);
       for (const hook of this.documentHooks) hook(d, before);
     };
     this.sessions.push(s);
@@ -97,7 +105,17 @@ export class Editor {
     return this.activeView.session;
   }
   set session(s: DocumentSession) {
-    this.setActiveView(this.viewsOf(s).at(-1) ?? this.addView(s));
+    const v = this.viewsOf(s).at(-1) ?? this.addView(s);
+    // A task that opens or creates a document switches to it: the tool ends
+    // its work in the document it was used in, as for a tab switch (work that
+    // takes time keeps to that document itself).
+    const leaving = !!this.transform && !!this.activeView && s !== this.activeView.session && this.sessions.includes(this.activeView.session);
+    if (leaving) {
+      this.transform.apply();
+      void this.activeTool?.deactivate?.(this, 'document');
+    }
+    this.setActiveView(v);
+    if (leaving) this.activeTool?.activate?.(this);
   }
   /** Windows of a document, least recently used first. */
   viewsOf(s: DocumentSession) {
@@ -117,15 +135,34 @@ export class Editor {
     this.activeView = v;
     if (changed && this.windows?.multi) this.windows.layout();
   }
-  /** Make a window active: it receives input and hosts the live canvas. */
+  /** Make a window active: it receives input and hosts the live canvas. The
+   * tool first finishes its work in the document it was used in (committing
+   * text, applying waiting strokes). */
   async activateView(v: DocumentView) {
     if (v === this.activeView || !this.views.includes(v)) return;
+    const turn = ++this.switches;
     this.transform.apply();
-    this.activeTool?.deactivate?.(this);
+    const free = !this.busy;
+    await this.activeTool?.deactivate?.(this, 'document');
+    // Work the tool started as a task of its own.
+    if (free && this.busy) await this.idle;
+    // A later choice (another tab clicked meanwhile) wins.
+    if (turn !== this.switches || v === this.activeView || !this.views.includes(v)) return;
     this.setActiveView(v);
     this.activeTool?.activate?.(this);
     this.view();
     this.update();
+  }
+  private switches = 0;
+  // A window chosen while a task was running; it is shown when the task ends.
+  private pendingView?: DocumentView;
+  /** Show a window the user chose (a tab, a window, the keyboard). While a
+   * task runs the switch waits for it, so the task's edits stay in the
+   * document it started in. */
+  async showView(v: DocumentView) {
+    if (!this.busy) return this.activateView(v);
+    this.pendingView = v;
+    this.message(`“${v.session.doc.name}” is shown when the current task finishes.`);
   }
   /** Close one window; the last window of a document closes the document. */
   async closeView(v: DocumentView) {
@@ -203,15 +240,35 @@ export class Editor {
   }
   // Called after a document tab closes (features drop state tied to it).
   closeHooks: ((s: DocumentSession) => void)[] = [];
-  // Called after a document is saved (the project blob written).
-  saveHooks: ((s: DocumentSession, project: Blob) => void)[] = [];
+  // Called after a document is saved, with the native project that was
+  // written (absent when the file written was a PSD).
+  saveHooks: ((s: DocumentSession, project?: Blob) => void)[] = [];
+  // Called when a save of the document is given up by the user (a question
+  // before writing was cancelled), so a pending close can stop waiting.
+  saveCancelHooks: ((s: DocumentSession) => void)[] = [];
+  /** Edits still held by the active tool, outside the session's history. */
+  hasPendingChanges(s = this.session) {
+    return s === this.session && (this.transform.changed || !!this.modal?.pendingChanges);
+  }
   async closeSession(s: DocumentSession, force = false) {
+    if (!force) {
+      try {
+        await s.waitForEdits();
+      } catch (error) {
+        this.message(error instanceof Error ? error.message : String(error));
+        return false;
+      }
+    }
+    if (!this.sessions.includes(s)) return true;
     if (!force && s.closeHandler) {
       if (!(await s.closeHandler())) return false;
-    } else if (!force && s.dirty) {
-      const { formDialog } = await import('./ui/dialog');
-      if (!(await formDialog(`Close “${s.doc.name}”?`, [], 'Close without saving', 'Unsaved changes will be lost.'))) return false;
+    } else if (!force && (s.dirty || this.hasPendingChanges(s))) {
+      const { saveChangesDialog } = await import('./ui/dialog');
+      const choice = await saveChangesDialog(`Save changes to “${s.doc.name}” before closing?`, 'Your changes will be lost if you don’t save them.');
+      if (choice === 'cancel' || (choice === 'save' && !(await this.saveBeforeClose(s)))) return false;
     }
+    // Another request (a second click on the close button) closed it meanwhile.
+    if (!this.sessions.includes(s)) return true;
     if (s === this.session) {
       this.transform.cancel();
       this.modal?.cancel();
@@ -229,6 +286,47 @@ export class Editor {
     this.fit();
     this.update();
     return true;
+  }
+  /** Save a document that is about to close; resolves whether it was saved.
+   * A first save asks where in a Puter picker that never answers when it is
+   * dismissed, so anything else done in the workspace meanwhile gives up on
+   * closing (the document stays open). */
+  private async saveBeforeClose(s: DocumentSession) {
+    const save = findCommand('file.save');
+    if (!save) return false;
+    if (s !== this.session) await this.switchSession(s);
+    let failed = false;
+    const task = async () => {
+      try {
+        this.transform.apply();
+        await Promise.all([this.modal?.apply(), s.waitForEdits()]);
+        await save.run(this);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    };
+    let saved!: (value: boolean) => void;
+    const answer = new Promise<boolean>((resolve) => (saved = resolve));
+    const hook = (x: DocumentSession) => x === s && saved(true);
+    const other = () => saved(false);
+    const cancelled = (x: DocumentSession) => x === s && saved(false);
+    this.saveHooks.push(hook);
+    this.saveCancelHooks.push(cancelled);
+    try {
+      if (this.busy) await task().catch((error) => this.message(error instanceof Error ? error.message : String(error)));
+      else await this.run(task);
+      if (failed || !this.sessions.includes(s)) return false;
+      if (!s.dirty) return true;
+      document.addEventListener('pointerdown', other, true);
+      document.addEventListener('keydown', other, true);
+      return (await answer) && !s.dirty;
+    } finally {
+      this.saveHooks.splice(this.saveHooks.indexOf(hook), 1);
+      this.saveCancelHooks.splice(this.saveCancelHooks.indexOf(cancelled), 1);
+      document.removeEventListener('pointerdown', other, true);
+      document.removeEventListener('keydown', other, true);
+    }
   }
   /** Session for a newly opened document: reuse an untouched empty workspace. */
   sessionForOpen() {
@@ -340,34 +438,50 @@ export class Editor {
     startIdleWork();
   }
   message(text: string) {
-    this.el('#status').textContent = text;
+    const status = this.el('#status');
+    status.textContent = text;
     const toast = this.el('#toast');
+    // Both are live regions: only one may speak, or screen readers say each
+    // message twice. The toast speaks when the status bar is hidden, which
+    // only full screen mode does (checked without forcing a layout).
+    toast.setAttribute('aria-hidden', String(this.root.dataset.screenMode !== '2'));
     toast.textContent = text;
     toast.hidden = false;
     clearTimeout(this.toastTimer);
     this.toastTimer = window.setTimeout(() => (toast.hidden = true), 5500);
   }
+  // Resolves when the running task ends (or releases the editor).
+  idle: Promise<void> = Promise.resolve();
+  private settle?: () => void;
   async run(task: () => Promise<void>) {
     if (this.busy) return;
     this.busy = true;
+    const idle = (this.idle = new Promise((resolve) => (this.settle = resolve)));
     this.root.setAttribute('aria-busy', 'true');
     try {
       await task();
-    } catch (error) {
+    } catch (thrown) {
+      // Code a task imports itself (not through `lazy`) can fail to load too.
+      const error = loadError(thrown);
       // Messages for the user are plain Errors; anything else is a bug and
       // keeps its stack in the console.
       if (error instanceof TypeError || error instanceof RangeError || error instanceof ReferenceError || error instanceof SyntaxError) console.error(error);
       this.message(error instanceof Error ? error.message : String(error));
     } finally {
-      this.busy = false;
-      this.root.removeAttribute('aria-busy');
+      // Unless the task released the editor and another one runs now.
+      if (this.idle === idle) this.release();
     }
   }
   /** Let the user work while a task waits on something that may never answer
    * (a Puter picker that was dismissed); later steps run through `run` again. */
   release() {
+    if (!this.busy) return;
     this.busy = false;
     this.root.removeAttribute('aria-busy');
+    this.settle?.();
+    const v = this.pendingView;
+    this.pendingView = undefined;
+    if (v && v !== this.activeView && this.views.includes(v)) void this.activateView(v);
   }
   /** Run a registered command by ID (menus, shortcuts, buttons, actions). */
   async runCommand(id: string, arg?: unknown) {
@@ -377,17 +491,21 @@ export class Editor {
       return;
     }
     if (c.enabled && !c.enabled(this)) return;
-    // Saving and exporting read the document directly; commit a pending
-    // transform first so the file matches what is on screen.
-    if (id.startsWith('file.') && !this.toolBusy) {
-      this.transform.apply();
-      this.modal?.apply();
-    }
-    this.recorder?.(id, arg);
     const outer = this.currentCommand;
     this.currentCommand = this.lastCommand = id;
     try {
       await this.run(async () => {
+        // File commands read the document directly. Embedded transforms can
+        // finish asynchronously, so keep the task busy until they commit.
+        if (id.startsWith('file.') && !this.toolBusy) {
+          this.transform.apply();
+          // Observe pending-edit failures before a tool reports and handles
+          // its error; otherwise a failed transform can look complete here.
+          await Promise.all([this.modal?.apply(), this.session.waitForEdits()]);
+        }
+        // Recorded only when it runs: a command skipped because another
+        // task is running must not become an action step.
+        this.recorder?.(id, arg);
         await c.run(this, arg);
         emitActivity({ kind: 'command', id: c.id, arg });
       });
@@ -401,7 +519,20 @@ export class Editor {
   lastCommand?: string;
   // The Actions panel installs a recorder while recording.
   recorder?: (id: string, arg?: unknown) => void;
-  command(label: string, edit: (doc: PhotoDocument) => void, opts: { coalesce?: boolean } = {}) {
+  /** One undo step in the active document, or in `opts.session`: work that
+   * finishes after the user switched documents still edits its own. */
+  command(label: string, edit: (doc: PhotoDocument) => void, opts: { coalesce?: boolean; session?: DocumentSession } = {}) {
+    const s = opts.session;
+    if (s && s !== this.session) {
+      if (!this.sessions.includes(s)) return;
+      s.selections.set(s.doc, [...s.selectedIds]);
+      const before = s.doc;
+      s.history.execute(label, edit, opts.coalesce);
+      if (s.doc !== before) s.hasDocument = true;
+      // Its tab shows the unsaved change.
+      this.windows.renderTabs();
+      return;
+    }
     this.transform.apply();
     this.modal?.apply();
     this.session.selections.set(this.doc, [...this.selectedIds]);
@@ -435,8 +566,14 @@ export class Editor {
     });
   }
   /** Bake pending pixel-layer moves (origin shift) and transforms (resample). */
-  normalizePixelLayers(doc: PhotoDocument, assets: Assets) {
-    for (const l of allLayers(doc.layers)) {
+  normalizePixelLayers(doc: PhotoDocument, assets: Assets, before?: PhotoDocument) {
+    const layers = allLayers(doc.layers);
+    // Guard every local history edit, including insertions outside the Layers
+    // menu. Older projects above the editing limit can still be edited or
+    // reduced; only further growth is refused, before history is committed.
+    if (before && layers.length > MAX_LAYERS && layers.length > allLayers(before.layers).length)
+      throw new Error(`A document can contain up to ${MAX_LAYERS} layers.`);
+    for (const l of layers) {
       if (l.textData) bakeTextScale(l);
       if (l.kind !== 'pixel' || !l.pixels) continue;
       const kind = pixelTransformKind(l);
@@ -447,6 +584,7 @@ export class Editor {
   }
   async render(doc = this.doc) {
     if (!this.renderer) return;
+    this.shown = { doc, session: this.session };
     await this.renderer.render(doc, this.assets);
     // Startup measurements (docs/performance.md) look for the first document frame.
     if (this.hasDocument && !this.firstFrame) {
@@ -455,12 +593,19 @@ export class Editor {
     }
   }
   private firstFrame = false;
+  // The state last drawn on the canvas, which can be a dialog's preview.
+  private shown?: { doc: PhotoDocument; session: DocumentSession };
+  /** The document state the canvas shows (a live preview included). */
+  get shownDoc() {
+    return this.shown?.session === this.session ? this.shown.doc : this.displayDoc;
+  }
   preview(doc: PhotoDocument) {
     this.lastDoc = doc;
     if (this.renderFrame) return;
     this.renderFrame = requestAnimationFrame(() => {
       this.renderFrame = 0;
       const d = this.lastDoc;
+      this.windows.updateDirtyIndicators();
       if (d) void this.render(d).catch((e) => this.message(String(e)));
     });
   }
@@ -479,6 +624,9 @@ export class Editor {
     this.el('.canvas-color-mode').textContent = `${this.colorModeLabel} / ${depth}`;
     this.el('#empty').hidden = this.hasDocument;
     this.root.classList.toggle('no-document', !this.hasDocument);
+    // The start screen covers the document area, and the options it dims
+    // ignore the pointer: the keyboard and screen readers skip them too.
+    for (const sel of ['.document-tabs', '.canvas-area', '#tool-options']) this.el(sel).inert = !this.hasDocument;
     this.windows.renderTabs();
     this.options();
     this.toolbar?.render();
@@ -499,12 +647,33 @@ export class Editor {
     this.el('#tool-name').textContent = tool?.label ?? '';
     this.el('#tool-icon').innerHTML = tool ? svg(tool.icon, 18) : '';
     const el = this.el('#tool-options');
-    let html = '';
-    if (this.transform.active)
-      html = `<span class="transform-label">Free Transform</span><label class="transform-setting"><input id="transform-proportions" type="checkbox" ${this.transform.shared || this.transform.proportional ? 'checked' : ''} ${this.transform.shared ? 'disabled' : ''}>Proportions</label><label class="transform-setting"><input id="transform-snap" type="checkbox" ${this.transform.snapping ? 'checked' : ''}>Snap</label><button data-command="edit.transform-cancel" class="icon-button" title="Cancel transform (Escape)" aria-label="Cancel">${svg('ban', 16)}</button><button data-command="edit.transform-commit" class="icon-button transform-apply" title="Commit transform (Enter)" aria-label="Apply">${svg('check', 16)}</button>`;
-    else html = tool?.options?.(this) ?? '';
-    el.innerHTML = html;
-    if (!this.transform.active) tool?.bindOptions?.({ e: this, el });
+    // Keep native controls mounted when their tool can refresh them in place.
+    const focused = document.activeElement as HTMLInputElement | null;
+    const keep = focused && el.contains(focused) && focused.id ? { id: focused.id, start: caret(focused, 'selectionStart'), end: caret(focused, 'selectionEnd') } : this.optionsTab ? { id: this.optionsTab.id, start: null, end: null } : undefined;
+    if (this.transform.active || !tool?.updateOptions?.({ e: this, el })) {
+      let html = '';
+      if (this.transform.active)
+        html = `<span class="transform-label">Free Transform</span><label class="transform-setting"><input id="transform-proportions" type="checkbox" ${this.transform.shared || this.transform.proportional ? 'checked' : ''} ${this.transform.shared ? 'disabled' : ''}>Proportions</label><label class="transform-setting"><input id="transform-snap" type="checkbox" ${this.transform.snapping ? 'checked' : ''}>Snap</label><button data-command="edit.transform-cancel" class="icon-button" title="Cancel transform (Escape)" aria-label="Cancel">${svg('ban', 16)}</button><button data-command="edit.transform-commit" class="icon-button transform-apply" title="Commit transform (Enter)" aria-label="Apply">${svg('check', 16)}</button>`;
+      else html = tool?.options?.(this) ?? '';
+      el.innerHTML = html;
+      if (!this.transform.active) tool?.bindOptions?.({ e: this, el });
+    }
+    if (keep) {
+      const again = el.querySelector<HTMLInputElement>(`#${CSS.escape(keep.id)}`);
+      again?.focus({ preventScroll: true });
+      if (again && keep.start !== null && keep.end !== null && caret(again, 'selectionStart') !== null) again.setSelectionRange(keep.start, keep.end);
+      // A change committed by Tab rebuilds the bar while the browser moves the
+      // focus to a control that no longer exists; finish the move here.
+      const tab = this.optionsTab;
+      if (tab?.id === keep.id)
+        setTimeout(() => {
+          const now = document.activeElement;
+          if (now && now !== document.body && now.isConnected && now !== again) return;
+          const list = [...el.querySelectorAll<HTMLElement>('input,select,button,textarea,[tabindex]')].filter((x) => x.tabIndex >= 0 && !(x as HTMLInputElement).disabled && x.offsetParent !== null);
+          const at = list.findIndex((x) => x.id === keep.id);
+          list[at + (tab.back ? -1 : 1)]?.focus({ preventScroll: true });
+        });
+    }
     this.el('#viewport').dataset.tool = this.tool;
     this.el('#viewport').style.cursor = this.cursorFor ? this.cursorFor(tool) : (tool?.cursor?.(this) ?? '');
   }
@@ -514,7 +683,7 @@ export class Editor {
     if (!tools.has(id)) return;
     if (this.transform.dragging && !this.transform.active) this.transform.cancel();
     if (id !== this.tool) this.transform.apply();
-    this.activeTool?.deactivate?.(this);
+    void this.activeTool?.deactivate?.(this, 'tool');
     this.tool = id;
     this.toolbar?.select(id);
     this.activeTool?.activate?.(this);
@@ -651,7 +820,9 @@ export class Editor {
     this.root.classList.toggle('rulers-hidden', !this.preferences.showRulers);
     if (this.preferences.showRulers) {
       const unit = rulerUnitScale(this.doc, this.preferences.rulerUnits);
-      setMarkup(this.el('#ruler-x'), rulerTicks(viewport.clientWidth, viewport.clientWidth / 2 + this.pan.x - (this.doc.width * this.zoom * aspect) / 2, this.zoom * aspect, false, unit.x));
+      // A flipped view has the image's left edge, the ruler's zero, on the right.
+      const sx = this.zoom * aspect * (this.activeView.flip ? -1 : 1);
+      setMarkup(this.el('#ruler-x'), rulerTicks(viewport.clientWidth, viewport.clientWidth / 2 + this.pan.x - (this.doc.width * sx) / 2, sx, false, unit.x));
       setMarkup(this.el('#ruler-y'), rulerTicks(viewport.clientHeight, viewport.clientHeight / 2 + this.pan.y - (this.doc.height * this.zoom) / 2, this.zoom, true, unit.y));
     }
     this.screenOverlay();
@@ -690,11 +861,13 @@ export class Editor {
   pointerHooks: ((e: Editor, p: CanvasPointer | undefined) => void)[] = [];
   // Run after preferences change (features/preferences applies them).
   preferenceHooks: ((e: Editor) => void)[] = [];
+  /** Store the preferences; false when the browser refused (full or blocked storage). */
   savePreferences() {
     try {
       localStorage.setItem(PREFERENCES_KEY, JSON.stringify(this.preferences));
+      return true;
     } catch {
-      /* Optional. */
+      return false;
     }
   }
   /** Save and apply changed preferences. */
@@ -706,27 +879,66 @@ export class Editor {
   // ----- Input -----
   private bind() {
     watchOptionTips(this.el('#tool-options'));
+    scrollableRow(this.el('#tool-options'));
+    scrollableRow(this.el('.document-tabs'));
+    this.el('#tool-options').addEventListener(
+      'keydown',
+      (e) => {
+        if (e.key !== 'Tab') return;
+        const id = (e.target as HTMLElement).id;
+        this.optionsTab = id ? { id, back: e.shiftKey } : undefined;
+        setTimeout(() => (this.optionsTab = undefined));
+      },
+      true,
+    );
     this.root.addEventListener('click', (e) => {
       const target = e.target as HTMLElement;
       const close = target.closest<HTMLElement>('[data-close-view]');
       if (close) {
         const v = this.views.find((x) => x.id === close.dataset.closeView);
-        if (v) void this.closeView(v);
+        // Closing waits for the task, which may be working on that document.
+        if (v && this.busy) this.message(`“${v.session.doc.name}” can be closed when the current task finishes.`);
+        else if (v) {
+          // Closed from the keyboard, the focus moves to the tab shown now
+          // instead of falling to the page with the removed button.
+          const keyboard = document.activeElement === close;
+          void this.closeView(v).then((closed) => {
+            const now = document.activeElement;
+            if (!closed || !keyboard || close.isConnected || (now && now !== document.body && now.isConnected)) return;
+            this.root.querySelector<HTMLElement>('.document-tab.focused')?.focus({ preventScroll: true });
+          });
+        }
         e.stopPropagation();
         return;
       }
       const tab = target.closest<HTMLElement>('[data-view]');
       if (tab) {
         const v = this.views.find((x) => x.id === tab.dataset.view);
-        if (v) void this.activateView(v);
+        if (v) void this.showView(v);
         return;
       }
       if (this.busy) return;
       const cmd = target.closest<HTMLElement>('[data-command]');
       if (cmd && !target.closest('.menubar,.context-menu') && !(cmd as HTMLButtonElement).disabled) {
-        void this.runCommand(cmd.dataset.command!, cmd.dataset.arg);
+        // Alt-click runs a button's alternative (New Layer with options).
+        void this.runCommand((e.altKey && cmd.dataset.altCommand) || cmd.dataset.command!, cmd.dataset.arg);
         return;
       }
+    });
+    // Document tabs from the keyboard: arrows (Home, End) move to another
+    // document's tab and show it, Enter or Space shows the focused one. The keys
+    // stay here, so arrows never also nudge a layer.
+    this.root.addEventListener('keydown', (e) => {
+      const tab = (e.target as HTMLElement).closest<HTMLElement>('.document-tab[data-view]');
+      if (!tab || (e.target as HTMLElement).closest('.tab-close') || e.metaKey || e.ctrlKey || e.altKey || !['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Enter', ' '].includes(e.key)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const tabs = [...tab.parentElement!.querySelectorAll<HTMLElement>('.document-tab[data-view]')];
+      const at = tabs.indexOf(tab);
+      const next = e.key === 'Home' ? tabs[0] : e.key === 'End' ? tabs.at(-1)! : e.key === 'ArrowLeft' ? tabs[(at - 1 + tabs.length) % tabs.length] : e.key === 'ArrowRight' ? tabs[(at + 1) % tabs.length] : tab;
+      const v = this.views.find((x) => x.id === next.dataset.view);
+      if (!v) return;
+      void this.showView(v).then(() => this.root.querySelector<HTMLElement>(`.document-tab[data-view="${CSS.escape(v.id)}"]`)?.focus({ preventScroll: true }));
     });
     this.root.addEventListener('change', (e) => {
       const t = e.target as HTMLInputElement;
@@ -739,10 +951,7 @@ export class Editor {
       const input = e.target as HTMLInputElement;
       const files = Array.from(input.files ?? []);
       input.value = '';
-      void this.run(async () => {
-        const { openFile } = await import('./features/files/open');
-        for (const file of files) await openFile(this, file, file.name);
-      });
+      this.openWhenFree(files, false);
     };
     const viewport = this.el('#viewport');
     const workspace = this.el('.workspace');
@@ -761,16 +970,18 @@ export class Editor {
       const files = Array.from(e.dataTransfer.files);
       // Dropping onto the canvas places files into the open document.
       const place = this.hasDocument && !!(e.target as HTMLElement).closest('#viewport');
-      void this.run(async () => {
-        const { openFile } = await import('./features/files/open');
-        for (const f of files) await openFile(this, f, f.name, place);
-      });
+      this.openWhenFree(files, place);
     });
     viewport.addEventListener('contextmenu', (e) => {
       e.preventDefault();
+      if (this.hasDocument && this.activeTool?.contextMenu?.(this, e)) return;
       void import('./app/menubar').then(({ showContextMenu }) => showContextMenu(this, e.clientX, e.clientY, this.canvasContextMenu()));
     });
     document.addEventListener('keydown', (e) => this.keyDown(e));
+    // Spring-loaded tools: using the tool or holding its key returns to the previous tool on release.
+    viewport.addEventListener('pointerdown', () => this.springTools.use(), true);
+    document.addEventListener('keyup', (e) => this.springRelease(e.code));
+    window.addEventListener('blur', () => this.springTools.cancel());
     // Window resizes, panel changes and document window layouts all resize the viewport.
     new ResizeObserver(() => {
       this.view();
@@ -778,12 +989,29 @@ export class Editor {
     }).observe(viewport);
     window.addEventListener('beforeunload', (e) => {
       if (import.meta.env.DEV) return;
-      if (this.sessions.some((s) => s.dirty)) {
+      if (this.sessions.some((s) => s.dirty || s.hasPendingEdits) || this.hasPendingChanges()) {
         e.preventDefault();
         e.returnValue = '';
       }
     });
     this.setTheme(this.preferences.theme);
+  }
+  /** Open (or place) dropped or picked files; while a task runs they wait
+   * for it, so they are neither lost nor mixed into its edits. */
+  private openWhenFree(files: File[], place: boolean) {
+    if (!files.length) return;
+    const open = () =>
+      this.run(async () => {
+        const { openFiles } = await import('./features/files/open');
+        await openFiles(this, files.map((blob) => ({ blob, name: blob.name })), place && this.hasDocument);
+      });
+    if (!this.busy) return void open();
+    const names = files.length === 1 ? files[0].name : `${files.length} files`;
+    this.message(`${names} ${files.length === 1 ? 'opens' : 'open'} when the current task finishes.`);
+    void (async () => {
+      while (this.busy) await this.idle;
+      await open();
+    })();
   }
   canvasContextMenu() {
     const items: string[] = [];
@@ -800,8 +1028,12 @@ export class Editor {
     this.preferences.theme = theme as Preferences['theme'];
     this.preferencesChanged();
   }
+  // The options-bar control Tab is leaving (see options()).
+  private optionsTab?: { id: string; back: boolean };
   private keyDown(e: KeyboardEvent) {
     const target = e.target as HTMLElement;
+    // puter.js's user menu takes its own keys (they arrive from the element).
+    if (target.closest('puter-user-menu')) return;
     if (this.menubar?.isOpen && target.closest('.menubar')) return;
     if (this.transform.active && target.matches('#transform-proportions,#transform-snap') && ['Enter', 'Escape'].includes(e.key)) {
       e.preventDefault();
@@ -810,11 +1042,25 @@ export class Editor {
       this.el('#viewport').focus({ preventScroll: true });
       return;
     }
-    const typing = !!target.closest('input,textarea,select,[contenteditable="true"],[role="slider"]');
+    // A checkbox or radio button (focused by the click that set it) keeps only
+    // the keys it uses itself; tool keys and shortcuts such as Select All work.
+    const toggle = target instanceof HTMLInputElement && (target.type === 'checkbox' || target.type === 'radio');
+    const typing = toggle ? [' ', 'Enter', 'Tab'].includes(e.key) || e.key.startsWith('Arrow') : !!target.closest('input,textarea,select,[contenteditable="true"],[role="slider"]');
     if (target.closest('dialog')) return;
+    // A modal dialog makes the workspace behind it inert: keys that reach the
+    // page (the focus fell off a control the dialog rebuilt, or Tab left its
+    // last control) stay out of the workspace, and Tab goes back into the dialog.
+    if (modalDialogOpen()) return;
+    // Tab navigates focused controls (and the start screen, where the focus
+    // starts on the page); the canvas keeps its hide-panels shortcut.
+    if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey && (target.closest('button,a[href],[tabindex]:not(#viewport)') || !this.hasDocument)) return;
     const shortcut = eventShortcut(e);
-    // Modified shortcuts work while typing in numeric fields; bare keys never do.
-    if (typing && (!shortcut.startsWith('Mod+') || target.closest('textarea,[contenteditable="true"]'))) return;
+    // Modified shortcuts work while typing in numeric fields; bare keys never do,
+    // and the field keeps the keys that edit its own text (select all, copy, cut, paste).
+    // Text fields also keep their own undo, redo and line deletion: Mod+Backspace
+    // in a search box must not fill the layer.
+    const textField = target instanceof HTMLInputElement && /^(text|search|url|email|password|tel)$/.test(target.type);
+    if (typing && (!shortcut.startsWith('Mod+') || /^Mod\+[ACVX]$/.test(shortcut) || target.closest('textarea,[contenteditable="true"]') || (textField && /^Mod\+(Shift\+)?(Z|Y|Backspace|Delete)$/.test(shortcut)))) return;
     if (this.busy) return;
     if (this.activeTool?.keyDown?.(this, e)) {
       e.preventDefault();
@@ -826,11 +1072,18 @@ export class Editor {
       else this.transform.apply();
       return;
     }
+    // While a tool gesture is in progress (the button is still down) shortcuts
+    // wait: undoing, switching tools or closing the document under a stroke
+    // would leave the stroke without its end.
+    if (this.toolBusy) {
+      if (shortcut.startsWith('Mod+')) e.preventDefault();
+      return;
+    }
     if (this.tool === 'move' && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.startsWith('Arrow')) {
       e.preventDefault();
       if (!this.transform.dragging) {
         const step = e.shiftKey ? 10 : 1;
-        this.transform.nudge(e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0, e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0);
+        this.transform.nudge(e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0, e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0, { pixels: true });
       }
       return;
     }
@@ -845,9 +1098,19 @@ export class Editor {
       void this.runCommand(c.id);
       return;
     }
-    if (!e.metaKey && !e.ctrlKey && !e.altKey && /^[A-Z]$/.test(shortcut.replace('Shift+', '')) && this.toolbar.shortcut(shortcut.replace('Shift+', ''), e.shiftKey)) {
-      e.preventDefault();
-      return;
+    if (!e.metaKey && !e.ctrlKey && !e.altKey && /^[A-Z]$/.test(shortcut.replace('Shift+', ''))) {
+      // Holding a tool key keeps the tool only while it is down: auto-repeat
+      // must neither cycle the group nor restart the hold.
+      if (e.repeat && this.springTools.repeat(e.code)) {
+        e.preventDefault();
+        return;
+      }
+      const previous = this.tool;
+      if (this.toolbar.shortcut(shortcut.replace('Shift+', ''), e.shiftKey)) {
+        e.preventDefault();
+        if (!e.repeat) this.springTools.press(e.code, previous, this.tool, performance.now());
+        return;
+      }
     }
     // [ and ] change the brush size of brush-like tools, with Shift the hardness.
     const brush = this.activeTool?.brush;
@@ -878,6 +1141,26 @@ export class Editor {
   }
   // The last number key, for two-digit opacity values.
   private digit?: { n: number; at: number };
+  private springTools = new SpringTools();
+  private springRelease(code: string) {
+    const back = this.springTools.release(code, performance.now());
+    if (!back || !tools.has(back) || modalDialogOpen()) return;
+    // A stroke still in progress ends with the temporary tool first.
+    const restore = () => {
+      if (this.toolBusy) window.setTimeout(restore, 50);
+      else if (this.tool !== back) this.setTool(back);
+    };
+    restore();
+  }
+}
+
+/** A text field's caret position, or null where there is none (number fields, buttons). */
+function caret(el: HTMLInputElement, which: 'selectionStart' | 'selectionEnd'): number | null {
+  try {
+    return typeof el[which] === 'number' ? el[which] : null;
+  } catch {
+    return null;
+  }
 }
 
 // Markup last written by setMarkup, per element. Most updates redraw rulers
@@ -890,6 +1173,14 @@ function setMarkup(el: Element, html: string) {
 }
 
 /** Stored preferences, upgraded from older storage keys. */
+function modalDialogOpen() {
+  try {
+    return !!document.querySelector('dialog:modal');
+  } catch {
+    // Without :modal support, any open dialog counts.
+    return !!document.querySelector('dialog[open]');
+  }
+}
 function readPreferences(): Preferences {
   const get = (key: string) => {
     try {

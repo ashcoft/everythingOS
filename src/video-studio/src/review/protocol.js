@@ -6,6 +6,8 @@
  */
 
 export const PROTOCOL = 1;
+/** Stored comment whose delivery to advanced review cursors still needs a retry. */
+export const COMMENT_DELIVERY_PENDING = 'comment_delivery_pending';
 
 /** Review roles, most capable first. Owners run the worker; commenters comment and reply; viewers watch. */
 export const ROLES = ['owner', 'commenter', 'viewer'];
@@ -22,6 +24,8 @@ export const LIMITS = Object.freeze({
   text: 2000,
   title: 120,
   commentsPerMinute: 12,
+  // Edits, deletes, resolves and reopens: one person flipping a thread could otherwise use up changesPerReview.
+  changesPerMinute: 60,
   changesPerReview: 20000,
   versions: 50,
   members: 200,

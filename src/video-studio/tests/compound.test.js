@@ -1,7 +1,8 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createCompound, breakApart, composeTransform, compoundClips } from '../src/model/compound.js';
-import { addClip, mainTrack, findClip, allClips, splitClip, trimClip, maxDuration, sequenceLength } from '../src/model/timeline.js';
-import { normalizeProject, makeClip } from '../src/model/project.js';
+import { createMulticam, flattenMulticam } from '../src/model/multicam-edit.js';
+import { addClip, mainTrack, findClip, allClips, splitClip, trimClip, maxDuration, sequenceLength, setTransition, deleteClips, MIN_CLIP } from '../src/model/timeline.js';
+import { normalizeProject, makeClip, MAX_COMPOUND_DEPTH, compoundDepth } from '../src/model/project.js';
 import { fixture, clip, onMain, s } from './helpers.js';
 
 const RIPPLE = { ripple: true, linkOverlays: true };
@@ -24,6 +25,51 @@ describe('compound clips', () => {
     expect(comp.sequence.tracks[1].main).toBe(true);
     expect(comp.sequence.tracks[0].clips[0].start).toBe(s(0.5));
     expect(sequenceLength(comp.sequence)).toBe(s(3));
+  });
+
+  it('keeps hidden and muted source tracks that are nested together', () => {
+    const p = fixture();
+    const [video] = onMain(p, clip('video', 0, 4));
+    const music = clip('audio', 0, 4);
+    const title = clip('text', 0, 4);
+    addClip(p, music, FREE);
+    addClip(p, title, FREE);
+    findClip(p, music.id).track.muted = true;
+    findClip(p, title.id).track.hidden = true;
+    const shown = evaluate(p, s(1)).map(l => l.kind);
+    const heard = audibleClips(p).map(x => x.clip.type);
+    const store = new EditorStore(p);
+    store.update('Create compound clip', q => { createCompound(q, [video.id, music.id, title.id], FREE); });
+    expect(evaluate(store.project, s(1)).map(l => l.kind)).toEqual(shown);
+    expect(audibleClips(store.project).map(x => x.clip.type)).toEqual(heard);
+    const loaded = normalizeProject(JSON.parse(JSON.stringify(store.projectForSave())));
+    expect(evaluate(loaded, s(1)).map(l => l.kind)).toEqual(shown);
+    expect(audibleClips(loaded).map(x => x.clip.type)).toEqual(heard);
+    store.undo();
+    expect(findClip(store.project, music.id).track.muted).toBe(true);
+    expect(findClip(store.project, title.id).track.hidden).toBe(true);
+    store.redo();
+    expect(evaluate(store.project, s(1)).map(l => l.kind)).toEqual(shown);
+    expect(audibleClips(store.project).map(x => x.clip.type)).toEqual(heard);
+  });
+
+  it('drops a transition into a clip left outside, which could not be seen or removed', () => {
+    const p = fixture();
+    const [a, b] = onMain(p, clip('video', 0, 2), clip('video', 2, 2));
+    setTransition(p, a.id, 'mix', s(1));
+    const first = createCompound(p, [a.id], RIPPLE);
+    expect(first.sequence.tracks[0].clips[0].transition).toBe(null);
+    // Next to a second compound clip, it would have blended into that one's contents.
+    createCompound(p, [b.id], RIPPLE);
+    expect(evaluate(p, s(2)).some((layer) => layer.kind === 'transition')).toBe(false);
+  });
+
+  it('keeps a transition between two clips nested together', () => {
+    const p = fixture();
+    const [a, b] = onMain(p, clip('video', 0, 2), clip('video', 2, 2));
+    setTransition(p, a.id, 'mix', s(1));
+    const comp = createCompound(p, [a.id, b.id], RIPPLE);
+    expect(comp.sequence.tracks[0].clips[0].transition).toEqual({ id: 'mix', duration: s(1) });
   });
 
   it('refuses base track clips with other base track clips between them', () => {
@@ -73,6 +119,31 @@ describe('compound clips', () => {
     expect(text.start).toBe(0);
     expect(text.duration).toBe(s(2));
     expect(restored.length).toBe(3);
+  });
+
+  it.each([[true, false], [false, true], [true, true]])('preserves the scene when breaking apart flips %s/%s', (flipH, flipV) => {
+    const p = fixture();
+    const [a] = onMain(p, clip('video', 0, 4));
+    Object.assign(a.transform, { x: 0.2, y: -0.3, rotation: 17, scale: 0.7 });
+    const comp = createCompound(p, [a.id], FREE);
+    Object.assign(comp.transform, { x: -0.1, y: 0.1, scale: 0.5, rotation: 35, flipH, flipV });
+    const before = evaluate(p, s(1))[0];
+    breakApart(p, comp.id, FREE);
+    const after = evaluate(p, s(1))[0];
+    for (const key of ['x', 'y', 'scale', 'rotation']) expect(after[key]).toBeCloseTo(before[key]);
+    for (const key of ['flipH', 'flipV']) expect(after[key]).toBe(before[key]);
+  });
+
+  it('leaves out slivers shorter than the shortest clip when broken apart', () => {
+    const p = fixture();
+    const [a, b] = onMain(p, clip('video', 0, 2), clip('video', 2, 2));
+    const comp = createCompound(p, [a.id, b.id], RIPPLE);
+    // Trimmed to start 10 ms before the cut: 10 ms of A shows.
+    trimClip(p, comp.id, 'start', s(1.99), RIPPLE);
+    const out = breakApart(p, comp.id, RIPPLE);
+    expect(out).toHaveLength(1);
+    expect(out[0].duration).toBe(s(2));
+    expect(allClips(p).every((c) => c.duration >= MIN_CLIP)).toBe(true);
   });
 
   it('composes transforms around the frame center', () => {
@@ -224,6 +295,20 @@ describe('project fields while a compound clip is open', () => {
   });
 });
 
+describe('compound clips on locked tracks', () => {
+  it('are not opened for editing', () => {
+    const p = fixture();
+    const [a, b] = onMain(p, clip('video', 0, 2), clip('video', 2, 2));
+    const comp = createCompound(p, [a.id, b.id], RIPPLE);
+    mainTrack(p).locked = true;
+    const store = new EditorStore(p);
+    expect(store.openCompound(comp.id)).toBe(false);
+    expect(store.nest).toHaveLength(0);
+    mainTrack(store.project).locked = false;
+    expect(store.openCompound(comp.id)).toBe(true);
+  });
+});
+
 describe('closing a compound clip that got shorter', () => {
   const setup = (toggles) => {
     const p = fixture();
@@ -255,6 +340,123 @@ describe('closing a compound clip that got shorter', () => {
   });
 });
 
+describe('closing a compound clip whose contents got longer or empty', () => {
+  const setup = (toggles, trimOuter = false) => {
+    const p = fixture();
+    const [, x] = onMain(p, clip('video', 0, 5), clip('video', 5, 4), clip('video', 9, 5));
+    const title = clip('text', 10, 1); // over the last clip
+    addClip(p, title, FREE);
+    const comp = createCompound(p, [x.id], RIPPLE);
+    if (trimOuter) trimClip(p, comp.id, 'end', s(8), RIPPLE);
+    const store = new EditorStore(p, { toggles });
+    store.openCompound(comp.id);
+    return { store, title, comp };
+  };
+  const spansOf = (store) => mainTrack(store.project).clips.map((c) => [c.start / 1e6, c.duration / 1e6]);
+  const extend = (store) => {
+    const inner = mainTrack(store.project).clips[0];
+    store.update('Add', (pp) => void addClip(pp, clip('image', 4, 3), { ...store.opts, main: true }));
+    return inner;
+  };
+
+  it.each([true, false])('autosaves the full extended compound and following clips before it is closed (ripple: %s)', (ripple) => {
+    const { store, title, comp } = setup({ ripple });
+    extend(store);
+    const before = structuredClone(store.project);
+    const outer = structuredClone(store.nest[0].outer);
+    const undoDepth = store.history.undoStack.length;
+    const saved = normalizeProject(store.projectForSave());
+    expect(findClip(saved, comp.id).clip.duration).toBe(s(7));
+    expect(mainTrack(saved).clips.map((c) => [c.start / 1e6, c.duration / 1e6])).toEqual([[0, 5], [5, 7], [12, 5]]);
+    if (ripple) expect(findClip(saved, title.id).clip.start).toBe(s(13));
+    expect(store.project).toEqual(before);
+    expect(store.nest[0].outer).toEqual(outer);
+    expect(store.nest).toHaveLength(1);
+    expect(store.history.undoStack).toHaveLength(undoDepth);
+    store.closeCompound();
+    expect(saved.tracks).toEqual(normalizeProject(store.projectForSave()).tracks);
+  });
+
+  it('keeps an existing outer trim when autosaving extended contents', () => {
+    const { store, comp } = setup({}, true);
+    extend(store);
+    const saved = store.projectForSave();
+    expect(findClip(saved, comp.id).clip.duration).toBe(s(3));
+    expect(mainTrack(saved).clips.map((c) => [c.start / 1e6, c.duration / 1e6])).toEqual([[0, 5], [5, 3], [8, 5]]);
+    store.closeCompound();
+    expect(saved.tracks).toEqual(store.project.tracks);
+  });
+
+  it('propagates autosaved duration changes through multiple open compounds', () => {
+    const p = fixture();
+    const [, target] = onMain(p, clip('video', 0, 5), clip('video', 5, 4), clip('video', 9, 5));
+    const child = createCompound(p, [target.id], RIPPLE);
+    const parent = createCompound(p, [child.id], RIPPLE);
+    const store = new EditorStore(p);
+    store.openCompound(parent.id);
+    store.openCompound(child.id);
+    extend(store);
+    const saved = store.projectForSave();
+    const outer = findClip(saved, parent.id).clip;
+    expect(outer.duration).toBe(s(7));
+    expect(findClip(outer.sequence, child.id).clip.duration).toBe(s(7));
+    expect(mainTrack(saved).clips.map((c) => c.start / 1e6)).toEqual([0, 5, 12]);
+    expect(store.nest).toHaveLength(2);
+    store.closeCompound();
+    store.closeCompound();
+    expect(saved.tracks).toEqual(store.project.tracks);
+  });
+
+  it('autosaves deletion of an emptied compound before it is closed', () => {
+    const { store, comp } = setup({});
+    store.update('Delete', (pp) => deleteClips(pp, allClips(pp).map((c) => c.id), store.opts) > 0);
+    const saved = store.projectForSave();
+    expect(findClip(saved, comp.id)).toBeNull();
+    expect(mainTrack(saved).clips.map((c) => [c.start / 1e6, c.duration / 1e6])).toEqual([[0, 5], [5, 5]]);
+    store.closeCompound();
+    expect(saved.tracks).toEqual(store.project.tracks);
+  });
+
+  it('grows to show what was added at the end, rippling the base track', () => {
+    const { store, title, comp } = setup({});
+    extend(store);
+    store.closeCompound();
+    expect(findClip(store.project, comp.id).clip.duration).toBe(s(7));
+    expect(spansOf(store)).toEqual([[0, 5], [5, 7], [12, 5]]);
+    expect(findClip(store.project, title.id).clip.start).toBe(s(13));
+    store.undo();
+    expect(spansOf(store)).toEqual([[0, 5], [5, 4], [9, 5]]);
+  });
+
+  it('grows without ripple too, moving the clips after it later', () => {
+    const { store } = setup({ ripple: false });
+    extend(store);
+    store.closeCompound();
+    expect(spansOf(store)).toEqual([[0, 5], [5, 7], [12, 5]]);
+    expect(noOverlapsIn(store.project)).toBe(true);
+  });
+
+  it('keeps a trim that ended before its end', () => {
+    const { store } = setup({}, true);
+    extend(store);
+    store.closeCompound();
+    expect(spansOf(store)).toEqual([[0, 5], [5, 3], [8, 5]]);
+  });
+
+  it('goes away when everything inside was deleted', () => {
+    const { store, title, comp } = setup({});
+    store.update('Delete', (pp) => deleteClips(pp, allClips(pp).map((c) => c.id), store.opts) > 0);
+    store.closeCompound();
+    expect(findClip(store.project, comp.id)).toBeNull();
+    expect(spansOf(store)).toEqual([[0, 5], [5, 5]]);
+    expect(findClip(store.project, title.id).clip.start).toBe(s(6));
+    store.undo();
+    expect(findClip(store.project, comp.id)).not.toBeNull();
+  });
+});
+
+const noOverlapsIn = (p) => p.tracks.every((t) => t.clips.every((c, i) => !i || c.start >= t.clips[i - 1].start + t.clips[i - 1].duration - 1));
+
 describe('nested compound clips', () => {
   it('applies the inner compound transform before the outer one', () => {
     const p = fixture();
@@ -269,5 +471,218 @@ describe('nested compound clips', () => {
     expect(layer.x).toBeCloseTo(0.2);
     expect(layer.scale).toBeCloseTo(2);
     expect(rootClip(layer.clip)).toBe(outer);
+  });
+});
+
+describe('nesting depth', () => {
+  it('refuses a compound clip deeper than a saved project keeps, so nothing is lost on reload', () => {
+    const p = fixture();
+    const [c] = onMain(p, clip('video', 0, 2));
+    const store = new EditorStore(p);
+    const limits = [];
+    store.on('limit', (d) => limits.push(d));
+    let id = c.id;
+    const nest = () => {
+      let made = null;
+      const ok = store.update('Create compound clip', (proj) => {
+        made = createCompound(proj, [id], RIPPLE);
+        return Boolean(made);
+      });
+      if (ok) id = made.id;
+      return ok;
+    };
+    for (let i = 0; i < MAX_COMPOUND_DEPTH; i++) expect(nest()).toBe(true);
+    expect(compoundDepth(store.project.tracks)).toBe(MAX_COMPOUND_DEPTH);
+    const steps = store.history.undoStack.length;
+    expect(nest()).toBe(false);
+    expect(limits).toEqual([{ kind: 'compound-depth', max: MAX_COMPOUND_DEPTH }]);
+    expect(compoundDepth(store.project.tracks)).toBe(MAX_COMPOUND_DEPTH);
+    expect(store.history.undoStack.length).toBe(steps);
+    // What is there survives saving and loading whole.
+    const media = (tracks) => tracks.flatMap((t) => t.clips.flatMap((x) => (x.type === 'compound' ? media(x.sequence.tracks) : [x.assetId])));
+    const back = normalizeProject(JSON.parse(JSON.stringify(store.projectForSave())));
+    expect(media(back.tracks)).toEqual(media(store.project.tracks));
+    expect(media(back.tracks)).toHaveLength(1);
+    // Inside an open compound clip the levels above count too.
+    store.openCompound(id);
+    id = store.project.tracks.flatMap((t) => t.clips)[0].id;
+    expect(nest()).toBe(false);
+    expect(limits).toHaveLength(2);
+  });
+});
+
+
+describe('neighboring compounds with different track layouts', () => {
+  it('keeps a later video from inheriting an earlier effect track kind', () => {
+    const p = fixture();
+    const [a, b] = onMain(p, clip('video', 0, 2), clip('video', 2, 2));
+    const fx = clip('effect', 0, 2);
+    addClip(p, fx, FREE);
+    createCompound(p, [a.id, fx.id], FREE);
+    createCompound(p, [b.id], FREE);
+    expect(evaluate(p, s(1)).map(l => l.kind)).toEqual(['media', 'effect']);
+    const second = evaluate(p, s(3));
+    expect(second.map(l => l.kind)).toEqual(['media']);
+    expect(second[0].clip.sourceId).toBe(b.id);
+    expect(audibleClips(p).map(({ clip: c }) => c.sourceId).sort()).toEqual([a.id, b.id].sort());
+  });
+
+  it.each([false, true])('preserves different hidden and mute states after a first compound with hidden=%s', (hidden) => {
+    const p = fixture();
+    const [a, b] = onMain(p, clip('video', 0, 2), clip('video', 2, 2));
+    const first = createCompound(p, [a.id], FREE);
+    const second = createCompound(p, [b.id], FREE);
+    Object.assign(first.sequence.tracks[0], { hidden, muted: hidden });
+    Object.assign(second.sequence.tracks[0], { hidden: !hidden, muted: !hidden });
+    expect(evaluate(p, s(1))).toHaveLength(hidden ? 0 : 1);
+    expect(evaluate(p, s(3))).toHaveLength(hidden ? 1 : 0);
+    expect(audibleClips(p).map(({ clip: c }) => c.sourceId)).toEqual([hidden ? b.id : a.id]);
+    expect(evaluate(p, s(3), { includeHidden: true })).toHaveLength(1);
+  });
+  it('still shares compatible render tracks across many compounds', () => {
+    const p = fixture();
+    const child = clip('video', 0, 1);
+    const sequence = { tracks: [{ id: 'inner', kind: 'video', main: true, clips: [child] }] };
+    for (let i = 0; i < 1000; i++) onMain(p, clip('compound', i, 1, { sequence: structuredClone(sequence) }));
+    const expanded = expandProject(p);
+    expect(expanded.tracks.filter(t => t.virtual)).toHaveLength(1);
+    expect(expanded.tracks.find(t => t.virtual).clips).toHaveLength(1000);
+    expect(evaluate(p, s(999.5)).map(l => l.kind)).toEqual(['media']);
+    expect(expandProject(p)).toBe(expanded);
+  });
+
+});
+
+describe('nested track settings', () => {
+  it('keeps track locks, solo and size when the project is saved and reopened', () => {
+    const p = fixture();
+    const [a] = onMain(p, clip('video', 0, 4));
+    const comp = createCompound(p, [a.id], FREE);
+    const store = new EditorStore(p);
+    store.openCompound(comp.id);
+    store.update('Track settings', q => {
+      Object.assign(q.tracks[0], { locked: true, solo: true, size: 'large' });
+    }, { structural: false });
+    store.closeCompound();
+    const loaded = normalizeProject(JSON.parse(JSON.stringify(store.projectForSave())));
+    expect(mainTrack(loaded).clips[0].sequence.tracks[0]).toMatchObject({ locked: true, solo: true, size: 'large' });
+  });
+
+  it('keeps an inner solo local to its compound after closing it', () => {
+    const p = fixture();
+    const [a] = onMain(p, clip('video', 0, 4));
+    const inside = clip('audio', 0, 4);
+    const outside = clip('audio', 0, 4);
+    addClip(p, inside, FREE);
+    addClip(p, outside, FREE);
+    const comp = createCompound(p, [a.id, inside.id], FREE);
+    const store = new EditorStore(p);
+    store.openCompound(comp.id);
+    store.update('Solo inner music', q => { q.tracks.find(t => t.kind === 'audio').solo = true; }, { structural: false });
+    expect(audibleClips(store.project).map(x => x.clip.id)).toEqual([inside.id]);
+    store.closeCompound();
+    const heard = audibleClips(store.project).map(x => x.clip.sourceId || x.clip.id).sort();
+    expect(heard).toEqual([inside.id, outside.id].sort());
+    const loaded = normalizeProject(JSON.parse(JSON.stringify(store.projectForSave())));
+    expect(audibleClips(loaded).map(x => x.clip.sourceId || x.clip.id).sort()).toEqual(heard);
+    findClip(loaded, outside.id).track.solo = true;
+    loaded.modified++;
+    expect(audibleClips(loaded).map(x => x.clip.sourceId || x.clip.id)).toEqual([outside.id]);
+    findClip(loaded, outside.id).track.solo = false;
+    mainTrack(loaded).solo = true;
+    loaded.modified++;
+    expect(audibleClips(loaded).map(x => x.clip.sourceId || x.clip.id)).toEqual([inside.id]);
+    mainTrack(loaded).muted = true;
+    loaded.modified++;
+    expect(audibleClips(loaded)).toEqual([]);
+  });
+});
+
+
+describe('compound render cache invalidation', () => {
+  it('reflects consecutive edits made in the same millisecond', () => {
+    const p = fixture();
+    const [a] = onMain(p, clip('video', 0, 4));
+    const comp = createCompound(p, [a.id], FREE);
+    const store = new EditorStore(p);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(p.modified);
+    try {
+      expect(evaluate(store.project, s(1))).toHaveLength(1);
+      expect(audibleClips(store.project)).toHaveLength(1);
+      store.update('Hide and mute track', q => {
+        mainTrack(q).hidden = true;
+        mainTrack(q).muted = true;
+      }, { structural: false });
+      expect(evaluate(store.project, s(1))).toHaveLength(0);
+      expect(audibleClips(store.project)).toHaveLength(0);
+      store.update('Show and unmute track', q => {
+        mainTrack(q).hidden = false;
+        mainTrack(q).muted = false;
+      }, { structural: false });
+      expect(evaluate(store.project, s(1))).toHaveLength(1);
+      expect(audibleClips(store.project)).toHaveLength(1);
+      store.openCompound(comp.id);
+      store.update('Move nested video', q => { mainTrack(q).clips[0].transform.x = 0.3; }, { structural: false });
+      store.closeCompound();
+      expect(evaluate(store.project, s(1))[0].x).toBeCloseTo(0.3);
+      store.undo();
+      expect(evaluate(store.project, s(1))[0].x).toBeCloseTo(0);
+      store.redo();
+      expect(evaluate(store.project, s(1))[0].x).toBeCloseTo(0.3);
+      expect(expandProject(store.project)).toBe(expandProject(store.project));
+    } finally {
+      now.mockRestore();
+    }
+  });
+});
+
+
+describe('flattened compound appearance', () => {
+  it.each(['compound', 'multicam'])('preserves inherited blend modes when flattening a %s', type => {
+    const p = fixture();
+    const [a] = onMain(p, clip('video', 0, 4));
+    const b = clip('video', 0, 4);
+    addClip(p, b, FREE);
+    const c = type === 'compound' ? createCompound(p, [a.id, b.id], FREE) : createMulticam(p, [a.id, b.id], FREE);
+    c.blend = 'multiply';
+    const before = evaluate(p, s(1)).map(l => l.blend);
+    if (type === 'compound') breakApart(p, c.id, FREE);
+    else flattenMulticam(p, c.id);
+    expect(evaluate(p, s(1)).map(l => l.blend)).toEqual(before);
+    const loaded = normalizeProject(JSON.parse(JSON.stringify(p)));
+    expect(evaluate(loaded, s(1)).map(l => l.blend)).toEqual(before);
+  });
+
+  it('keeps a child blend override when breaking apart', () => {
+    const p = fixture();
+    const [a] = onMain(p, clip('video', 0, 4));
+    a.blend = 'screen';
+    const c = createCompound(p, [a.id], FREE);
+    c.blend = 'multiply';
+    const before = evaluate(p, s(1))[0].blend;
+    breakApart(p, c.id, FREE);
+    expect(evaluate(p, s(1))[0].blend).toBe(before);
+  });
+});
+
+
+describe('disabled compounds', () => {
+  it.each(['compound', 'multicam'])('stays disabled when flattening a %s', type => {
+    const p = fixture();
+    const [a] = onMain(p, clip('video', 0, 4));
+    const b = clip('video', 0, 4);
+    addClip(p, b, FREE);
+    const c = type === 'compound' ? createCompound(p, [a.id, b.id], FREE) : createMulticam(p, [a.id, b.id], FREE);
+    c.disabled = true;
+    expect(evaluate(p, s(1))).toEqual([]);
+    expect(audibleClips(p)).toEqual([]);
+    if (type === 'compound') breakApart(p, c.id, FREE);
+    else flattenMulticam(p, c.id);
+    expect(evaluate(p, s(1))).toEqual([]);
+    expect(audibleClips(p)).toEqual([]);
+    expect(allClips(p).every(c => c.disabled)).toBe(true);
+    const loaded = normalizeProject(JSON.parse(JSON.stringify(p)));
+    expect(evaluate(loaded, s(1))).toEqual([]);
+    expect(audibleClips(loaded)).toEqual([]);
   });
 });

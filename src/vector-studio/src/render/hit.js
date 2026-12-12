@@ -5,7 +5,7 @@
  * isPointInStroke on the cached Path2D objects, after a cheap bounds reject,
  * so clicking matches what is drawn (curves, joins, fill rule).
  */
-import { shapePathOf, renderPathOf } from './draw.js';
+import { shapePathOf, renderPathOf, clipCovers } from './draw.js';
 import { liveDef, liveArtwork } from '../model/live.js';
 import { visualBounds, nodeBounds, rectsIntersect, inflate, unionRect } from '../model/geometry.js';
 import { flattenPath } from '../model/bezier.js';
@@ -57,9 +57,19 @@ function hitShape(doc, node, x, y, tol, outline, fillOnly) {
   const rule = node.fillRule || 'nonzero';
   if (filled && ctx.isPointInPath(path, x, y, rule)) return true;
   if (fillOnly) return false;
-  ctx.lineWidth = Math.max(outline ? 0 : node.stroke ? node.strokeWidth || 0 : 0, tol * 2);
+  const w = outline || !node.stroke ? 0 : node.strokeWidth || 0;
   ctx.lineJoin = node.strokeJoin || 'miter';
   ctx.lineCap = node.strokeCap || 'butt';
+  // A stroke aligned inside or outside a closed shape covers a full width on one side of the path.
+  const align = w > tol * 2 && (node.type === 'compound' || node.closed) ? node.strokeAlign : null;
+  if (align === 'inside' || align === 'outside') {
+    ctx.lineWidth = tol * 2;
+    if (ctx.isPointInStroke(path, x, y)) return true;
+    ctx.lineWidth = w * 2;
+    const inside = ctx.isPointInPath(path, x, y, rule);
+    return inside === (align === 'inside') && ctx.isPointInStroke(path, x, y);
+  }
+  ctx.lineWidth = Math.max(w, tol * 2);
   return ctx.isPointInStroke(path, x, y);
 }
 
@@ -88,8 +98,8 @@ function liveHit(doc, node, x, y, tol, opts) {
     const real = doc.get(n.id) === n && n.parent === node.id;
     if (real) {
       if (n.hidden || n.locked || (opts.skip && opts.skip.has(n.id))) continue;
-      if (n.type === 'group' || liveDef(n)) {
-        const r = n.type === 'group' ? hitChildren(doc, n, x, y, tol, opts) : hitNode(doc, n, x, y, tol, opts) ? n : null;
+      if (n.type === 'group') {
+        const r = hitChildren(doc, n, x, y, tol, opts);
         if (r) return r;
       } else if ((!opts.filter || opts.filter(n)) && hitNode(doc, n, x, y, tol, opts)) return n;
       continue;
@@ -98,8 +108,10 @@ function liveHit(doc, node, x, y, tol, opts) {
     if (!v) continue;
     // A generated copy that names its source (effects on a group) picks that object.
     const src = v.source ? doc.get(v.source) : null;
-    if (src && !src.locked && !src.hidden) return src;
-    return firstLeaf(doc, node) || node;
+    const pick = src && !src.locked && !src.hidden ? src : firstLeaf(doc, node) || node;
+    // A filter passes over the whole live object (e.g. outside isolation mode).
+    if (opts.filter && !opts.filter(pick)) continue;
+    return pick;
   }
   return null;
 }
@@ -117,7 +129,7 @@ function firstLeaf(doc, node) {
   return null;
 }
 
-function clipContains(doc, group, x, y) {
+function clipContains(doc, group, x, y, tol) {
   const mask = doc.get(group.children[group.children.length - 1]);
   if (!mask) return true;
   if (mask.type === 'path' || mask.type === 'compound') {
@@ -125,7 +137,10 @@ function clipContains(doc, group, x, y) {
     return hctx().isPointInPath(path, x, y, mask.fillRule || 'nonzero');
   }
   const b = nodeBounds(doc, mask);
-  return b ? x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h : true;
+  if (!b) return true;
+  if (x < b.x || x > b.x + b.w || y < b.y || y > b.y + b.h) return false;
+  // Type and groups clip to their glyphs and parts, not their bounding box.
+  return mask.type === 'text' || mask.type === 'group' ? clipCovers(doc, mask, x, y, tol) : true;
 }
 
 /**
@@ -179,11 +194,13 @@ function layerStackHit(doc, layer, x, y, tol, opts) {
 
 function hitChildren(doc, container, x, y, tol, opts) {
   const kids = container.children;
+  const isClip = container.type === 'group' && container.clip && kids.length && !liveDef(container);
   if (container.type === 'group' && container.clip && kids.length) {
-    if (!clipContains(doc, container, x, y)) {
-      // The clipping path's own outline is still clickable.
+    if (!clipContains(doc, container, x, y, tol)) {
+      // The clipping path's own outline is still clickable (type only on its glyphs, tested above).
       const mask = doc.get(kids[kids.length - 1]);
-      if (mask && !mask.hidden && !mask.locked && hitNode(doc, mask, x, y, tol, { outline: true })) return mask;
+      const pickable = mask && mask.type !== 'text' && !mask.hidden && !mask.locked;
+      if (pickable && hitNode(doc, mask, x, y, tol, { outline: true })) return mask;
       return null;
     }
   }
@@ -194,6 +211,41 @@ function hitChildren(doc, container, x, y, tol, opts) {
     if (liveDef(n) && n.type !== 'path' && n.type !== 'compound') {
       const r = liveHit(doc, n, x, y, tol, opts);
       if (r) return r;
+      continue;
+    }
+    if (
+      isClip &&
+      i === kids.length - 1 &&
+      (n.type === 'group' || n.type === 'path' || n.type === 'compound')
+    ) {
+      // The clipping path paints no fill (a path's stroke is drawn over the contents):
+      // only its outline and stroke are clickable, not the area that shows the contents.
+      if (n.type === 'group') {
+        const r = hitChildren(doc, n, x, y, tol, { ...opts, outline: true });
+        if (r) return r;
+        continue;
+      }
+      if (n.type === 'compound' && opts.intoCompound) {
+        if (!hitNode(doc, { ...n, fill: null }, x, y, tol, opts)) continue;
+        for (let j = n.children.length - 1; j >= 0; j--) {
+          const c = doc.get(n.children[j]);
+          if (
+            c &&
+            hitNode(
+              doc,
+              { ...c, fill: null, stroke: n.stroke, strokeWidth: n.strokeWidth },
+              x,
+              y,
+              tol,
+              { outline: true },
+            )
+          )
+            return c;
+        }
+        return n;
+      }
+      if (opts.filter && !opts.filter(n)) continue;
+      if (hitNode(doc, { ...n, fill: null }, x, y, tol, opts)) return n;
       continue;
     }
     if (n.type === 'group') {
@@ -265,8 +317,60 @@ export function nodeTouchesRect(doc, node, r) {
   return true; // text, image: bounds overlap is enough
 }
 
-/** Leaves (and compounds) whose geometry touches a rect. */
-export function marqueeHits(doc, r, { intoCompound = false, includeLocked = false } = {}) {
+/** Does segment a-b cross a convex polygon (an endpoint inside, or an edge crossing)? */
+function segTouchesPoly(ax, ay, bx, by, poly) {
+  if (pointInPolygon(ax, ay, poly) || pointInPolygon(bx, by, poly)) return true;
+  const cross = (px, py, qx, qy, rx, ry) => (qx - px) * (ry - py) - (qy - py) * (rx - px);
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const c = poly[j];
+    const d = poly[i];
+    const d1 = cross(c.x, c.y, d.x, d.y, ax, ay);
+    const d2 = cross(c.x, c.y, d.x, d.y, bx, by);
+    const d3 = cross(ax, ay, bx, by, c.x, c.y);
+    const d4 = cross(ax, ay, bx, by, d.x, d.y);
+    if (d1 * d2 <= 0 && d3 * d4 <= 0 && (d1 !== 0 || d2 !== 0)) return true;
+  }
+  return false;
+}
+
+/**
+ * Does a node's geometry touch a convex quad (a marquee dragged in a rotated
+ * view)? `r` is the quad's bounding box.
+ */
+export function nodeTouchesQuad(doc, node, quad, r) {
+  if (!nodeTouchesRect(doc, node, r)) return false;
+  const b = nodeBounds(doc, node);
+  const corners = [[b.x, b.y], [b.x + b.w, b.y], [b.x + b.w, b.y + b.h], [b.x, b.y + b.h]];
+  if (corners.every(([x, y]) => pointInPolygon(x, y, quad))) return true;
+  const c = { x: (quad[0].x + quad[2].x) / 2, y: (quad[0].y + quad[2].y) / 2 };
+  if (node.type === 'path') {
+    const pts = flattenPath(node.anchors, node.closed, 0.5);
+    for (let i = 0; i < pts.length - 1; i++) if (segTouchesPoly(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y, quad)) return true;
+    if (pts.length === 1) return pointInPolygon(pts[0].x, pts[0].y, quad);
+    return Boolean(node.fill && node.closed) && hctx().isPointInPath(shapePathOf(doc, node), c.x, c.y);
+  }
+  if (node.type === 'compound') {
+    for (const id of node.children) {
+      const cn = doc.get(id);
+      if (cn && nodeTouchesQuad(doc, { ...cn, fill: null }, quad, r)) return true;
+    }
+    return Boolean(node.fill) && hctx().isPointInPath(shapePathOf(doc, node), c.x, c.y, node.fillRule || 'nonzero');
+  }
+  // Text, images: their bounds overlap the quad.
+  for (let i = 0; i < 4; i++) {
+    const [ax, ay] = corners[i];
+    const [bx, by] = corners[(i + 1) % 4];
+    if (segTouchesPoly(ax, ay, bx, by, quad)) return true;
+  }
+  return pointInPolygon(c.x, c.y, corners.map(([x, y]) => ({ x, y })));
+}
+
+/**
+ * Leaves (and compounds) whose geometry touches a rect, or with `quad` (four
+ * document points of a marquee in a rotated view, `r` being their bounds) that quad.
+ */
+export function marqueeHits(doc, r, { intoCompound = false, includeLocked = false, quad = null } = {}) {
+  const touches = quad ? (n) => nodeTouchesQuad(doc, n, quad, r) : (n) => nodeTouchesRect(doc, n, r);
   const out = [];
   const visit = (container) => {
     const isClip = container.type === 'group' && container.clip;
@@ -281,11 +385,11 @@ export function marqueeHits(doc, r, { intoCompound = false, includeLocked = fals
       if (n.type === 'compound' && intoCompound) {
         for (const c of n.children) {
           const cn = doc.get(c);
-          if (cn && nodeTouchesRect(doc, { ...cn, fill: null }, r)) out.push(cn);
+          if (cn && touches({ ...cn, fill: null })) out.push(cn);
         }
         continue;
       }
-      if (nodeTouchesRect(doc, n, r)) out.push(n);
+      if (touches(n)) out.push(n);
     }
     return isClip;
   };

@@ -3,8 +3,9 @@
 // 'change' events) so shared panels and commands work with it, and adds clip
 // and track selection, drag previews and a media pool.
 //
-// The media pool maps source ids to { id, name, channels (at the session
-// rate), sampleRate (of the original file), docId (linked AudioFile, if
+// The media pool maps source ids to { id, name, channels (at channelRate),
+// channelRate (the session rate used to prepare them), sampleRate (of the
+// original file), docId (linked AudioFile, if
 // open), path (Puter path when saved), offline }. It is not part of the undo
 // state: sources only ever get added, and edits in the Waveform editor flow
 // into the clips that use them.
@@ -14,10 +15,22 @@ import { History } from '../lib/history.js';
 import { createSessionState, sessionLength, findClip, findTrack, expandGroups, uid, frontOrder, bringToFront, clipEnd } from './session-edits.js';
 import { markerOptions, markersOnlyChange } from './markers.js';
 import { videoEnd } from './session-video.js';
+import { captureSessionState, savedAudioMatches, savedVideoMatches, savedSessionSnapshot } from './session-snapshot.js';
 
 let nextId = 1;
 
+/** Ids of the clips on tracks hidden in the Multitrack editor. */
+function hiddenClipIds(state) {
+  const tracks = new Set(state.tracks.filter((t) => t.hidden).map((t) => t.id));
+  if (!tracks.size) return new Set();
+  return new Set(state.clips.filter((c) => tracks.has(c.trackId)).map((c) => c.id));
+}
+
 export class Session extends Emitter {
+  savedStateKnown = true;
+  #savedMedia = null;
+  #checkedPoolVersion = -1;
+  #audioMatches = true;
   /**
    * @param {object} o
    * @param {string} o.name
@@ -33,10 +46,14 @@ export class Session extends Emitter {
     this.source = source;
     this.info = { bitDepth, format: 'asesx' };
     this.pool = new Map();
+    /** Source ids the session keeps without clips (open files it was saved with). */
+    this.referencedSources = new Set();
     this.history = new History(state || createSessionState({ sampleRate, bitDepth, tracks, template, autoCrossfade, masterChannels }), { label: 'New Session' });
     this.savedState = this.history.state;
     this.history.on('change', () => {
       this.previewState = null;
+      // Selected keyframes are indices into an envelope: any change (undo, a trim) may move them.
+      this.selectedKeys = null;
       this.#pruneSelection();
       this.clampView();
       this.emit('change', { kind: 'history' });
@@ -87,7 +104,16 @@ export class Session extends Emitter {
   }
 
   get dirty() {
-    return this.state !== this.savedState;
+    if (!this.savedStateKnown) return true;
+    if (this.state !== this.savedState) return true;
+    if (!this.#savedMedia) return false;
+    // Linked waveform edits can change audio without changing the timeline.
+    // Recheck sources only when the pool changes, not on every UI refresh.
+    if (this.#checkedPoolVersion !== this.poolVersion) {
+      this.#audioMatches = savedAudioMatches(this, this.#savedMedia);
+      this.#checkedPoolVersion = this.poolVersion;
+    }
+    return !this.#audioMatches || !savedVideoMatches(this, this.#savedMedia);
   }
 
   get hasSelection() {
@@ -98,9 +124,33 @@ export class Session extends Emitter {
     return null;
   }
 
-  markSaved() {
-    this.savedState = this.state;
+  /** Marks `state` (by default the current one) as what the file holds. */
+  markSaved(state = this.state, media = state ? captureSessionState(this, state) : null) {
+    this.savedStateKnown = true;
+    this.savedState = state;
+    this.#savedMedia = media;
+    this.#checkedPoolVersion = -1;
     this.emit('change', { kind: 'saved' });
+  }
+
+  /** A completed write may have replaced this file, but its alias is unresolved. */
+  invalidateSaved() {
+    this.savedStateKnown = false;
+    this.emit('change', { kind: 'saved' });
+  }
+
+  /** Revert also restores saved media without changing linked waveform history. */
+  revertToSaved() {
+    if (!this.savedStateKnown) return;
+    let state = this.savedState;
+    if (!state) { this.history.goTo(0); return; }
+    if (this.#savedMedia && (!savedAudioMatches(this, this.#savedMedia) || !savedVideoMatches(this, this.#savedMedia))) {
+      state = savedSessionSnapshot(this, { ...this.#savedMedia, state }).state;
+    }
+    const index = this.history.entries.findIndex((e) => e.state === state);
+    if (index >= 0) this.history.goTo(index);
+    else this.apply('Revert', state);
+    this.markSaved(state);
   }
 
   /**
@@ -219,8 +269,13 @@ export class Session extends Emitter {
 
   // -------------------------------------------------------- clip selection
 
-  /** Selects clips (expanding to whole groups). `mode`: 'set' | 'add' | 'toggle'. */
+  /**
+   * Selects clips (expanding to whole groups). `mode`: 'set' | 'add' | 'toggle'.
+   * Clips on hidden tracks cannot be seen, so they are only selected as part of a group.
+   */
   selectClips(ids, mode = 'set') {
+    const hidden = hiddenClipIds(this.state);
+    if (hidden.size) ids = ids.filter((id) => !hidden.has(id));
     const expanded = this.groupsSuspended ? [...new Set(ids)] : expandGroups(this.state, ids);
     if (ids.length) this.focusClipId = ids[0];
     let next;
@@ -243,22 +298,39 @@ export class Session extends Emitter {
     this.emit('change', { kind: 'clip-selection' });
   }
 
-  /** Selected clips that still exist, in timeline order. */
+  /** Selected clips that still exist, in timeline order (a new array each time). */
   get clipSelection() {
-    return this.state.clips.filter((c) => this.selectedClips.has(c.id)).sort((a, b) => a.start - b.start);
+    // Menus ask for it once per command: sort once per clip list and selection.
+    const c = this.#selectionCache;
+    const set = this.selectedClips;
+    if (c && c.clips === this.state.clips && c.set === set && c.size === set.size) return c.list.slice();
+    const list = this.state.clips.filter((x) => set.has(x.id)).sort((a, b) => a.start - b.start);
+    this.#selectionCache = { clips: this.state.clips, set, size: set.size, list };
+    return list.slice();
   }
+
+  #selectionCache = null;
 
   #pruneSelection() {
     const ids = new Set(this.state.clips.map((c) => c.id));
     for (const id of [...this.selectedClips]) if (!ids.has(id)) this.selectedClips.delete(id);
+    // A hidden track's clips leave the selection, unless a shown clip's group keeps them.
+    if (this.selectedClips.size) {
+      const hidden = hiddenClipIds(this.state);
+      if ([...this.selectedClips].some((id) => hidden.has(id))) {
+        const shown = [...this.selectedClips].filter((id) => !hidden.has(id));
+        const keep = new Set(this.groupsSuspended ? shown : expandGroups(this.state, shown));
+        for (const id of [...this.selectedClips]) if (!keep.has(id)) this.selectedClips.delete(id);
+      }
+    }
     if (this.selectedTrack && !findTrack(this.state, this.selectedTrack)) this.selectedTrack = this.state.tracks[0]?.id || null;
   }
 
   // ---------------------------------------------------------------- pool
 
   /** Adds media to the pool; returns the source id. */
-  addSource({ id = uid('src'), name, channels, sampleRate = this.sampleRate, docId = null, path = null, offline = false }) {
-    this.pool.set(id, { id, name, channels, sampleRate, docId, path, offline });
+  addSource({ id = uid('src'), name, channels, sampleRate = this.sampleRate, channelRate = this.sampleRate, docId = null, path = null, offline = false, file, frames, channelCount }) {
+    this.pool.set(id, { id, name, channels, sampleRate, channelRate, docId, path, offline, file, frames, channelCount });
     this.poolVersion++;
     return id;
   }
@@ -267,6 +339,7 @@ export class Session extends Emitter {
   updateSource(id, patch) {
     const src = this.pool.get(id);
     if (!src) return;
+    if (!this.#savedMedia) this.#savedMedia = captureSessionState(this, this.savedState || this.state);
     this.pool.set(id, { ...src, ...patch });
     this.poolVersion++;
     this.emit('change', { kind: 'graph' });
@@ -274,12 +347,12 @@ export class Session extends Emitter {
 
   sourceLength(id) {
     const src = this.pool.get(id);
-    return src?.channels?.[0]?.length ?? 0;
+    return src?.channels?.[0]?.length ?? src?.frames ?? 0;
   }
 
   /** Source ids referenced by any clip in any history step (what a save must keep). */
   usedSources() {
-    const used = new Set();
+    const used = new Set(this.referencedSources);
     for (const e of this.history.entries) {
       for (const c of e.state.clips) {
         used.add(c.sourceId);

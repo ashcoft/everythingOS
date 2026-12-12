@@ -29,7 +29,11 @@ self.onmessage = (e) => {
     }
   } else if (m.type === 'cancel') {
     const job = jobs.get(m.id);
-    if (job) job.cancelled = true;
+    if (job) {
+      job.cancelled = true;
+      for (const resume of job.waiting.values()) resume();
+      job.waiting.clear();
+    }
   }
 };
 
@@ -51,12 +55,20 @@ async function run({ id, graph, start, end, module, block = 8192 }) {
     const scratch = createScratch(block);
     const total = end - start;
     let lastProgress = 0;
+    let lastYield = performance.now();
     for (let at = start; at < end; at += block) {
+      // Cached chunks and silent tails only await resolved promises. Yield
+      // periodically to the task queue so incoming Cancel messages can run.
+      if (performance.now() - lastYield >= 32) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        lastYield = performance.now();
+      }
       if (job.cancelled) throw new Error('cancelled');
       const n = Math.min(block, end - at);
       await ensureChunks(id, job, graph, at, n);
+      if (job.cancelled) throw new Error('cancelled');
       const out = Array.from({ length: graph.surround ? 6 : 2 }, () => new Float32Array(n));
-      renderBlock(graph, job.store, at, n, out, scratch, { runFx: host ? (chain, buf, f) => host.run(chain, buf, f) : null });
+      renderBlock(graph, job.store, at, n, out, scratch, { runFx: host ? (chain, buf, f, at) => host.run(chain, buf, f, at) : null });
       self.postMessage({ type: 'data', id, at: at - start, channels: out }, out.map((c) => c.buffer));
       dropBehind(job, graph, at);
       const done = at + n - start;
@@ -102,16 +114,24 @@ function ensureChunks(id, job, graph, at, n) {
   return Promise.all(waits);
 }
 
-/** Frees chunks wholly before the render position. */
-function dropBehind(job, graph, at) {
+/**
+ * Frees chunks no clip playing at `at` reads around its position. A source
+ * shared by several clips keeps the chunks of each, so a clip that already
+ * ended (or one further along) no longer discards chunks another still needs.
+ */
+export function dropBehind(job, graph, at) {
+  const keep = new Map();
   for (const track of graph.tracks) {
     for (const clip of track.clips) {
-      const src = job.store.sources.get(clip.source);
-      if (!src) continue;
+      if (clip.mute || at < clip.start || at >= clip.start + clip.length) continue;
       const pos = clip.offset + (at - clip.start);
-      for (const index of [...src.keys()]) {
-        if ((index + 1) * CHUNK < pos - CHUNK) src.delete(index);
-      }
+      let set = keep.get(clip.source);
+      if (!set) keep.set(clip.source, (set = new Set()));
+      for (let i = Math.max(0, Math.floor(pos / CHUNK) - 1); i <= Math.floor(pos / CHUNK) + 1; i++) set.add(i);
     }
+  }
+  for (const [key, src] of job.store.sources) {
+    const set = keep.get(key);
+    for (const index of [...src.keys()]) if (!set?.has(index)) src.delete(index);
   }
 }

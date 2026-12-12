@@ -1,13 +1,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { Library, AutoSaver } from '../src/storage/library.js';
+import { Library, AutoSaver, STALL_MS } from '../src/storage/library.js';
 import { memoryBackend } from '../src/storage/backends.js';
 import { EditorStore } from '../src/model/store.js';
 import { createProject } from '../src/model/project.js';
+import { createActions } from '../src/ui/actions.js';
+import { evaluate } from '../src/engine/scene.js';
 
 // Media probing needs real decoders; these tests only need its answers.
 vi.mock('../src/media/probe.js', async (importOriginal) => ({
   ...(await importOriginal()),
+  // SVG pictures are drawn into PNG files, which jsdom can't do.
+  storableFile: vi.fn(async (file) => (/\.svg$/.test(file.name) ? new File([new Uint8Array([9, 9])], file.name.replace(/svg$/, 'png'), { type: 'image/png' }) : file)),
   probe: vi.fn(async (file) => {
+    if (/\.mts$/.test(file.name)) return { kind: 'video', duration: 2_000_000, width: 640, height: 360, fps: 30, hasAudio: false, hasVideo: true, soundUnsupported: true };
     if (!/\.(mp4|mp3|png)$/.test(file.name)) throw new Error(`${file.name} is not a video, audio or image file.`);
     return { kind: file.name.endsWith('.mp3') ? 'audio' : file.name.endsWith('.png') ? 'image' : 'video', duration: 2_000_000, width: 640, height: 360, fps: 30, hasAudio: true, hasVideo: true };
   }),
@@ -22,6 +27,27 @@ describe('Library projects', () => {
   beforeEach(() => {
     backend = memoryBackend();
     lib = new Library(backend);
+  });
+
+  it('retains generated picture framing through import, reopen, and later placement', async () => {
+    const size = { width: 72, height: 40.5 };
+    const file = new File([new Uint8Array([1, 2, 3])], 'Generated.png', { type: 'image/png' });
+    const asset = await lib.importFile(file, { origin: 'restyle', pictureSize: size });
+    expect(asset.pictureSize).toEqual(size);
+    expect([asset.width, asset.height]).toEqual([640, 360]);
+    const p = await lib.createProject();
+    p.assets[asset.id] = asset;
+    await lib.saveProject(p);
+    const store = new EditorStore(await lib.openProject(p.id));
+    const actions = createActions({ store, library: lib, player: { pause() {} } });
+    const added = actions.addAsset(store.project.assets[asset.id], { adoptRatio: false });
+    const layer = evaluate(store.project, 0).find(l => l.clip.id === added.id);
+    expect([layer.width, layer.height]).toEqual([72, 40.5]);
+    const ordinary = await lib.importFile(file);
+    expect(ordinary.hash).toBe(asset.hash);
+    expect(ordinary.id).not.toBe(asset.id);
+    expect(ordinary.pictureSize).toBeUndefined();
+    expect(store.project.assets[asset.id].pictureSize).toEqual(size);
   });
 
   it('creates projects and lists them newest first', async () => {
@@ -61,6 +87,59 @@ describe('Library projects', () => {
     expect(copy.name).toBe('Trip copy');
     expect(backend.files.get(`covers/${copy.id}.jpg`)).toBe('jpeg-bytes');
     expect((await lib.listProjects()).map((x) => x.id).sort()).toEqual([p.id, copy.id].sort());
+  });
+
+  it('keeps the latest cover when an earlier backend write is delayed', async () => {
+    const write = backend.writeBlob.bind(backend);
+    let finish;
+    const pending = new Promise((resolve) => { finish = resolve; });
+    const calls = [];
+    vi.spyOn(backend, 'writeBlob').mockImplementation(async (path, blob) => {
+      calls.push(blob);
+      if (blob === 'old') await pending;
+      await write(path, blob);
+    });
+    const older = lib.saveCover('cover-order', 'old');
+    await vi.waitFor(() => expect(calls).toContain('old'));
+    const newer = lib.saveCover('cover-order', 'new');
+    // Give a concurrent write an opportunity to finish ahead of the first.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    finish();
+    await Promise.all([older, newer]);
+    expect(await lib.coverBlob('cover-order')).toBe('new');
+  });
+
+  it('continues cover writes after failure without blocking other projects or retaining queues', async () => {
+    const write = backend.writeBlob.bind(backend);
+    let finish;
+    const gate = new Promise((resolve) => { finish = resolve; });
+    vi.spyOn(backend, 'writeBlob').mockImplementation(async (path, blob) => {
+      if (blob === 'failed') {
+        await gate;
+        throw new Error('Offline');
+      }
+      return write(path, blob);
+    });
+    const events = [];
+    lib.on('cover', ({ id }) => events.push(id));
+    const failed = lib.saveCover('first', 'failed').catch((err) => err);
+    const next = lib.saveCover('first', 'recovered');
+    await lib.saveCover('second', 'independent');
+    expect(await lib.coverBlob('second')).toBe('independent');
+    expect(await lib.coverBlob('first')).toBeNull();
+    finish();
+    expect(await failed).toMatchObject({ message: 'Offline' });
+    await next;
+    expect(await lib.coverBlob('first')).toBe('recovered');
+    expect(events).toEqual(['second', 'first']);
+    expect(lib.coverWrites.size).toBe(0);
+  });
+
+  it('gives each duplicate a name of its own', async () => {
+    const p = await lib.createProject({ name: 'Trip' });
+    const names = [];
+    for (let i = 0; i < 3; i++) names.push((await lib.duplicateProject(p.id)).name);
+    expect(names).toEqual(['Trip copy', 'Trip copy 2', 'Trip copy 3']);
   });
 
   it('names new projects with the lowest free number, counting the Trash', async () => {
@@ -104,6 +183,26 @@ describe('Library projects', () => {
     const list = await fresh.listProjects();
     expect(list.map((x) => x.id)).toEqual([p.id]);
     expect(json(backend, 'index.json').map((x) => x.id)).toEqual([p.id]);
+  });
+
+  it('does not rebuild the list from the project files when it could not be read', async () => {
+    const a = await lib.createProject({ name: 'A' });
+    const b = await lib.createProject({ name: 'B' });
+    const index = backend.files.get('index.json');
+    // Offline for a moment: the list and one project file can't be read.
+    const read = backend.readJSON;
+    backend.readJSON = async (path) => {
+      if (path === 'index.json' || path === `projects/${b.id}.json`) throw new Error('Simulated network failure');
+      return read(path);
+    };
+    const fresh = new Library(backend);
+    await expect(fresh.listProjects()).rejects.toThrow('Simulated network failure');
+    expect(backend.files.get('index.json')).toBe(index);
+    // A rebuild (the list is damaged) that can't read a project file stops instead of dropping it.
+    backend.files.set('index.json', '{"oops');
+    await expect(fresh.listProjects()).rejects.toThrow('Simulated network failure');
+    backend.readJSON = read;
+    expect((await fresh.listProjects()).map((p) => p.id).sort()).toEqual([a.id, b.id].sort());
   });
 
   it('keeps the file name as the project id, so a rebuilt index opens the right file', async () => {
@@ -265,6 +364,71 @@ describe('project claims', () => {
     }
   });
 
+  it('opens for editing from the file as it is once the claim is held', async () => {
+    vi.stubGlobal('navigator', { ...navigator, locks: fakeLocks() });
+    try {
+      const lib = new Library(memoryBackend());
+      const p = await lib.createProject({ name: 'Late' });
+      // An AI result finishing for this project lands in its file between the read and the claim.
+      const claim = lib.claimProject.bind(lib);
+      vi.spyOn(lib, 'claimProject').mockImplementation(async (id) => {
+        const saved = await lib.openProject(id);
+        saved.assets.a_late = { id: 'a_late', kind: 'image', name: 'late.png', hash: 'hl', ext: 'png', width: 2, height: 2, added: 1 };
+        await lib.saveProject(saved);
+        return claim(id);
+      });
+      const { project, claim: held } = await lib.openForEditing(p.id);
+      expect(held.held).toBe(true);
+      expect(project.assets.a_late?.name).toBe('late.png');
+      held.release();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not claim a project in the Trash, and lets go when the file is gone after claiming', async () => {
+    vi.stubGlobal('navigator', { ...navigator, locks: fakeLocks() });
+    try {
+      const lib = new Library(memoryBackend());
+      const t = await lib.createProject({ name: 'Trashed' });
+      await lib.trashProject(t.id);
+      const res = await lib.openForEditing(t.id);
+      expect(res.claim).toBeNull();
+      expect(res.project.deletedAt).toBeTruthy();
+      const g = await lib.createProject({ name: 'Gone' });
+      const claim = lib.claimProject.bind(lib);
+      vi.spyOn(lib, 'claimProject').mockImplementation(async (id) => {
+        lib.backend.files.delete(`projects/${id}.json`);
+        return claim(id);
+      });
+      await expect(lib.openForEditing(g.id)).rejects.toThrow(/could not be found/);
+      lib.claimProject.mockRestore();
+      expect((await lib.claimProject(g.id)).held).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('opens for editing with one read of the file, and lets go of a project in the Trash at once', async () => {
+    vi.stubGlobal('navigator', { ...navigator, locks: fakeLocks() });
+    try {
+      const lib = new Library(memoryBackend());
+      const p = await lib.createProject({ name: 'Big' });
+      const reads = vi.spyOn(lib, 'openProject');
+      const { claim } = await lib.openForEditing(p.id);
+      expect(reads).toHaveBeenCalledTimes(1);
+      claim.release();
+      const t = await lib.createProject({ name: 'Trashed' });
+      await lib.trashProject(t.id);
+      expect((await lib.openForEditing(t.id)).claim).toBeNull();
+      const again = await lib.claimProject(t.id);
+      expect(again.held).toBe(true);
+      again.release();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('lets every project open where the browser has no locks', async () => {
     const lib = new Library(memoryBackend());
     const a = await lib.claimProject('p1');
@@ -312,6 +476,23 @@ describe('Library media', () => {
     await lib.importFile(first);
     await lib.flushUploads();
     expect(backend.writes).toBe(writes);
+  });
+
+  it('stores an SVG picture drawn as PNG and keeps its name', async () => {
+    const backend = memoryBackend();
+    const lib = new Library(backend);
+    const asset = await lib.importFile(new File(['<svg xmlns="http://www.w3.org/2000/svg"/>'], 'logo.svg', { type: 'image/svg+xml' }));
+    expect(asset).toMatchObject({ kind: 'image', name: 'logo.svg', ext: 'png' });
+    await lib.flushUploads();
+    expect((await backend.readBlob(`media/${asset.hash}.png`)).type).toBe('image/png');
+  });
+
+  it('says when a video comes in without sound because its sound can\'t be decoded here', async () => {
+    const lib = new Library(memoryBackend());
+    const notes = [];
+    const asset = await lib.importFile(new File([new Uint8Array([5])], 'CLIP0001.mts', { type: 'model/vnd.mts' }), { onNote: (t) => notes.push(t) });
+    expect(asset).toMatchObject({ kind: 'video', hasAudio: false, ext: 'mts', mime: 'video/mp2t' });
+    expect(notes).toEqual(["CLIP0001.mts: its sound can't be played in this browser, so it was added without sound."]);
   });
 
   it('rejects files that are not media', async () => {
@@ -399,6 +580,50 @@ describe('Library media', () => {
     await expect(lib.mediaBlob({ hash: 'gone', ext: 'mp4', name: 'Gone' })).resolves.toBeTruthy();
   });
 
+  it.each([false, true])('does not retain media reads from an exited editor (reopened: %s)', async (reopened) => {
+    const backend = memoryBackend();
+    let finish;
+    backend.readBlob = vi.fn(() => new Promise((resolve) => { finish = resolve; }));
+    const lib = new Library(backend);
+    const asset = { hash: 'slow', ext: 'mp4', name: 'Slow video' };
+    const oldBlob = lib.mediaBlob(asset);
+    const oldURL = lib.mediaURL(asset).then(() => 'unexpected URL', (error) => error.name);
+    lib.releaseMedia();
+    // A new editor can still share the download; only its request may populate the cache.
+    const current = reopened ? lib.mediaURL(asset) : null;
+    const blob = new Blob(['video']);
+    finish(blob);
+    expect(await oldBlob).toBe(blob);
+    expect(await oldURL).toBe('AbortError');
+    expect(backend.readBlob).toHaveBeenCalledTimes(1);
+    if (reopened) expect(await current).toBe(lib.urls.get(asset.hash));
+    expect(lib.blobs.has(asset.hash)).toBe(reopened);
+    expect(lib.urls.has(asset.hash)).toBe(reopened);
+    lib.releaseMedia();
+  });
+
+  it('shares one object URL between concurrent callers and releases it on exit', async () => {
+    const backend = memoryBackend();
+    backend.files.set('media/shared.mp4', new Blob(['video']));
+    const lib = new Library(backend);
+    const asset = { hash: 'shared', ext: 'mp4', name: 'Shared' };
+    let serial = 0;
+    const create = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:shared-${++serial}`);
+    const revoke = vi.spyOn(URL, 'revokeObjectURL');
+    try {
+      const urls = await Promise.all([lib.mediaURL(asset), lib.mediaURL(asset), lib.mediaURL(asset)]);
+      expect(new Set(urls).size).toBe(1);
+      expect(create).toHaveBeenCalledTimes(1);
+      lib.releaseMedia();
+      expect(revoke.mock.calls).toEqual([[urls[0]]]);
+      expect(await lib.mediaURL(asset)).not.toBe(urls[0]);
+    } finally {
+      lib.releaseMedia();
+      create.mockRestore();
+      revoke.mockRestore();
+    }
+  });
+
   it('reads media from storage when it is not in memory and explains a missing file', async () => {
     const backend = memoryBackend();
     const lib = new Library(backend);
@@ -409,6 +634,180 @@ describe('Library media', () => {
     await expect(lib.mediaBlob({ hash: 'h2', ext: 'mp4', name: 'Lost clip' })).rejects.toThrow('Media file missing: Lost clip');
     const url = await lib.mediaURL({ hash: 'h1', ext: 'mp4', name: 'A' });
     expect(await lib.mediaURL({ hash: 'h1', ext: 'mp4', name: 'A' })).toBe(url);
+  });
+});
+
+describe('Library media cache', () => {
+  async function setup() {
+    const cache = memoryBackend();
+    const lib = new Library(memoryBackend(), { cache });
+    const add = async (p, name, bytes) => {
+      const a = await lib.addMediaBlob({ kind: 'image', name, ext: 'png', mime: 'image/png', width: 2, height: 2 }, new Blob([new Uint8Array(bytes)], { type: 'image/png' }));
+      p.assets[a.id] = a;
+      return a;
+    };
+    const a = createProject({ name: 'A' });
+    const b = createProject({ name: 'B' });
+    const onlyA = await add(a, 'only-a.png', [1]);
+    const shared = await add(a, 'shared.png', [2]);
+    b.assets[shared.id] = { ...shared };
+    await lib.saveProject(a);
+    await lib.saveProject(b);
+    lib.releaseMedia();
+    return { lib, cache, a, b, onlyA, shared };
+  }
+  const cached = (cache) => [...cache.files.keys()].filter((k) => k.startsWith('media/')).sort();
+
+  it('reads the stored file when the cached copy is an empty leftover of a write that never finished', async () => {
+    const { lib, cache, onlyA } = await setup();
+    const path = lib.mediaPath(onlyA);
+    cache.files.set(path, new Blob([]));
+    const blob = await lib.mediaBlob(onlyA);
+    expect(blob.size).toBe(1);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(cache.files.get(path).size).toBe(1);
+  });
+
+  it('stores media again when storage only holds an empty file under its name', async () => {
+    const backend = memoryBackend();
+    const lib = new Library(backend, { cache: null });
+    const meta = { kind: 'image', name: 'p.png', ext: 'png', mime: 'image/png', width: 2, height: 2 };
+    const bytes = new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' });
+    const first = await lib.addMediaBlob(meta, bytes);
+    await lib.flushUploads();
+    const path = lib.mediaPath(first);
+    // What a full disk or a closed tab leaves behind.
+    backend.files.set(path, new Blob([]));
+    lib.stored = null;
+    await lib.addMediaBlob(meta, bytes);
+    expect(await lib.flushUploads()).toBe(true);
+    expect(backend.files.get(path).size).toBe(3);
+    // The same content stored whole is not written twice.
+    const writes = backend.writes;
+    lib.stored = null;
+    await lib.addMediaBlob(meta, bytes);
+    await lib.flushUploads();
+    expect(backend.writes).toBe(writes);
+  });
+
+  it('drops cached copies of media only a project deleted for good used', async () => {
+    const { lib, cache, a, onlyA, shared } = await setup();
+    expect(cached(cache)).toEqual([lib.mediaPath(onlyA), lib.mediaPath(shared)].sort());
+    await lib.trashProject(a.id);
+    await lib.emptyTrash();
+    await lib.cacheCleanup;
+    expect(cached(cache)).toEqual([lib.mediaPath(shared)]);
+    // The media itself stays in storage.
+    expect(lib.backend.files.has(lib.mediaPath(onlyA))).toBe(true);
+  });
+
+  it('keeps cached copies when another project could not be read', async () => {
+    const { lib, cache, a, b } = await setup();
+    lib.backend.files.set(`projects/${b.id}.json`, '{"oops');
+    const before = cached(cache);
+    await lib.trashProject(a.id);
+    await lib.deleteProject(a.id);
+    await lib.cacheCleanup;
+    expect(cached(cache)).toEqual(before);
+  });
+
+  it('reports and clears the cache, keeping files the open project has in memory', async () => {
+    const { lib, cache, onlyA, shared } = await setup();
+    expect(await lib.cacheUsage()).toMatchObject({ files: 2 });
+    await lib.mediaBlob(shared);
+    expect(await lib.clearCache()).toBe(1);
+    expect(cached(cache)).toEqual([lib.mediaPath(shared)]);
+    // Read again from storage when needed.
+    expect(await lib.mediaBlob(onlyA)).toBeTruthy();
+  });
+});
+
+describe('Library LUTs', () => {
+  const cube = (title) => new File([`TITLE "${title}"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n${title.length % 2} 1 1\n`], `${title}.cube`);
+
+  it('keeps both LUTs when imports overlap in one library', async () => {
+    const backend = memoryBackend();
+    const write = backend.writeBlob;
+    backend.writeBlob = async (...args) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return write(...args);
+    };
+    const lib = new Library(backend);
+    await Promise.all([lib.importLut(cube('Warm')), lib.importLut(cube('Cold'))]);
+    expect((await new Library(backend).listLuts()).map((x) => x.name).sort()).toEqual(['Cold', 'Warm']);
+  });
+
+  it('serializes overlapping LUT changes across tabs using a browser lock', async () => {
+    const queue = new Map();
+    const request = vi.fn((name, fn) => {
+      const job = (queue.get(name) || Promise.resolve()).then(() => fn({ name }));
+      queue.set(name, job.catch(() => {}));
+      return job;
+    });
+    vi.stubGlobal('navigator', { locks: { request } });
+    try {
+      const backend = memoryBackend();
+      const write = backend.writeBlob;
+      backend.writeBlob = async (...args) => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return write(...args);
+      };
+      const first = new Library(backend);
+      const second = new Library(backend);
+      await Promise.all([first.importLut(cube('Warm')), second.importLut(cube('Cold'))]);
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(new Set(request.mock.calls.map(([name]) => name)).size).toBe(1);
+      expect((await new Library(backend).listLuts()).map((x) => x.name).sort()).toEqual(['Cold', 'Warm']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps LUT changes made by another library after its list was cached', async () => {
+    const backend = memoryBackend();
+    const first = new Library(backend);
+    const second = new Library(backend);
+    const { entry: warm } = await first.importLut(cube('Warm'));
+    await second.listLuts();
+    await first.importLut(cube('Cold'));
+    await second.removeLut(warm.id);
+    expect((await new Library(backend).listLuts()).map((x) => x.name)).toEqual(['Cold']);
+    await first.importLut(cube('Bright'));
+    expect((await new Library(backend).listLuts()).map((x) => x.name).sort()).toEqual(['Bright', 'Cold']);
+  });
+
+  it('keeps the saved LUT list when writing an import fails', async () => {
+    const backend = memoryBackend();
+    const lib = new Library(backend);
+    await lib.importLut(cube('Warm'));
+    const write = backend.writeJSON;
+    backend.writeJSON = async (path, value) => {
+      if (path === 'luts/index.json') throw new Error('offline');
+      return write(path, value);
+    };
+    await expect(lib.importLut(cube('Cold'))).rejects.toThrow('offline');
+    expect((await lib.listLuts()).map((x) => x.name)).toEqual(['Warm']);
+    expect(await lib.listLuts()).toEqual(await new Library(backend).listLuts());
+    backend.writeJSON = write;
+    await lib.importLut(cube('Cold'));
+    expect((await lib.listLuts()).map((x) => x.name)).toEqual(['Cold', 'Warm']);
+  });
+
+  it('keeps the LUT list when it could not be read before an import', async () => {
+    const backend = memoryBackend();
+    await new Library(backend).importLut(cube('Warm'));
+    const lib = new Library(backend);
+    const read = backend.readJSON;
+    backend.readJSON = async (path) => {
+      if (path === 'luts/index.json') throw new Error('Simulated network failure');
+      return read(path);
+    };
+    // The color panel shows no LUTs meanwhile, and an import can't replace the list.
+    expect(await lib.listLuts()).toEqual([]);
+    await expect(lib.importLut(cube('Cold'))).rejects.toThrow('Simulated network failure');
+    backend.readJSON = read;
+    await lib.importLut(cube('Cold'));
+    expect((await new Library(backend).listLuts()).map((x) => x.name).sort()).toEqual(['Cold', 'Warm']);
   });
 });
 
@@ -509,6 +908,74 @@ describe('AutoSaver', () => {
     expect(saver.status).toBe('saved');
   });
 
+  it('never has two saves of the project in flight, so an older one cannot land last', async () => {
+    // Project writes wait until the test lets each one finish, in any order.
+    const pending = [];
+    const write = backend.writeJSON;
+    backend.writeJSON = (path, value) => {
+      if (!path.startsWith('projects/')) return write(path, value);
+      return new Promise((resolve) => pending.push({ name: value.name, finish: () => write(path, value).then(resolve) }));
+    };
+    const finish = async (name) => {
+      const i = pending.findIndex((w) => w.name === name);
+      expect(i).toBeGreaterThanOrEqual(0);
+      await pending.splice(i, 1)[0].finish();
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    edit('a');
+    saver.save();
+    await vi.advanceTimersByTimeAsync(0);
+    edit('b');
+    // Save now (Ctrl+S) and leaving both ask while the first save runs.
+    saver.save();
+    saver.flush();
+    await finish('a');
+    expect(pending.map((w) => w.name)).toEqual(['b']);
+    edit('c');
+    saver.save();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pending.map((w) => w.name)).toEqual(['b']);
+    await finish('b');
+    await finish('c');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(saved()).toBe('c');
+    expect(store.dirty).toBe(false);
+  });
+
+  it('lets the editor be left when a save never answers, without a second write or a false Saved', async () => {
+    quiet();
+    // The project write hangs (a stalled connection) until the test lets it finish.
+    const pending = [];
+    const write = backend.writeJSON;
+    backend.writeJSON = (path, value) => {
+      if (!path.startsWith('projects/')) return write(path, value);
+      return new Promise((resolve) => pending.push({ name: value.name, finish: () => write(path, value).then(resolve) }));
+    };
+    edit('stuck');
+    const leaving = saver.flush();
+    const outcome = leaving.then(() => 'left', (err) => err.message);
+    await vi.advanceTimersByTimeAsync(STALL_MS + 10);
+    // Leaving is told the edits aren't saved, so it can ask instead of hanging.
+    expect(await outcome).toMatch(/taking too long/);
+    expect(saver.status).toBe('error');
+    expect(store.dirty).toBe(true);
+    // Edits meanwhile don't start another write beside the stalled one.
+    edit('later');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(pending.map((w) => w.name)).toEqual(['stuck']);
+    expect(saver.status).toBe('error');
+    await expect(saver.flush()).rejects.toThrow(/taking too long/);
+    // It lands at last: confirmed, then the newer edit is saved after it.
+    await pending.shift().finish();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(pending.map((w) => w.name)).toEqual(['later']);
+    await pending.shift().finish();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(saved()).toBe('later');
+    expect(saver.status).toBe('saved');
+    expect(store.dirty).toBe(false);
+  });
+
   it('flush() saves right away and is a no-op when nothing changed', async () => {
     edit('now');
     await saver.flush();
@@ -516,6 +983,26 @@ describe('AutoSaver', () => {
     const writes = backend.writes;
     await saver.flush();
     expect(backend.writes).toBe(writes);
+  });
+
+  it.each(['success', 'failure'])('does not restart saves after disposal when an in-flight save ends in %s', async (outcome) => {
+    quiet();
+    let finish;
+    const save = vi.spyOn(lib, 'saveProject').mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => outcome === 'success' ? resolve() : reject(new Error('offline'));
+    }));
+    edit('first');
+    const running = saver.save();
+    edit('later');
+    // A Save now request can already be waiting behind the in-flight save at exit.
+    const waiting = saver.save();
+    saver.dispose();
+    finish();
+    await Promise.all([running, waiting]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(store.dirty).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('stops listening after dispose()', async () => {
@@ -526,3 +1013,66 @@ describe('AutoSaver', () => {
     expect(backend.writes).toBe(writes);
   });
 });
+
+describe('a move to the Trash that failed halfway', () => {
+  it('shows the project in the Trash once it is opened, so it can be restored', async () => {
+    const backend = memoryBackend();
+    const lib = new Library(backend, { cache: null });
+    const p = await lib.createProject({ name: 'Trip' });
+    // The project file is written; the list is not.
+    const write = backend.writeJSON;
+    backend.writeJSON = async (path, value) => {
+      if (path === 'index.json') throw new Error('Failed to fetch');
+      return write(path, value);
+    };
+    await expect(lib.trashProject(p.id)).rejects.toThrow();
+    backend.writeJSON = write;
+    expect((await lib.listTrash()).map((x) => x.name)).toEqual([]);
+    const opened = await lib.openForEditing(p.id);
+    expect(opened.project.deletedAt).toBeTruthy();
+    expect(opened.claim).toBeNull();
+    expect((await lib.listTrash()).map((x) => x.name)).toEqual(['Trip']);
+    expect((await lib.listProjects()).map((x) => x.name)).toEqual([]);
+    await lib.restoreProject(p.id);
+    expect((await lib.listProjects()).map((x) => x.name)).toEqual(['Trip']);
+  });
+});
+
+describe('the project list with two tabs open', () => {
+  /** navigator.locks as browsers have it: one holder of a name at a time, across "tabs". */
+  function fakeLocks() {
+    const tails = new Map();
+    return {
+      request(name, options, fn) {
+        const run = (tails.get(name) || Promise.resolve()).then(() => fn());
+        tails.set(name, run.catch(() => {}));
+        return run;
+      },
+    };
+  }
+
+  it('keeps a project one tab adds while another tab saves', async () => {
+    vi.stubGlobal('navigator', { ...globalThis.navigator, locks: fakeLocks() });
+    try {
+      const backend = memoryBackend();
+      const slow = (ms) => new Promise((r) => setTimeout(r, ms));
+      const tick = backend.tick;
+      backend.tick = async () => {
+        await slow(5);
+        return tick();
+      };
+      const home = new Library(backend, { cache: null });
+      const old = await home.createProject({ name: 'Old' });
+      const editor = new Library(backend, { cache: null });
+      const open = await editor.openProject(old.id);
+      open.name = 'Old, edited';
+      // The editor's autosave and Home's new project change the list at the same moment.
+      await Promise.all([editor.saveProject(open), home.createProject({ name: 'New' })]);
+      const names = (await new Library(backend, { cache: null }).listProjects()).map((p) => p.name).sort();
+      expect(names).toEqual(['New', 'Old, edited']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+

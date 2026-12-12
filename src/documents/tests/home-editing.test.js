@@ -4,6 +4,7 @@ import { DocxPackage, createDocx, WRITING_STYLES } from '../src/engine/docx.js';
 import { TextDocument, paragraph, paragraphText } from '../src/engine/model.js';
 import { changeCase, convertCase, nextCycleCase, captureFormat, applyFormat, sortParagraphs, wordAt, moveParagraphs } from '../src/engine/home-editing.js';
 import { formattingMarks } from '../src/engine/formatting-marks.js';
+import * as T from '../src/engine/table-editing.js';
 import { pageGeometry } from '../src/engine/page-settings.js';
 import { layoutDocument } from '../src/engine/layout.js';
 
@@ -29,6 +30,19 @@ describe('Change Case', () => {
     expect(convertCase("it's a dog's life", 'title')).toBe("It's A Dog's Life");
     expect(convertCase('Straße', 'upper')).toBe('STRAßE');
     expect(convertCase('aBc', 'toggle')).toBe('AbC');
+  });
+  it('lowercases a Greek sigma at the end of a word to the final form', async () => {
+    expect(convertCase('ΟΔΟΣ ΚΑΙ ΣΟΦΙΑ. ΤΕΛΟΣ', 'lower')).toBe('οδος και σοφια. τελος');
+    expect(convertCase('ΟΔΟΣ ΚΑΙ ΣΟΦΙΑ. ΤΕΛΟΣ', 'title')).toBe('Οδος Και Σοφια. Τελος');
+    expect(convertCase('ΟΔΟΣ ΚΑΙ ΣΟΦΙΑ. ΤΕΛΟΣ', 'sentence')).toBe('Οδος και σοφια. Τελος');
+    expect(convertCase('ΟΔΟΣ', 'toggle')).toBe('οδος');
+    // A lone sigma is no word's end; an apostrophe after a word's end does not hide it; Σ before an elision does.
+    expect(convertCase('Σ ΟΣ\' ΣΑΣ.', 'lower')).toBe('σ ος\' σας.');
+    // Selected alone, a sigma takes its place in the word around it from the text beside the selection.
+    const { doc } = await styledDocument(['ΟΔΟΣ ΚΑΙ ΣΟΦΙΑ']);
+    doc.select(3, 4); expect(changeCase(doc, 'lower')).toBe(true);
+    doc.select(9, 10); expect(changeCase(doc, 'lower')).toBe(true);
+    expect(doc.text).toBe('ΟΔΟς ΚΑΙ σΟΦΙΑ');
   });
   it('cycles lowercase, capitalized and uppercase as Shift+F3 does', () => {
     expect(nextCycleCase('hello there')).toBe('title');
@@ -62,6 +76,25 @@ describe('Change Case', () => {
     changeCase(doc, 'sentence');
     expect(texts(doc)).toEqual(['First one. Second one']);
   });
+  it('capitalizes each word that starts in the document, not a selection that starts inside a word', async () => {
+    const { doc } = await styledDocument(['plain text here']);
+    doc.select(2, 10);
+    expect(changeCase(doc, 'title')).toBe(true);
+    expect(texts(doc)).toEqual(['plain Text here']);
+    expect(convertCase("ain't so", 'title', true, { before: 'x' })).toBe("ain't So");
+  });
+  it('ends a sentence at a period only with white space after it', async () => {
+    expect(convertCase('SEE INDEX.HTML NOW. PI IS 3.14... NEXT', 'sentence')).toBe('See index.html now. Pi is 3.14... Next');
+    expect(convertCase('he said "stop." then left', 'sentence')).toBe('He said "stop." Then left');
+    // A selection that starts in a file name, or just after a period with no space, is not a sentence's start.
+    const { doc } = await styledDocument(['open index.HTML now. AND then']);
+    doc.select(11, 15);
+    changeCase(doc, 'sentence');
+    expect(texts(doc)).toEqual(['open index.html now. AND then']);
+    doc.select(21, 29);
+    changeCase(doc, 'sentence');
+    expect(texts(doc)).toEqual(['open index.html now. And then']);
+  });
 });
 
 describe('Format Painter', () => {
@@ -84,12 +117,33 @@ describe('Format Painter', () => {
     const { doc } = await styledDocument(['Heading here', 'plain words']);
     doc.select(0); doc.setParagraphStyle('Heading2'); doc.setParagraphFormat({ alignment: 'center' });
     const captured = captureFormat(doc);
-    expect(captured.paragraph).toEqual({ styleId: 'Heading2', format: { alignment: 'center' } });
+    expect(captured.paragraph).toEqual({ styleId: 'Heading2', format: { alignment: 'center' }, list: null });
     doc.select(15);
     applyFormat(doc, captured);
     expect(doc.paragraphs[1].styleId).toBe('Heading2');
     expect(doc.paragraphs[1].format.alignment).toBe('center');
     expect(doc.range).toEqual([13, 18]);
+  });
+  it('paints a list item\'s list onto other paragraphs, and a plain paragraph\'s plainness onto list items', async () => {
+    const { pkg, doc } = await styledDocument(['one', 'two', 'plain a', 'plain b', 'plain c']);
+    doc.select(0, 7); doc.toggleList('number'); doc.select(4); doc.changeListLevel(1);
+    const list = doc.paragraphs[1].list;
+    // From the second item's caret onto the next two paragraphs: items of the same list at its level.
+    doc.select(5); const item = captureFormat(doc);
+    expect(item.paragraph.list).toEqual({ numId: list.numId, level: 1 });
+    doc.select(8, 23); expect(applyFormat(doc, item)).toBe(true);
+    expect(doc.paragraphs.map(p => p.list && [p.list.numId, p.list.level])).toEqual([[list.numId, 0], [list.numId, 1], [list.numId, 1], [list.numId, 1], null]);
+    // From the plain paragraph onto the first item: it is a list item no longer.
+    doc.select(25); const plain = captureFormat(doc);
+    expect(plain.paragraph.list).toBeNull();
+    doc.select(1); applyFormat(doc, plain);
+    expect(doc.paragraphs[0].list).toBeNull();
+    const reopened = await roundTrip(pkg, doc);
+    expect(reopened.paragraphs.map(p => p.list ? p.list.level : null)).toEqual([null, 1, 1, 1, null]);
+    // Copied in another document, a list this one does not have is left alone.
+    const other = await styledDocument(['x']); other.doc.select(0);
+    applyFormat(other.doc, { ...item, paragraph: { ...item.paragraph, list: { numId: '999', level: 0 } } });
+    expect(other.doc.paragraphs[0].list).toBeFalsy();
   });
   it('removes direct formatting the source does not have', async () => {
     const { doc } = await styledDocument(['plain', 'bold']);
@@ -202,6 +256,43 @@ describe('Move paragraphs', () => {
     doc.trackChanges = false;
     expect(moveParagraphs(doc, -1)).toBe(true);
     expect(texts(doc)).toEqual(['two', 'one', 'three']);
+  });
+  // In a table Alt+Shift+Up/Down moves the caret's rows past the row above or below, as in Word.
+  it('moves table rows in a table, keeping the caret, header rows and merges', async () => {
+    const { pkg, doc } = await styledDocument(['above']);
+    doc.insertTable(4, 2, 1200);
+    const rows = () => doc.tables[0].rows.map(r => r.cells.map(c => doc.paragraphs.filter(p => p.cellId === c.id).map(paragraphText).join('/')).join(' '));
+    doc.tables[0].rows.forEach((row, r) => row.cells.forEach((cell, c) => { doc.selectCell(cell.id); doc.replace('abcd'[r] + c); }));
+    const caretIn = id => { const at = doc.locate(doc.selection.focus); return doc.paragraphs[at.index].cellId === id && at.offset; };
+    const b1 = doc.tables[0].rows[1].cells[1].id;
+    doc.select(doc.paragraphOffset(doc.paragraphs.findIndex(p => p.cellId === b1)) + 1);
+    expect(moveParagraphs(doc, -1)).toBe(true);
+    expect(rows()).toEqual(['b0 b1', 'a0 a1', 'c0 c1', 'd0 d1']); expect(caretIn(b1)).toBe(1);
+    expect(moveParagraphs(doc, -1)).toBe(false);
+    expect(moveParagraphs(doc, 1)).toBe(true); expect(moveParagraphs(doc, 1)).toBe(true);
+    expect(rows()).toEqual(['a0 a1', 'c0 c1', 'b0 b1', 'd0 d1']); expect(caretIn(b1)).toBe(1);
+    doc.undo(); const table = () => doc.tables[0]; expect(rows()).toEqual(['a0 a1', 'b0 b1', 'c0 c1', 'd0 d1']);
+    // Two selected rows move together.
+    doc.setCellBlock({ tableId: table().id, top: 2, bottom: 3, left: 0, right: 2 });
+    expect(moveParagraphs(doc, -1)).toBe(true);
+    expect(rows()).toEqual(['a0 a1', 'c0 c1', 'd0 d1', 'b0 b1']);
+    const reopened = await roundTrip(pkg, doc);
+    expect(reopened.tables[0].rows.map(r => r.cells.map(c => reopened.paragraphs.filter(p => p.cellId === c.id).map(paragraphText).join('')).join(' '))).toEqual(['a0 a1', 'c0 c1', 'd0 d1', 'b0 b1']);
+    // A repeating header row stays at the top: body rows do not move into it, nor it into them.
+    table().rows[0].header = true; table().rows[0].headerChanged = true;
+    doc.selectCell(table().rows[1].cells[0].id); expect(moveParagraphs(doc, -1)).toBe(false);
+    doc.selectCell(table().rows[0].cells[0].id); expect(moveParagraphs(doc, 1)).toBe(false);
+    expect(rows()).toEqual(['a0 a1', 'c0 c1', 'd0 d1', 'b0 b1']);
+    // Rows a vertical merge joins cannot be pulled apart; Track Changes refuses as for other row edits.
+    doc.setCellBlock({ tableId: table().id, top: 2, bottom: 3, left: 0, right: 1 }); T.mergeBlock(doc);
+    doc.selectCell(table().rows[3].cells[1].id);
+    expect(() => moveParagraphs(doc, -1)).toThrow(/merged across rows/);
+    doc.selectCell(table().rows[1].cells[0].id);
+    expect(() => moveParagraphs(doc, 1)).toThrow(/merged across rows/);
+    doc.trackChanges = true; doc.selectCell(table().rows[2].cells[0].id);
+    const before = rows();
+    expect(() => moveParagraphs(doc, -1)).toThrow(/cannot be tracked/);
+    expect(rows()).toEqual(before);
   });
   it('does not move into or out of a table', async () => {
     const { doc } = await styledDocument(['above']);

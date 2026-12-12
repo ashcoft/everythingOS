@@ -89,3 +89,39 @@ test('Read Aloud starts at the caret, and its player moves between paragraphs, a
   await expect(player).toBeHidden();
   expect(errors).toEqual([]);
 });
+
+test('Read Aloud reads a Chinese paragraph in Chinese and shows each word it says', async ({ page }) => {
+  const errors = []; page.on('pageerror', e => errors.push(e.message));
+  const input = await open(page, 'Hello there.\n我们今天去北京看长城。');
+  await select(input, 0);
+  await readAloud(page);
+  await expect.poll(() => spoken(page)).toEqual(['Hello there.']);
+  // The reader's own language for their own text; Chinese for the Chinese paragraph, which an English voice cannot say.
+  expect(await page.evaluate(() => window.__spoken.at(-1).lang)).toBe('en');
+  await page.evaluate(() => window.__say(null));
+  await expect.poll(async () => (await spoken(page)).at(-1)).toBe('我们今天去北京看长城。');
+  expect(await page.evaluate(() => window.__spoken.at(-1).lang)).toBe('zh');
+  // A word, not the whole sentence up to the next space.
+  await page.evaluate(() => window.__say('今天'));
+  expect(await selected(page)).toBe('今天');
+  await page.evaluate(() => { const u = window.__spoken.at(-1); u.onboundary({ name: 'word', charIndex: u.text.indexOf('北京'), charLength: 3 }); });
+  expect(await selected(page)).toBe('北京看');
+  expect(errors).toEqual([]);
+});
+
+// A paragraph the voice could not say (longer than it takes, in a language it lacks) ends with an error event and no
+// end event, as the Web Speech API says: reading stopped there with the player still showing Pause.
+test('Read Aloud goes on with the next paragraph when the voice cannot say one', async ({ page }) => {
+  const errors = []; page.on('pageerror', e => errors.push(e.message));
+  const input = await open(page, 'First part.\nSecond part.\nThird part.');
+  await select(input, 0);
+  await readAloud(page);
+  await expect.poll(() => spoken(page)).toEqual(['First part.']);
+  await page.evaluate(() => window.__spoken.at(-1).onerror({ error: 'text-too-long' }));
+  await expect.poll(() => spoken(page)).toEqual(['First part.', 'Second part.']);
+  // Its own cancellation (Stop, or a jump to another paragraph) is not such an error.
+  await page.evaluate(() => window.__spoken.at(-1).onerror({ error: 'interrupted' }));
+  expect(await spoken(page)).toEqual(['First part.', 'Second part.']);
+  await expect(page.getByRole('toolbar', { name: 'Read Aloud' })).toBeVisible();
+  expect(errors).toEqual([]);
+});

@@ -80,6 +80,20 @@ export function downloadBlob(blob, name) {
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
+/** WAV chunks to keep on a later save (iXML...) and the file's sample type, as info.wavChunks. */
+function wavChunksInfo(r) {
+  if (!r.chunks?.length) return {};
+  const frames = r.channels[0]?.length ?? 0;
+  const channels = r.channels.length;
+  return { wavChunks: { sampleRate: r.sampleRate, channels, frames, list: r.chunks } };
+}
+
+/** Edit > Edit Original for a file whose metadata names the session it was mixed down from. */
+export function originFromMeta(meta) {
+  const path = String(meta?.editOriginal || '').trim();
+  return path.startsWith('/') ? { sessionId: null, name: path.split('/').pop(), path } : null;
+}
+
 /** Decodes a Blob/File into a new AudioFile document. */
 export async function audioFileFromBlob(blob, name, source = { type: 'local' }) {
   const buffer = await blob.arrayBuffer();
@@ -90,15 +104,22 @@ export async function audioFileFromBlob(blob, name, source = { type: 'local' }) 
     channels: r.channels.map((c) => Channel.fromSamples(c)),
     markers: sortMarkers((r.markers || []).map((m, i) => createMarker({ ...m, name: m.name || `Marker ${String(i + 1).padStart(2, '0')}` }))),
     meta: r.meta || {},
-    info: { bitDepth: r.bitDepth, format: r.format, size: blob.size },
+    // A 32-bit integer file saves as 32-bit integer again (32 bits otherwise means float).
+    info: { bitDepth: r.bitDepth, format: r.format, size: blob.size, ...(r.bitDepth === 32 && r.float === false ? { int32: true } : {}), ...wavChunksInfo(r) },
     source,
+    origin: originFromMeta(r.meta),
   });
   return doc;
 }
 
+// Share a pending cloud read/decode within one app, as well as completed opens.
+const pendingOpens = new WeakMap();
+
 /** Opens files (File objects or Puter FSItems) as documents. Returns the docs opened. */
 export async function openFiles(app, items, { activate = true } = {}) {
   const docs = [];
+  let pending = pendingOpens.get(app);
+  if (!pending) pendingOpens.set(app, (pending = new Map()));
   const context = { items, consumed: new Set() };
   // Documents with openers (sessions) first, so they can claim their media.
   const ordered = [...items].sort((a, b) => Number(OPENERS.has(extensionOf(b.name || ''))) - Number(OPENERS.has(extensionOf(a.name || ''))));
@@ -112,27 +133,55 @@ export async function openFiles(app, items, { activate = true } = {}) {
         app.notify(`"${name}" is a folder. Open audio files from it in the Media Browser.`);
         continue;
       }
-      let blob = item;
-      let source = { type: 'local' };
-      if (!(item instanceof Blob) && (typeof item.read === 'function' || item.path)) {
-        // Puter FSItems (file pickers, "Open with", Media Browser) read through the SDK.
-        blob = typeof item.read === 'function' ? await item.read() : await puter.readFile(item.path);
-        source = { type: 'puter', path: item.path, uid: item.uid };
+      // A Puter file that is already open is shown, not opened a second time: two copies
+      // of one file would each save over the other's changes.
+      const isOpen = (d) => d.source?.type === 'puter' && d.source.path === item.path;
+      const already = !(item instanceof Blob) && item.path && app.documents?.find(isOpen);
+      if (already) {
+        docs.push(already);
+        app.setStatus(`${name} is already open`);
+        continue;
       }
-      const opener = OPENERS.get(extensionOf(name));
-      const doc = opener ? await opener(app, blob, name, source, context) : await audioFileFromBlob(blob, name, source);
-      if (!opener) for (const hook of OPEN_HOOKS) await hook(app, doc, blob, name, source);
-      app.addDocument(doc, { activate: activate && !docs.length });
-      docs.push(doc);
-      app.setStatus(`Opened in ${((performance.now() - t0) / 1000).toFixed(2)} seconds`);
-      if (source.type === 'puter') rememberRecent(app, { name, path: item.path });
+      const key = !(item instanceof Blob) && item.path;
+      let loading = key && pending.get(key);
+      if (!loading) {
+        loading = (async () => {
+          let blob = item;
+          let source = { type: 'local' };
+          if (!(item instanceof Blob) && (typeof item.read === 'function' || item.path)) {
+            // Puter FSItems (file pickers, "Open with", Media Browser) read through the SDK.
+            blob = typeof item.read === 'function' ? await item.read() : await puter.readFile(item.path);
+            source = { type: 'puter', path: item.path, uid: item.uid };
+          }
+          const opener = OPENERS.get(extensionOf(name));
+          const doc = opener ? await opener(app, blob, name, source, context) : await audioFileFromBlob(blob, name, source);
+          if (!opener) for (const hook of OPEN_HOOKS) await hook(app, doc, blob, name, source);
+          app.addDocument(doc, { activate: activate && !docs.length });
+          app.setStatus(`Opened in ${((performance.now() - t0) / 1000).toFixed(2)} seconds`);
+          if (source.type === 'puter') rememberRecent(app, { name, path: item.path });
+          return doc;
+        })();
+        if (key) pending.set(key, loading);
+      }
+      try {
+        docs.push(await loading);
+      } finally {
+        if (key && pending.get(key) === loading) pending.delete(key);
+      }
     } catch (err) {
       console.error(err);
-      app.notify(err.message || `Could not open ${name}.`, { error: true });
+      // With several files opening, say which one failed when the message does not.
+      const message = String(err?.message || '');
+      app.notify(message.includes(name) ? message : `"${name}" could not be opened.${message ? ` ${message}` : ''}`, { error: true });
       app.setStatus(`Could not open ${name}`);
     }
   }
-  if (docs.length && activate) app.activate(docs[0]);
+  // Earlier files can be closed while later ones are still reading/decoding.
+  // Keep the returned batch intact for callers, but never focus a removed file.
+  if (activate) {
+    const firstOpen = docs.find((doc) => app.documents.includes(doc));
+    if (firstOpen) app.activate(firstOpen);
+  }
   return docs;
 }
 
@@ -165,7 +214,11 @@ export async function openFromPuter(app) {
   if (!puter.sdk()) return openFiles(app, await pickLocalFiles());
   if (!puter.isSignedIn()) {
     const ok = await puter.signIn().catch(() => false);
-    if (!ok) return [];
+    if (!ok) {
+      // Declined or blocked sign-in: say where else files can come from.
+      app.notify?.('Sign in to Puter to open files from it, or use File > Open from This Device.');
+      return [];
+    }
   }
   const items = await puter.pickFiles({ multiple: true, accept: openAccept() });
   return openFiles(app, items);

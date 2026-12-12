@@ -544,8 +544,10 @@ function drawBoxShape(doc, dict, box, unit = 1) {
 /** Line, Polygon and PolyLine from their own points. */
 function drawPolyShape(doc, dict, unit = 1) {
   const subtype = dict.lookup(name('Subtype')).decodeText();
-  const color = colorOf(dict, 'C') ?? [0, 0, 0],
-    fill = colorOf(dict, 'IC');
+  const fill = colorOf(dict, 'IC');
+  // A filled polygon or cloud without a line color has no outline, as a filled box shape has
+  // none; a line needs one to be seen at all.
+  const color = colorOf(dict, 'C') ?? (subtype === 'Polygon' && fill ? null : [0, 0, 0]);
   const { width, dash } = borderOf(dict);
   const points =
     subtype === 'Line'
@@ -554,7 +556,7 @@ function drawPolyShape(doc, dict, unit = 1) {
   if (!points.length || !points.every((p) => Number.isFinite(p.x + p.y)))
     throw new Error('This shape has no points to draw.');
   if (subtype === 'Line' && points.length !== 2) throw new Error('A line needs two points.');
-  const stroke = width > 0;
+  const stroke = !!color && width > 0;
   const ops = ['1 j', ...(stroke ? strokeSetup(color, width, null) : [])];
   if (subtype === 'Polygon') {
     const cloud = cloudOf(dict);
@@ -708,6 +710,20 @@ export function wrapText(font, size, value, width) {
     lines.push(line);
   }
   return lines;
+}
+/**
+ * How tall a text box `width` wide (as read) must be to show all of `value` in `style`, as
+ * drawFreeText lays it out: its lines and the padding inside the frame.
+ */
+export async function freeTextHeight(doc, value, width, style, unit = 1) {
+  value = value.replace(/\t/g, '    ');
+  const { font } = await textFont(doc, value);
+  const { fontSize, borderColor, width: border } = style;
+  const pad = (borderColor && border > 0 ? border : 0) + 2 / unit;
+  const inner = width - 2 * pad;
+  const lines = inner > 0 ? wrapText(font, fontSize, value, inner) : [];
+  if (!lines.length) return 0;
+  return 2 * pad + font.heightAtSize(fontSize) + (lines.length - 1) * fontSize * 1.2;
 }
 /** The matrix that turns a box's upright frame onto a page the reader turns by `rotation`. */
 function uprightFrame([x0, y0, x1, y1], rotation) {

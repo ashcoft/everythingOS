@@ -13,9 +13,12 @@ import {
   stroke,
   fill,
   concatTransformationMatrix,
+  PDFName,
+  PDFOperator,
 } from 'pdf-lib';
 import { color, embedOrientedImage, drawOrientedImage } from './document.js';
 import { checkedFontData } from './font-data.js';
+import { closeOpenStates } from './page-state.js';
 
 /** Pen width of a drawn signature, in the units of its own drawing box. */
 export const PEN_WIDTH = 3;
@@ -272,6 +275,16 @@ export function fitSignature(box, target) {
  * stroked path of smoothed curves, typed ones one filled path of glyph outlines, so each is a
  * single editable object afterwards; images are placed like any other picture.
  */
+/**
+ * The mark around a placed signature's or stamp's path (`kind` 'Signature' or 'Stamp', closed
+ * by an EMC) that names it, so that it is selected and described as one rather than as a
+ * drawing or shape.
+ */
+export const markPath = (doc, kind) =>
+  PDFOperator.of('BDC', [
+    PDFName.of('PuterPath'),
+    doc.context.obj({ V: 1, Kind: kind, Rule: 'NonZero' }),
+  ]);
 export async function drawSignature(
   doc,
   index,
@@ -285,6 +298,8 @@ export async function drawSignature(
   // On a rotated page the signature turns with it, around the middle of its box, so it reads
   // upright on screen; the box itself is given in the upright frame.
   const { turn, unturn } = turnOperators(target, rotation);
+  // Closing them adds nothing a reader draws, so a signature refused below changes nothing.
+  closeOpenStates(page);
   if (signature.type === 'image') {
     const image = await embedOrientedImage(doc, signature.bytes);
     const placed = fitSignature({ width: image.width, height: image.height }, target);
@@ -321,8 +336,10 @@ export async function drawSignature(
       setLineWidth(Math.max(0.5, PEN_WIDTH * placed.scale)),
       setLineCap(1),
       setLineJoin(1),
+      markPath(doc, 'Signature'),
       ...operators,
       stroke(),
+      PDFOperator.of('EMC'),
       popGraphicsState(),
       ...unturn,
     );
@@ -341,8 +358,10 @@ export async function drawSignature(
       ...turn,
       pushGraphicsState(),
       setFillingColor(paint),
+      markPath(doc, 'Signature'),
       ...pathOperators(commands, map),
       fill(),
+      PDFOperator.of('EMC'),
       popGraphicsState(),
       ...unturn,
     );

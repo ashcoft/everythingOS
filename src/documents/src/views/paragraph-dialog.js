@@ -1,5 +1,6 @@
 import { el } from '../ui/dom.js';
 import { tabStrip, field, checkbox, group, select, distance, points, openFormatDialog, paragraphPreview } from './format-dialog-kit.js';
+import { physicalAlignment } from '../engine/rtl-paragraph.js';
 
 const ALIGNMENTS = [['left', 'Left'], ['center', 'Centered'], ['right', 'Right'], ['both', 'Justified'], ['distribute', 'Distributed']];
 const OUTLINE = [...Array.from({ length: 9 }, (_, i) => [String(i), `Level ${i + 1}`]), ['9', 'Body text']];
@@ -35,7 +36,14 @@ export function lineSetting(choice, amount) {
  */
 export function openParagraphDialog({ format: f, unit = 'in', canSetOutline = true, apply, openTabs, setDefault, onClose, initialTab = 'indents' }) {
   /* ---- Indents and Spacing ---- */
-  const alignment = select('Alignment', ALIGNMENTS, f.alignment, { mixed: f.alignment === null });
+  // Thai Distributed (§17.18.44 thaiDistribute) is offered where a paragraph has it, so the dialog shows it and keeps it.
+  // Left and Right name sides of the page. The file keeps alignment relative to the reading direction
+  // (rtl-paragraph.js), so a right-to-left paragraph shows, and stores, the opposite value. With mixed
+  // directions the stored value is shown as it is.
+  const direction = select('Direction', [['ltr', 'Left-to-right'], ['rtl', 'Right-to-left']], f.bidi === null ? '' : f.bidi ? 'rtl' : 'ltr', { mixed: f.bidi === null });
+  const rtlNow = () => direction.value === 'rtl';
+  const alignment = select('Alignment', f.alignment === 'thaiDistribute' ? [...ALIGNMENTS, ['thaiDistribute', 'Thai Distributed']] : ALIGNMENTS, f.alignment === null ? null : physicalAlignment(f.alignment, !!f.bidi), { mixed: f.alignment === null });
+  let shownRtl = !!f.bidi;
   const outline = select('Outline level', OUTLINE, f.outlineLevel === null ? '' : String(f.outlineLevel), { mixed: f.outlineLevel === null });
   outline.disabled = !canSetOutline;
   if (!canSetOutline) outline.title = 'Built-in heading styles have a fixed outline level.';
@@ -45,24 +53,41 @@ export function openParagraphDialog({ format: f, unit = 'in', canSetOutline = tr
   const syncSpecial = () => { by.disabled = !special.value || special.value === 'none'; if (!by.disabled && by.value === '') by.value = unit === 'cm' ? '1.27' : '0.5'; };
   special.addEventListener('change', syncSpecial); syncSpecial();
   const leftLabel = el('span.field-label', {}, 'Left'), rightLabel = el('span.field-label', {}, 'Right');
-  const mirror = checkbox('Mirror indents', f.mirrorIndents, on => { leftLabel.textContent = on ? 'Inside' : 'Left'; rightLabel.textContent = on ? 'Outside' : 'Right'; preview(); });
-  if (f.mirrorIndents) { leftLabel.textContent = 'Inside'; rightLabel.textContent = 'Outside'; }
-  const before = points('Spacing before', f.spaceBefore, { step: 1 }), after = points('Spacing after', f.spaceAfter, { step: 1 });
+  // The stored left indent is the one before the text: on the right in a right-to-left paragraph.
+  const labelIndents = on => {
+    leftLabel.textContent = on ? 'Inside' : rtlNow() ? 'Before text' : 'Left'; rightLabel.textContent = on ? 'Outside' : rtlNow() ? 'After text' : 'Right';
+    // The fields are named as they are labelled: "Left indent" would name the other side of a right-to-left paragraph.
+    const named = !on && rtlNow();
+    left.setAttribute('aria-label', `${named ? 'Before text' : 'Left'} indent (${left.unit})`);
+    right.setAttribute('aria-label', `${named ? 'After text' : 'Right'} indent (${right.unit})`);
+  };
+  const mirror = checkbox('Mirror indents', f.mirrorIndents, on => { labelIndents(on); preview(); });
+  labelIndents(!!f.mirrorIndents);
+  direction.addEventListener('change', () => {
+    // The paragraph turns over as a whole: its alignment keeps its stored value, so the side shown flips.
+    if (alignment.value) alignment.value = physicalAlignment(physicalAlignment(alignment.value, shownRtl), rtlNow());
+    shownRtl = rtlNow(); labelIndents(mirror.box.checked && !mirror.box.indeterminate); preview();
+  });
+  // A document's amounts need not fall on the arrows' steps (spacing is kept in twentieths of a point, 7.5 pt or
+  // 13.8 pt), so the fields take any amount, as Word does; it is rounded to the file's units where it is applied.
+  const before = points('Spacing before', f.spaceBefore, { step: 'any' }), after = points('Spacing after', f.spaceAfter, { step: 'any' });
   const [choice, amount] = lineChoice(f.lineRule, f.lineSpacing);
+  // A multiple is kept in 240ths of a line: Word's 1.08 is 259/240. It shows to two places, as Word shows it, and an
+  // untouched amount keeps its exact value.
+  const shownAmount = choice === 'multiple' ? String(Number(Number(amount).toFixed(2))) : String(amount);
   const line = select('Line spacing', LINE_CHOICES, choice, { mixed: !choice });
-  const at = el('input.input', { type: 'number', min: 0, step: 'any', value: amount, placeholder: choice ? '' : 'Mixed', 'aria-label': 'Line spacing at' });
+  const at = el('input.input', { type: 'number', min: 0, step: 'any', value: shownAmount, placeholder: choice ? '' : 'Mixed', 'aria-label': 'Line spacing at' });
   const syncLine = (fill = false) => {
     const fixed = ['single', 'oneHalf', 'double', ''].includes(line.value);
     at.disabled = fixed;
     at.max = line.value === 'multiple' ? 5 : 600;
-    at.step = line.value === 'multiple' ? 0.01 : 0.5;
     if (fixed) at.value = '';
     else if (fill || at.value === '') at.value = line.value === 'multiple' ? '3' : '12';
   };
   line.addEventListener('change', () => { syncLine(true); preview(); }); syncLine();
   const contextual = checkbox('Don’t add space between paragraphs of the same style', f.contextualSpacing);
   const indentsPanel = el('div', {},
-    group('General', el('div.fmt-grid', {}, field('Alignment', alignment), field('Outline level', outline))),
+    group('General', el('div.fmt-grid', {}, field('Alignment', alignment), field('Outline level', outline), field('Direction', direction))),
     group('Indentation', el('div.fmt-grid', {}, el('label.ed-font-field', {}, leftLabel, left), el('label.ed-font-field', {}, rightLabel, right), field('Special', special), field(`By (${by.unit})`, by)), mirror),
     group('Spacing', el('div.fmt-grid', {}, field('Before (pt)', before), field('After (pt)', after), field('Line spacing', line), field('At', at)), contextual));
 
@@ -71,8 +96,7 @@ export function openParagraphDialog({ format: f, unit = 'in', canSetOutline = tr
   const exceptions = [['suppressLineNumbers', 'Suppress line numbers'], ['suppressAutoHyphens', 'Don’t hyphenate']].map(([key, label]) => ({ key, node: checkbox(label, f[key]) }));
   const breaksPanel = el('div', {},
     group('Pagination', el('div.fmt-checks', {}, ...flags.map(x => x.node))),
-    group('Formatting exceptions', el('div.fmt-checks', {}, ...exceptions.map(x => x.node))),
-    el('p.field-hint', {}, 'Line numbers and hyphenation are kept in the file for other word processors; this editor does not number lines or hyphenate automatically.'));
+    group('Formatting exceptions', el('div.fmt-checks', {}, ...exceptions.map(x => x.node))));
   const tabs = tabStrip('Paragraph settings', [['indents', 'Indents and Spacing', indentsPanel], ['breaks', 'Line and Page Breaks', breaksPanel]]);
 
   /* ---- Preview ---- */
@@ -81,9 +105,10 @@ export function openParagraphDialog({ format: f, unit = 'in', canSetOutline = tr
     const s = sample.sample.style, scale = 1 / 1440 * 40; // 40px per inch in the miniature page
     const twips = input => { const v = input.read?.(); return v ?? 0; };
     const align = alignment.value || 'left';
-    s.textAlign = align === 'both' || align === 'distribute' ? 'justify' : align;
+    s.textAlign = align === 'both' || align === 'distribute' || align === 'thaiDistribute' ? 'justify' : align;
     s.textAlignLast = align === 'distribute' ? 'justify' : '';
-    const leftTw = twips(left), rightTw = twips(right);
+    const leftTw = twips(rtlNow() ? right : left), rightTw = twips(rtlNow() ? left : right);
+    s.direction = rtlNow() ? 'rtl' : 'ltr';
     s.marginLeft = `${Math.max(-20, leftTw * scale)}px`; s.marginRight = `${Math.max(-20, rightTw * scale)}px`;
     const first = special.value === 'firstLine' ? twips(by) : special.value === 'hanging' ? -twips(by) : 0;
     s.textIndent = `${first * scale}px`;
@@ -98,7 +123,10 @@ export function openParagraphDialog({ format: f, unit = 'in', canSetOutline = tr
   /* ---- Reading the patch ---- */
   function patch() {
     const result = {};
-    if (alignment.value && alignment.value !== f.alignment) result.alignment = alignment.value;
+    // A caller that gives no direction (a style or a search format) means left-to-right.
+    if (direction.value && (f.bidi === null || rtlNow() !== !!f.bidi)) result.bidi = rtlNow();
+    const stored = alignment.value && physicalAlignment(alignment.value, direction.value ? rtlNow() : false);
+    if (stored && stored !== f.alignment) result.alignment = stored;
     if (canSetOutline && outline.value !== '' && Number(outline.value) !== f.outlineLevel) result.outlineLevel = Number(outline.value);
     for (const [key, input] of [['indentLeft', left], ['indentRight', right]]) { const v = input.read(); if (v !== null && v !== f[key]) result[key] = v; }
     if (special.value) {
@@ -106,7 +134,7 @@ export function openParagraphDialog({ format: f, unit = 'in', canSetOutline = tr
       if (v !== f.firstLine) result.firstLine = v;
     }
     for (const [key, input] of [['spaceBefore', before], ['spaceAfter', after]]) { const v = input.read(); if (v !== null && v !== f[key]) result[key] = v; }
-    if (line.value) {
+    if (line.value && !(line.value === choice && at.value === shownAmount)) {
       if (!line.value.match(/single|oneHalf|double/) && (at.value === '' || !at.checkValidity())) throw new Error('Enter a line spacing amount.');
       const setting = lineSetting(line.value, at.value);
       if (setting.lineRule !== f.lineRule || setting.lineSpacing !== f.lineSpacing) Object.assign(result, setting);

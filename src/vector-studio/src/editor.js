@@ -15,6 +15,8 @@ import { Emitter } from './lib/emitter.js';
 import { Viewport } from './render/viewport.js';
 import { DEFAULT_STYLE, createGroup } from './model/nodes.js';
 import { selectionBounds, selectionFrame, nodeBounds } from './model/geometry.js';
+import { liveDef } from './model/live.js';
+import { moveGradient } from './model/gradients.js';
 
 export const DEFAULT_VIEW_OPTIONS = {
   mode: 'preview', // preview | outline
@@ -68,10 +70,13 @@ export class SelectionSet extends Set {
 }
 
 export class Editor extends Emitter {
+  #unsubs = [];
+
   constructor(doc, { file = null, prefs } = {}) {
     super();
     this.doc = doc;
     this.file = file; // { path, name, kind: 'puter'|'local'|null }
+    this.windowNumber = null; // secondary views of the same document have distinct numbered titles
     this.prefs = prefs;
     this.view = new Viewport();
     this.selection = new SelectionSet();
@@ -88,20 +93,38 @@ export class Editor extends Emitter {
     this.lastTransform = null; // matrix for Transform Again
     this.viewInitialized = false;
 
-    doc.selection = {
+    this.selectionBinding = doc.selection = {
       get: () => ({ ids: [...this.selection], anchors: [...this.anchors].map(([k, v]) => [k, [...v]]) }),
       set: (s) => {
-        this.selection = new SelectionSet(s.ids.filter((id) => doc.has(id)));
-        this.anchors = new Map(s.anchors.filter(([k]) => doc.has(k)).map(([k, v]) => [k, new Set(v)]));
+        // History must respect the receiving window's isolation as well as visibility and locks.
+        // Undo can remove the temporary group around an isolated leaf before the change event
+        // repairs isolation, so use the surviving leaf in that case.
+        const isolation = doc.has(this.isolation) ? this.isolation : doc.has(this.isolationLeaf) ? this.isolationLeaf : null;
+        const ok = (id) => doc.has(id) && !doc.isHidden(id) && !doc.isLocked(id)
+          && (!isolation || id === isolation || doc.isAncestor(isolation, id));
+        this.selection = new SelectionSet(s.ids.filter(ok));
+        this.anchors = new Map(s.anchors.filter(([k]) => ok(k)).map(([k, v]) => [k, new Set(v)]));
         this.emit('selection');
       },
     };
-    doc.on('change', (e) => {
-      if (e.structural) this.#pruneSelection();
+    this.#unsubs.push(this.on('selection', () => doc.selectionChanged()));
+    this.#unsubs.push(doc.on('change', (e) => {
+      if (e.structural) this.#pruneSelection(e.commit);
       if (e.commit && this.isolation && !doc.has(this.isolation)) this.#lostIsolation();
       if (!doc.has(this.activeLayerId)) this.activeLayerId = doc.root.children[doc.root.children.length - 1];
+      // Undo, or canceling an Alt-drag duplicate, can remove the active artboard.
+      const boards = doc.artboards?.length ?? 0;
+      const lostBoard = boards > 0 && this.activeArtboard >= boards;
+      if (lostBoard) this.activeArtboard = boards - 1;
       this.emit('doc-change', e);
-    });
+      if (lostBoard) this.emit('artboard');
+    }));
+  }
+
+  /** Detach a closed window without affecting other editors of the same document. */
+  destroy() {
+    for (const off of this.#unsubs.splice(0)) off();
+    if (this.doc.selection === this.selectionBinding) this.doc.selection = null;
   }
 
   /**
@@ -124,13 +147,34 @@ export class Editor extends Emitter {
 
   /** Tab and title name: the file name once saved or opened, else the document name. */
   get name() {
-    return this.file?.name || this.doc.root.name;
+    const name = this.file?.name || this.doc.root.name;
+    return this.windowNumber == null ? name : `${name}:${this.windowNumber}`;
   }
 
-  #pruneSelection() {
+  /**
+   * Drop selected objects that are gone; after a committed change also
+   * those moved into a hidden or locked container (a Layers panel drop),
+   * which must not stay editable.
+   */
+  #pruneSelection(committed = false) {
     let changed = false;
+    const doc = this.doc;
+    // Hidden or locked, per container (one walk up per parent, not per object).
+    const off = new Map();
+    const blocked = (pid) => {
+      if (!pid) return false;
+      let v = off.get(pid);
+      if (v === undefined) {
+        const p = doc.get(pid);
+        v = Boolean(p && (p.hidden || p.locked || blocked(p.parent)));
+        off.set(pid, v);
+      }
+      return v;
+    };
     for (const id of this.selection) {
-      if (!this.doc.has(id)) {
+      // (Mid-transaction only has(): reading would hand out containers the transaction edits in place.)
+      const n = committed ? doc.get(id) : null;
+      if (committed ? !n || n.hidden || n.locked || blocked(n.parent) : !doc.has(id)) {
         this.selection.delete(id);
         this.anchors.delete(id);
         changed = true;
@@ -311,6 +355,8 @@ export class Editor extends Emitter {
     while (n && n.parent && n.id !== stop) {
       const p = this.doc.get(n.parent);
       if (!p || p.type === 'layer' || p.type === 'root' || p.id === stop) break;
+      // Live objects opened for editing (an envelope's contents) select their children.
+      if (p.type === 'group' && p.live && liveDef(p)?.selectContents) break;
       n = p;
     }
     return n;
@@ -371,11 +417,14 @@ export class Editor extends Emitter {
    */
   #isolationContainer(leaf) {
     const doc = this.doc;
-    const parent = doc.get(leaf.parent);
+    // A subpath of a compound path: the compound path is the object that gets wrapped (only paths go inside one).
+    let obj = leaf;
+    while (doc.get(obj.parent)?.type === 'compound') obj = doc.get(obj.parent);
+    const parent = doc.get(obj.parent);
     if (!doc.tx || !parent) return parent || doc.layers().slice(-1)[0];
     const g = createGroup([]);
-    doc.insert(g, parent.id, parent.children.indexOf(leaf.id));
-    doc.move(leaf.id, g.id);
+    doc.insert(g, parent.id, parent.children.indexOf(obj.id));
+    doc.move(obj.id, g.id);
     this.isolationLeaf = leaf.id;
     this.isolation = g.id;
     this.emit('isolation');
@@ -389,8 +438,18 @@ export class Editor extends Emitter {
    * transaction.
    */
   drawTarget() {
-    const base = { parentId: this.targetLayer().id, index: Infinity };
+    const base = this.newArtTarget();
     return this.drawTargetHook?.(this, base) || base;
+  }
+
+  /**
+   * Where commands put new artwork, ignoring the drawing mode: the top of
+   * the target layer, or just below the clipping path in an isolated clip
+   * group (the last child clips).
+   */
+  newArtTarget() {
+    const t = this.targetLayer();
+    return { parentId: t.id, index: t.clip && t.children.length ? t.children.length - 1 : Infinity };
   }
 
   /** Insert newly drawn artwork (and its built descendants) at the draw target. */
@@ -407,6 +466,8 @@ export class Editor extends Emitter {
 
   setStyle(patch) {
     this.style = { ...this.style, ...patch };
+    // Paint for new objects: a gradient's end points belong to the object it came from.
+    for (const k of ['fill', 'stroke']) if (patch[k]) this.style[k] = moveGradient(patch[k]);
     this.emit('style');
   }
 
@@ -421,9 +482,19 @@ export class Editor extends Emitter {
     this.emit('view');
   }
 
+  /**
+   * Room (CSS px) Fit Artboard and Fit All leave around the art: 48 px, and
+   * 16 px clear of chrome floating over the canvas (`overlayInsets`, set by the app).
+   */
+  fitMargin() {
+    const over = this.overlayInsets?.() || {};
+    const m = (side) => Math.max(48, (over[side] || 0) + 16);
+    return { top: m('top'), right: m('right'), bottom: m('bottom'), left: m('left') };
+  }
+
   fitArtboard(index = this.activeArtboard) {
     const a = this.artboard(index);
-    if (a) this.view.fit(a, 48);
+    if (a) this.view.fit(a, this.fitMargin());
     this.viewChanged();
   }
 
@@ -432,7 +503,7 @@ export class Editor extends Emitter {
     for (const a of this.doc.artboards) {
       r = r ? { x: Math.min(r.x, a.x), y: Math.min(r.y, a.y), w: Math.max(r.x + r.w, a.x + a.w) - Math.min(r.x, a.x), h: Math.max(r.y + r.h, a.y + a.h) - Math.min(r.y, a.y) } : { ...a };
     }
-    if (r) this.view.fit(r, 48);
+    if (r) this.view.fit(r, this.fitMargin());
     this.viewChanged();
   }
 

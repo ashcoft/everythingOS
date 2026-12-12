@@ -51,8 +51,13 @@ export interface Tool {
   // HTML for the options bar; `bindOptions` wires it after insertion.
   options?: (e: Editor) => string;
   bindOptions?: (ctx: ToolOptionsContext) => void;
+  // Refresh mounted controls without replacing them; false requests a rebuild.
+  updateOptions?: (ctx: ToolOptionsContext) => boolean;
   activate?: (e: Editor) => void;
-  deactivate?: (e: Editor) => void;
+  // Ends the tool's work in the active document, because another tool is
+  // chosen or another document is shown; a promise when finishing takes time
+  // (switching documents waits for it).
+  deactivate?: (e: Editor, reason?: 'tool' | 'document') => void | Promise<void>;
   pointerDown?: (e: Editor, p: CanvasPointer) => void | Promise<void>;
   pointerMove?: (e: Editor, p: CanvasPointer) => void;
   pointerUp?: (e: Editor, p: CanvasPointer) => void | Promise<void>;
@@ -60,6 +65,9 @@ export interface Tool {
   hover?: (e: Editor, p: CanvasPointer) => void;
   doubleClick?: (e: Editor, p: CanvasPointer) => void;
   keyDown?: (e: Editor, event: KeyboardEvent) => boolean;
+  // A right-click on the canvas: true when the tool showed its own menu or
+  // picker instead of the canvas context menu.
+  contextMenu?: (e: Editor, event: MouseEvent) => boolean;
   // SVG markup in document coordinates drawn above the canvas.
   overlay?: (e: Editor) => string;
   // Tools that do not change the document can run without one.

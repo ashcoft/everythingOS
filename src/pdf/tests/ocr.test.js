@@ -1,10 +1,10 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { PDFDocument, PDFName, degrees } from 'pdf-lib';
+import { PDFDocument, PDFName, StandardFonts, degrees } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { createCanvas } from '@napi-rs/canvas';
+import { createCanvas, GlobalFonts } from '@napi-rs/canvas';
 import {
   OCR_TAG,
   addOcrTextLayer,
@@ -17,6 +17,9 @@ import { createOcrEngine } from '../src/ocr-engine.js';
 import { autotagDocument } from '../src/core/autotag.js';
 
 const fontFile = new URL('../public/fonts/NotoSans-Regular.ttf', import.meta.url);
+// Canvas text is drawn in the bundled face: a CI machine may have no system font for 'sans-serif',
+// which then draws nothing.
+GlobalFonts.registerFromPath(fileURLToPath(fontFile), 'OCR Test Sans');
 const langPath = fileURLToPath(
   new URL('../node_modules/@tesseract.js-data/eng/4.0.0_best_int', import.meta.url),
 );
@@ -150,7 +153,7 @@ describe('OCR end to end', () => {
     context.fillStyle = '#fff';
     context.fillRect(0, 0, 600, 120);
     context.fillStyle = '#000';
-    context.font = '40px sans-serif';
+    context.font = "40px 'OCR Test Sans'";
     context.fillText('Cancel and retry', 20, 75);
     const controller = new AbortController();
     const job = engine.recognize(canvas, { signal: controller.signal });
@@ -160,6 +163,22 @@ describe('OCR end to end', () => {
     expect(again.text.trim()).toBe('Cancel and retry');
     expect([again.width, again.height]).toEqual([600, 120]);
   }, 120000);
+
+  // A model that did not load (offline) left tesseract.js's new worker pending, and the
+  // recognition with it, for good; a core that did not load read "failed: undefined".
+  it('says when the recognizer cannot start, instead of waiting for good', async () => {
+    const missing = createOcrEngine({
+      langPath: fileURLToPath(new URL('./fixtures/no-such-model/', import.meta.url)),
+    });
+    try {
+      const canvas = createCanvas(40, 20);
+      await expect(missing.recognize(canvas)).rejects.toThrow(
+        'Text recognition could not start. Check the connection and try again.',
+      );
+    } finally {
+      await missing.terminate();
+    }
+  }, 60000);
 });
 
 /** A synthetic result: words in image pixels on a `width` x `height` render. */
@@ -268,6 +287,34 @@ describe('replacing and removing the layer', () => {
     const reopened = await PDFDocument.load(await doc.save());
     await addOcrTextLayer(reopened, 0, result);
     expect(await strings(reopened)).toEqual(['Visible', 'Only', 'once']);
+  });
+
+  it('recognized again on purpose, a page drops another program’s invisible text layer', async () => {
+    // Another program's OCR layer: invisible text (render mode 3). Text that clips stays.
+    const withOldLayer = async () => {
+      const doc = await PDFDocument.create();
+      const font = await doc.embedFont(StandardFonts.Helvetica);
+      const page = doc.addPage([612, 792]);
+      page.drawText('Visible', { x: 300, y: 300, size: 12, font });
+      const name = page.node.Resources().lookup(PDFName.of('Font')).keys()[0].decodeText();
+      page.node.addContentStream(
+        doc.context.register(
+          doc.context.flateStream(
+            `BT /${name} 12 Tf 3 Tr 100 600 Td (Older words) Tj ET ` +
+              `BT /${name} 12 Tf 7 Tr 100 500 Td (Clip) Tj ET`,
+          ),
+        ),
+      );
+      return doc;
+    };
+    const doc = await withOldLayer();
+    expect(await strings(doc)).toEqual(['Visible', 'Older words', 'Clip']);
+    await addOcrTextLayer(doc, 0, result, { replaceInvisible: true });
+    expect(await strings(doc)).toEqual(['Visible', 'Clip', 'Only', 'once']);
+    // Unless asked, another program's layer is left alone.
+    const kept = await withOldLayer();
+    await addOcrTextLayer(kept, 0, result);
+    expect(await strings(kept)).toEqual(['Visible', 'Older words', 'Clip', 'Only', 'once']);
   });
 
   it('tags text recognized again with marked-content IDs the old tags do not hold', async () => {

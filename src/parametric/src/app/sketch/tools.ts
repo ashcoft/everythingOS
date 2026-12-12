@@ -3,8 +3,9 @@
 
 import type { Id, SkArc, SkLine, SketchFeature } from '../../model/types';
 import { type Vec2, angle2, cross2, dist2, norm2, sub2 } from '../../math/vec';
-import { ORIGIN_ID, SketchIndex, splineBeziers, bezierPoint } from '../../sketch/geom';
-import { extendAt, filletCorner, smartDimension, trimAt } from '../../sketch/ops';
+import { ORIGIN_ID, SketchIndex, splineBeziers, bezierPoint, circumcenter } from '../../sketch/geom';
+import { PROJECTED_LOCKED, usedPoints, extendAt, extendPreview, filletCorner, filletPreview, smartDimension, trimAt, trimPreview, zeroDimensionReason } from '../../sketch/ops';
+import { isExternal } from '../../sketch/external';
 import { h } from '../../ui/dom';
 import { toast } from '../../ui/overlay';
 import { numberField } from '../pm';
@@ -28,6 +29,9 @@ const arcPts = (c: Vec2, r: number, a0: number, sweep: number, n = 48): Vec2[] =
   return out;
 };
 
+/** The existing point (end point, centre or the origin) a snap landed on. */
+const snappedPoint = (s: Snap): Id | null => ((s.kind === 'point' || s.kind === 'center' || s.kind === 'origin') && s.pointId) || null;
+
 /** Adds horizontal/vertical relations implied by a direction snap. */
 function directionRelation(sk: SketchFeature, lineId: Id, s: Snap, newId: (p: string) => Id) {
   if (s.kind === 'h') sk.constraints.push({ id: newId('r'), type: 'horizontal', refs: [lineId] });
@@ -39,6 +43,8 @@ function directionRelation(sk: SketchFeature, lineId: Id, s: Snap, newId: (p: st
 export function lineTool(ed: SketchEditor, construction = false): SkTool {
   let start: { s: Snap; id: Id | null; p: Vec2 } | null = null;
   let downAt: { x: number; y: number } | null = null;
+  /** The current press started the line (rather than continuing a chain). */
+  let pressStarted = false;
   let chain = 0;
   const commitSegment = (end: Snap) => {
     if (!start || dist2(start.p, end.p) < ed.px * 2) return;
@@ -58,13 +64,20 @@ export function lineTool(ed: SketchEditor, construction = false): SkTool {
   return {
     id: construction ? 'centerline' : 'line',
     label: construction ? 'Centerline' : 'Line',
-    hint: 'Click to start a line, click again to add segments. Double-click or press Esc to finish.',
+    hint: 'Click to start a line, click again to add segments. Double-click or press Esc to finish. Press A to carry on with a tangent arc.',
     from: () => start?.p ?? null,
+    chainEnd: () => (chain > 0 && start?.id) || null,
     exclude: () => new Set<Id>(),
     down(s, e) {
       downAt = { x: e.x, y: e.y };
+      pressStarted = !start;
       if (!start) { start = { s, id: null, p: s.p }; chain = 0; }
       return true;
+    },
+    cancelPress() {
+      if (pressStarted) { start = null; ed.setPreview([]); }
+      downAt = null;
+      pressStarted = false;
     },
     move(s, _e, dragging) {
       void dragging;
@@ -89,6 +102,12 @@ export function lineTool(ed: SketchEditor, construction = false): SkTool {
       return true;
     },
     dbl() {
+      start = null;
+      ed.setPreview([]);
+      return true;
+    },
+    enter() {
+      if (!start) return false;
       start = null;
       ed.setPreview([]);
       return true;
@@ -120,7 +139,8 @@ export function rectangleTool(ed: SketchEditor, centered = false): SkTool {
     ed.edit(centered ? 'Add center rectangle' : 'Add rectangle', (sk, newId) => {
       const ids: Id[] = cs.map((p, i) => {
         if (!centered && i === 0) return ed.commitPoint(sk, first!, newId);
-        if (!centered && i === 2) return ed.commitPoint(sk, second, newId);
+        // The clicked corner keeps what it snapped to (a point, a curve), as the cursor showed.
+        if (i === 2) return ed.commitPoint(sk, second, newId);
         const id = newId('p');
         sk.entities.push({ id, t: 'point', x: p[0], y: p[1] });
         return id;
@@ -137,17 +157,20 @@ export function rectangleTool(ed: SketchEditor, centered = false): SkTool {
         { id: newId('r'), type: 'vertical', refs: [lines[3]] },
       );
       if (centered) {
-        // Construction diagonals meeting at the centre point.
+        // Construction diagonals meeting at the centre point. The diagonals
+        // of a horizontal/vertical rectangle bisect each other, so a midpoint
+        // relation on the second one would be redundant (over-defined).
         const c = ed.commitPoint(sk, first!, newId);
         const d1 = newId('l'), d2 = newId('l');
         sk.entities.push({ id: d1, t: 'line', a: ids[0], b: ids[2], construction: true }, { id: d2, t: 'line', a: ids[1], b: ids[3], construction: true });
-        sk.constraints.push({ id: newId('r'), type: 'midpoint', refs: [c, d1] }, { id: newId('r'), type: 'midpoint', refs: [c, d2] });
+        sk.constraints.push({ id: newId('r'), type: 'midpoint', refs: [c, d1] });
       }
     });
     first = null;
     ed.setPreview([]);
   };
   let downAt: { x: number; y: number } | null = null;
+  let pressStarted = false;
   return {
     id: centered ? 'centerRectangle' : 'rectangle',
     label: centered ? 'Center Rectangle' : 'Corner Rectangle',
@@ -155,8 +178,14 @@ export function rectangleTool(ed: SketchEditor, centered = false): SkTool {
     from: () => null,
     down(s, e) {
       downAt = { x: e.x, y: e.y };
+      pressStarted = !first;
       if (!first) first = s;
       return true;
+    },
+    cancelPress() {
+      if (pressStarted) { first = null; ed.setPreview([]); }
+      downAt = null;
+      pressStarted = false;
     },
     move(s) {
       if (!first) return;
@@ -186,6 +215,7 @@ export function rectangleTool(ed: SketchEditor, centered = false): SkTool {
 export function circleTool(ed: SketchEditor): SkTool {
   let center: Snap | null = null;
   let downAt: { x: number; y: number } | null = null;
+  let pressStarted = false;
   const commit = (s: Snap) => {
     const r = dist2(center!.p, s.p);
     if (r < ed.px * 2) return;
@@ -193,7 +223,8 @@ export function circleTool(ed: SketchEditor): SkTool {
       const c = ed.commitPoint(sk, center!, newId);
       const id = newId('c');
       sk.entities.push({ id, t: 'circle', c, r });
-      if (s.kind === 'point' && s.pointId) sk.constraints.push({ id: newId('r'), type: 'coincident', refs: [s.pointId, id] });
+      const on = snappedPoint(s);
+      if (on) sk.constraints.push({ id: newId('r'), type: 'coincident', refs: [on, id] });
     });
     center = null;
     ed.setPreview([]);
@@ -202,7 +233,12 @@ export function circleTool(ed: SketchEditor): SkTool {
     id: 'circle',
     label: 'Circle',
     hint: 'Click the centre, then a point on the circle.',
-    down(s, e) { downAt = { x: e.x, y: e.y }; if (!center) center = s; return true; },
+    down(s, e) { downAt = { x: e.x, y: e.y }; pressStarted = !center; if (!center) center = s; return true; },
+    cancelPress() {
+      if (pressStarted) { center = null; ed.setPreview([]); }
+      downAt = null;
+      pressStarted = false;
+    },
     move(s) { if (center) ed.setPreview([circlePts(center.p, dist2(center.p, s.p)), [center.p, s.p]], [center.p]); },
     up(s, e) { if (downAt && center && Math.hypot(e.x - downAt.x, e.y - downAt.y) > 6) commit(s); downAt = null; },
     click(s) { if (!center) { center = s; return true; } commit(s); return true; },
@@ -214,12 +250,8 @@ export function circleTool(ed: SketchEditor): SkTool {
 export function perimeterCircleTool(ed: SketchEditor): SkTool {
   const pts: Snap[] = [];
   const circ = (a: Vec2, b: Vec2, c: Vec2): { c: Vec2; r: number } | null => {
-    const d = 2 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
-    if (Math.abs(d) < 1e-12) return null;
-    const a2 = a[0] ** 2 + a[1] ** 2, b2 = b[0] ** 2 + b[1] ** 2, c2 = c[0] ** 2 + c[1] ** 2;
-    const ux = (a2 * (b[1] - c[1]) + b2 * (c[1] - a[1]) + c2 * (a[1] - b[1])) / d;
-    const uy = (a2 * (c[0] - b[0]) + b2 * (a[0] - c[0]) + c2 * (b[0] - a[0])) / d;
-    return { c: [ux, uy], r: dist2([ux, uy], a) };
+    const center = circumcenter(a, b, c);
+    return center ? { c: center, r: dist2(center, a) } : null;
   };
   return {
     id: 'perimeterCircle',
@@ -233,6 +265,8 @@ export function perimeterCircleTool(ed: SketchEditor): SkTool {
       }
     },
     click(s) {
+      // A repeated click (e.g. a double-click) does not count as another point.
+      if (pts.some((q) => dist2(q.p, s.p) < ed.px * 2)) return true;
       pts.push(s);
       if (pts.length < 3) return true;
       const c = circ(pts[0].p, pts[1].p, pts[2].p);
@@ -245,7 +279,7 @@ export function perimeterCircleTool(ed: SketchEditor): SkTool {
         sk.entities.push({ id: cid, t: 'point', x: c.c[0], y: c.c[1] });
         const id = newId('c');
         sk.entities.push({ id, t: 'circle', c: cid, r: c.r });
-        for (const p of sel) if ((p.kind === 'point' || p.kind === 'origin') && p.pointId) sk.constraints.push({ id: newId('r'), type: 'coincident', refs: [p.pointId, id] });
+        for (const p of sel) { const on = snappedPoint(p); if (on) sk.constraints.push({ id: newId('r'), type: 'coincident', refs: [on, id] }); }
       });
       return true;
     },
@@ -285,15 +319,27 @@ export function centerArcTool(ed: SketchEditor): SkTool {
     },
     click(s) {
       if (!c) { c = s; return true; }
-      if (!a) { a = s; lastAngle = angle2(sub2(s.p, c.p)); acc = 0; return true; }
+      // Clicks on the centre or back on the start point (e.g. double-clicks)
+      // would make a zero-radius arc or one closed on itself.
+      if (!a) {
+        if (dist2(c.p, s.p) < ed.px * 2) return true;
+        a = s; lastAngle = angle2(sub2(s.p, c.p)); acc = 0; return true;
+      }
       const r = dist2(c.p, a.p);
       const ang = angle2(sub2(s.p, c.p));
       const end: Vec2 = [c.p[0] + r * Math.cos(ang), c.p[1] + r * Math.sin(ang)];
+      if (dist2(end, a.p) < ed.px * 2 || (s.kind === 'point' && s.pointId && s.pointId === a.pointId)) return true;
       const cc = c, aa = a;
+      // The end lies on the arc's circle, where the cursor's direction meets
+      // it. It joins what the cursor snapped to (a point, a curve) only when
+      // that is there too: joining a point off the circle made the solver drag
+      // the point or the arc to meet.
+      const joins = dist2(end, s.p) <= ed.snapTolerance;
+      const last: Snap = joins ? s : { p: end, raw: s.raw, kind: 'none' };
       ed.edit('Add arc', (sk, newId) => {
         const cid = ed.commitPoint(sk, cc, newId);
         const pa = ed.commitPoint(sk, aa, newId);
-        const pb = s.kind === 'point' && s.pointId ? s.pointId : ed.commitPoint(sk, { ...s, p: end }, newId);
+        const pb = joins && s.kind === 'point' && s.pointId ? s.pointId : ed.commitPoint(sk, { ...last, p: end }, newId);
         const id = newId('a');
         sk.entities.push(sweepSign > 0 ? { id, t: 'arc', c: cid, a: pa, b: pb } : { id, t: 'arc', c: cid, a: pb, b: pa });
       });
@@ -309,10 +355,8 @@ export function centerArcTool(ed: SketchEditor): SkTool {
 export function threePointArcTool(ed: SketchEditor): SkTool {
   let p1: Snap | null = null, p2: Snap | null = null;
   const solve = (a: Vec2, b: Vec2, m: Vec2) => {
-    const d = 2 * (a[0] * (b[1] - m[1]) + b[0] * (m[1] - a[1]) + m[0] * (a[1] - b[1]));
-    if (Math.abs(d) < 1e-12) return null;
-    const a2 = a[0] ** 2 + a[1] ** 2, b2 = b[0] ** 2 + b[1] ** 2, m2 = m[0] ** 2 + m[1] ** 2;
-    const c: Vec2 = [(a2 * (b[1] - m[1]) + b2 * (m[1] - a[1]) + m2 * (a[1] - b[1])) / d, (a2 * (m[0] - b[0]) + b2 * (a[0] - m[0]) + m2 * (b[0] - a[0])) / d];
+    const c = circumcenter(a, b, m);
+    if (!c) return null;
     const ccw = cross2(sub2(m, a), sub2(b, m)) > 0;
     return { c, r: dist2(c, a), ccw };
   };
@@ -334,12 +378,14 @@ export function threePointArcTool(ed: SketchEditor): SkTool {
     },
     click(s) {
       if (!p1) { p1 = s; return true; }
-      if (!p2) { p2 = s; return true; }
+      // A repeated click (e.g. a double-click) or a point in line with the
+      // ends makes no arc: keep waiting for a usable point.
+      if (!p2) { if (dist2(p1.p, s.p) >= ed.px * 2) p2 = s; return true; }
       const g = solve(p1.p, p2.p, s.p);
+      if (!g || dist2(p1.p, s.p) < ed.px * 2 || dist2(p2.p, s.p) < ed.px * 2) return true;
       const a = p1, b = p2;
       p1 = p2 = null;
       ed.setPreview([]);
-      if (!g) return true;
       ed.edit('Add arc', (sk, newId) => {
         const ia = ed.commitPoint(sk, a, newId);
         const ib = ed.commitPoint(sk, b, newId);
@@ -347,6 +393,9 @@ export function threePointArcTool(ed: SketchEditor): SkTool {
         sk.entities.push({ id: ic, t: 'point', x: g.c[0], y: g.c[1] });
         const id = newId('a');
         sk.entities.push(g.ccw ? { id, t: 'arc', c: ic, a: ia, b: ib } : { id, t: 'arc', c: ic, a: ib, b: ia });
+        // A point the arc was drawn through stays on it, as for a perimeter circle.
+        const on = snappedPoint(s);
+        if (on) sk.constraints.push({ id: newId('r'), type: 'coincident', refs: [on, id] });
       });
       return true;
     },
@@ -355,8 +404,29 @@ export function threePointArcTool(ed: SketchEditor): SkTool {
 }
 
 /** Arc tangent to the line or arc ending at the start point. */
-export function tangentArcTool(ed: SketchEditor): SkTool {
+export function tangentArcTool(ed: SketchEditor, from?: Id | null): SkTool {
   let start: { id: Id; p: Vec2; t: Vec2; curve: Id } | null = null;
+  /** Starts at the end point of a line or arc (the last one drawn to it), leaving it tangentially. */
+  const begin = (pointId: Id): boolean => {
+    const sk = ed.sketch;
+    const ix = new SketchIndex(sk.entities);
+    const owner = [...sk.entities].reverse().find((e) => (e.t === 'line' || e.t === 'arc') && (e.a === pointId || e.b === pointId)) as SkLine | SkArc | undefined;
+    if (!owner) return false;
+    let t: Vec2;
+    if (owner.t === 'line') {
+      const other = owner.a === pointId ? owner.b : owner.a;
+      t = norm2(sub2(ix.pt(pointId), ix.pt(other)));
+    } else {
+      const c = ix.pt(owner.c);
+      const r = sub2(ix.pt(pointId), c);
+      // Leaving the arc's end continues counter-clockwise; leaving its start goes clockwise.
+      t = owner.b === pointId ? norm2([-r[1], r[0]]) : norm2([r[1], -r[0]]);
+    }
+    start = { id: pointId, p: ix.pt(pointId), t, curve: owner.id };
+    return true;
+  };
+  // Switched to from a line chain: carry on from its end.
+  const carried = !!from && begin(from);
   const geometry = (p: Vec2, t: Vec2, q: Vec2) => {
     // Centre lies on the normal at p and is equidistant to p and q.
     const n: Vec2 = [-t[1], t[0]];
@@ -371,7 +441,7 @@ export function tangentArcTool(ed: SketchEditor): SkTool {
   return {
     id: 'tangentArc',
     label: 'Tangent Arc',
-    hint: 'Click the end point of a line or arc, then where the arc should end.',
+    hint: carried ? 'Click where the arc should end. Press Esc to start from another end point.' : 'Click the end point of a line or arc, then where the arc should end.',
     from: () => null,
     move(s) {
       if (!start) return;
@@ -383,30 +453,17 @@ export function tangentArcTool(ed: SketchEditor): SkTool {
       ed.setPreview([arcPts(g.c, g.r, a0, sw)], [start.p]);
     },
     click(s) {
-      const sk = ed.sketch;
       if (!start) {
-        if (s.kind !== 'point' || !s.pointId) { ed.app.setStatus('Start the tangent arc on the end point of a line or arc.'); return true; }
-        const ix = new SketchIndex(sk.entities);
-        const owner = sk.entities.find((e) => (e.t === 'line' || e.t === 'arc') && (e.a === s.pointId || e.b === s.pointId)) as SkLine | SkArc | undefined;
-        if (!owner) { ed.app.setStatus('Start the tangent arc on the end point of a line or arc.'); return true; }
-        let t: Vec2;
-        if (owner.t === 'line') {
-          const other = owner.a === s.pointId ? owner.b : owner.a;
-          t = norm2(sub2(ix.pt(s.pointId), ix.pt(other)));
-        } else {
-          const c = ix.pt(owner.c);
-          const r = sub2(ix.pt(s.pointId), c);
-          // Leaving the arc's end continues counter-clockwise; leaving its start goes clockwise.
-          t = owner.b === s.pointId ? norm2([-r[1], r[0]]) : norm2([r[1], -r[0]]);
-        }
-        start = { id: s.pointId, p: s.p, t, curve: owner.id };
+        if (s.kind !== 'point' || !s.pointId || !begin(s.pointId)) ed.app.setStatus('Start the tangent arc on the end point of a line or arc.');
         return true;
       }
       const g = geometry(start.p, start.t, s.p);
+      // Back on the start point (a double-click) or straight along the
+      // tangent: no arc yet, keep waiting for the end point.
+      if (!g || dist2(start.p, s.p) < ed.px * 2) return true;
       const st = start;
       start = null;
       ed.setPreview([]);
-      if (!g) return true;
       ed.edit('Add tangent arc', (sk2, newId) => {
         const end = ed.commitPoint(sk2, s, newId);
         const ic = newId('p');
@@ -441,14 +498,21 @@ export function polygonTool(ed: SketchEditor): SkTool {
     },
     click(s) {
       if (!center) { center = s; return true; }
+      // A repeated click on the centre (a double-click) keeps waiting for the vertex.
+      if (dist2(center.p, s.p) < ed.px * 2) return true;
       const c = center;
       const v = verts(c.p, s.p);
       center = null;
       ed.setPreview([]);
-      if (dist2(c.p, s.p) < ed.px * 2) return true;
       ed.edit('Add polygon', (sk, newId) => {
         const cid = ed.commitPoint(sk, c, newId);
-        const ids = v.map((p) => { const id = newId('p'); sk.entities.push({ id, t: 'point', x: p[0], y: p[1] }); return id; });
+        // The clicked vertex keeps what it snapped to (a point, a curve), as the cursor showed.
+        const ids = v.map((p, i) => {
+          if (i === 0) return ed.commitPoint(sk, { ...s, p }, newId);
+          const id = newId('p');
+          sk.entities.push({ id, t: 'point', x: p[0], y: p[1] });
+          return id;
+        });
         const circ = newId('c');
         sk.entities.push({ id: circ, t: 'circle', c: cid, r: dist2(c.p, s.p), construction: true });
         const lines = ids.map((id, i) => { const lid = newId('l'); sk.entities.push({ id: lid, t: 'line', a: id, b: ids[(i + 1) % ids.length] }); return lid; });
@@ -460,7 +524,7 @@ export function polygonTool(ed: SketchEditor): SkTool {
     cancel() { const was = !!center; center = null; ed.setPreview([]); return was; },
     options() {
       return [numberField({
-        label: 'Number of sides', value: sides, kind: 'count', ctx: ed.app.unitContext(), min: 3, allowExpr: false,
+        label: 'Number of sides', value: sides, kind: 'count', ctx: ed.app.unitContext(), min: 3, max: 64, allowExpr: false,
         onChange: (v) => { sides = Math.max(3, Math.min(64, Number(v))); },
       })];
     },
@@ -498,10 +562,11 @@ export function slotTool(ed: SketchEditor): SkTool {
       if (!b) { if (dist2(a.p, s.p) > ed.px * 3) b = s; return true; }
       const u = norm2(sub2(b.p, a.p));
       const w = 2 * Math.abs(cross2(u, sub2(s.p, a.p)));
+      // Too narrow (e.g. a double-click on the second centre): keep waiting for the width.
+      if (w < ed.px * 2) return true;
       const A = a, B = b;
       a = b = null;
       ed.setPreview([]);
-      if (w < ed.px * 2) return true;
       const g = shape(A.p, B.p, w);
       ed.edit('Add slot', (sk, newId) => {
         const ca = ed.commitPoint(sk, A, newId), cb = ed.commitPoint(sk, B, newId);
@@ -531,11 +596,13 @@ export function slotTool(ed: SketchEditor): SkTool {
 
 export function splineTool(ed: SketchEditor): SkTool {
   const pts: Snap[] = [];
-  const finish = () => {
+  const finish = (closed = false) => {
     if (pts.length >= 2) {
       const list = [...pts];
-      ed.edit('Add spline', (sk, newId) => {
+      ed.edit(closed ? 'Add closed spline' : 'Add spline', (sk, newId) => {
         const ids = list.map((s) => ed.commitPoint(sk, s, newId));
+        // A closed spline ends on the point it started from (a profile of its own).
+        if (closed) ids.push(ids[0]);
         sk.entities.push({ id: newId('s'), t: 'spline', pts: ids });
       });
     }
@@ -547,27 +614,45 @@ export function splineTool(ed: SketchEditor): SkTool {
     for (const b of splineBeziers(list)) for (let i = 0; i <= 16; i++) out.push(bezierPoint(b, i / 16));
     return out;
   };
+  /**
+   * Whether a point closes the spline on its first point. The points placed so
+   * far do not exist in the sketch yet, so snapping cannot find that one.
+   */
+  const closes = (s: Snap) => pts.length >= 3 && dist2(pts[0].p, s.raw) < ed.snapTolerance;
   return {
     id: 'spline',
     label: 'Spline',
-    hint: 'Click points along the curve. Double-click or press Enter to finish.',
+    hint: 'Click points along the curve. Click the first point again to close it. Double-click or press Enter to finish.',
     from: () => null,
     move(s) {
       if (!pts.length) return;
-      ed.setPreview([curve([...pts.map((p) => p.p), s.p])], pts.map((p) => p.p));
+      const at = closes(s) ? pts[0].p : s.p;
+      ed.setPreview([curve([...pts.map((p) => p.p), at])], pts.map((p) => p.p));
     },
     click(s) {
       if (pts.length && dist2(pts[pts.length - 1].p, s.p) < ed.px * 2) return true;
+      if (closes(s)) { finish(true); return true; }
+      // Back on the first point with too few points for a loop: not a new point.
+      if (pts.length && dist2(pts[0].p, s.p) < ed.px * 2) return true;
       pts.push(s);
       return true;
     },
     dbl() { finish(); return true; },
+    enter() {
+      if (!pts.length) return false;
+      finish();
+      return true;
+    },
     cancel() {
       const was = pts.length > 0;
       if (pts.length >= 2) finish();
       pts.length = 0;
       ed.setPreview([]);
       return was;
+    },
+    abort() {
+      pts.length = 0;
+      ed.setPreview([]);
     },
   };
 }
@@ -580,6 +665,13 @@ export function pointTool(ed: SketchEditor): SkTool {
     label: 'Point',
     hint: 'Click to place sketch points (used to position holes).',
     click(s) {
+      // A sketch point already there (or a double-click) would stack a second
+      // one on it, and a hole on that position would be made twice.
+      const there = s.kind === 'point' && s.pointId ? ed.sketch.entities.find((e) => e.id === s.pointId) : undefined;
+      if (there && !there.ext && !usedPoints(ed.sketch.entities).has(there.id)) {
+        ed.app.setStatus('There is already a sketch point here.', true);
+        return true;
+      }
       ed.edit('Add point', (sk, newId) => {
         const id = newId('p');
         sk.entities.push({ id, t: 'point', x: s.p[0], y: s.p[1] });
@@ -601,13 +693,22 @@ export function sketchFilletTool(ed: SketchEditor): SkTool {
   return {
     id: 'sketchFillet',
     label: 'Sketch Fillet',
-    hint: 'Click a corner where two lines meet to round it.',
+    hint: 'Click a corner where two lines or arcs meet to round it.',
     picks: true,
+    move(s) {
+      // The arc a click would make, on the corner under the cursor.
+      const hit = ed.pickAt(s.p, 9);
+      const arc = hit?.kind === 'point' ? filletPreview(ed.sketch, hit.id, radius, Math.max(ed.px * 0.4, 1e-5)) : null;
+      ed.hovered = arc ? hit : null;
+      ed.setHighlight(arc ? [arc] : []);
+      ed.queueRender();
+    },
     click(s) {
       const hit = ed.pickAt(s.p, 9);
-      if (!hit || hit.kind !== 'point') { ed.app.setStatus('Click the corner point shared by two lines.'); return true; }
+      if (!hit || hit.kind !== 'point') { ed.app.setStatus('Click the corner point shared by two lines or arcs.'); return true; }
       let err: string | null = null;
       ed.edit('Sketch fillet', (sk, newId) => { err = filletCorner(sk, hit.id, radius, newId); });
+      ed.setHighlight([]);
       if (err) toast({ kind: 'warning', message: err });
       return true;
     },
@@ -619,20 +720,36 @@ export function sketchFilletTool(ed: SketchEditor): SkTool {
 }
 
 export function trimTool(ed: SketchEditor): SkTool {
+  // Only the piece a click removes lights up, not the whole curve: a curve
+  // crossed by others loses just the part between its nearest cuts.
+  const show = (p: Vec2) => {
+    const hit = ed.pickAt(p, 8);
+    const part = hit?.kind === 'curve' && !isExternal(ed.sketch, hit.id) ? trimPreview(ed.sketch, hit.id, p, Math.max(ed.px * 0.4, 1e-5)) : null;
+    // Projected geometry cannot be trimmed: it lights up whole, and a click explains.
+    ed.hovered = hit?.kind === 'curve' && !part ? hit : null;
+    ed.setHighlight(part ? [part] : []);
+    ed.queueRender();
+  };
   return {
     id: 'trim',
     label: 'Trim Entities',
     hint: 'Click the part of a curve to remove (up to its nearest intersections).',
     picks: true,
     move(s) {
-      const hit = ed.pickAt(s.p, 8);
-      ed.hovered = hit && hit.kind === 'curve' ? hit : null;
-      ed.queueRender();
+      show(s.p);
     },
     click(s) {
       const hit = ed.pickAt(s.p, 8);
       if (!hit || hit.kind !== 'curve') return true;
-      ed.edit('Trim', (sk, newId) => { trimAt(sk, hit.id, s.p, newId); });
+      if (isExternal(ed.sketch, hit.id)) { toast({ kind: 'warning', message: PROJECTED_LOCKED }); return true; }
+      const spline = ed.sketch.entities.find((e) => e.id === hit.id)?.t === 'spline';
+      let changed = false;
+      ed.edit('Trim', (sk, newId) => { changed = trimAt(sk, hit.id, s.p, newId); });
+      // A spline runs through its points: cutting one where a curve crosses it would reshape the rest.
+      if (!changed && spline) toast({ kind: 'warning', message: "A spline that other curves cross can't be trimmed yet: cutting it would change its shape. Delete it, or draw it as separate splines." });
+      ed.app.setStatus(changed ? this.hint : 'Nothing trimmed. Click between intersections on a line, arc, or circle.');
+      // What the next click here would remove.
+      show(s.p);
       return true;
     },
     cancel: () => false,
@@ -648,13 +765,18 @@ export function extendTool(ed: SketchEditor): SkTool {
     move(s) {
       const hit = ed.pickAt(s.p, 8);
       ed.hovered = hit && hit.kind === 'curve' ? hit : null;
+      // Where the line would grow to, from the end nearest the cursor.
+      const add = hit?.kind === 'curve' && !isExternal(ed.sketch, hit.id) ? extendPreview(ed.sketch, hit.id, s.p) : null;
+      ed.setHighlight(add ? [add] : []);
       ed.queueRender();
     },
     click(s) {
       const hit = ed.pickAt(s.p, 8);
       if (!hit || hit.kind !== 'curve') return true;
+      if (isExternal(ed.sketch, hit.id)) { toast({ kind: 'warning', message: PROJECTED_LOCKED }); return true; }
       let ok = false;
-      ed.edit('Extend', (sk) => { ok = extendAt(sk, hit.id, s.p); });
+      ed.edit('Extend', (sk, newId) => { ok = extendAt(sk, hit.id, s.p, newId); });
+      ed.setHighlight([]);
       if (!ok) ed.app.setStatus('Nothing to extend to in that direction.');
       return true;
     },
@@ -679,12 +801,16 @@ export function dimensionTool(ed: SketchEditor): SkTool {
     hint: 'Click one or two entities, then click where to place the dimension.',
     picks: true,
     move(s) {
-      if (picked.length) preview(s.p);
-      else {
-        const hit = ed.pickAt(s.p, 8);
-        ed.hovered = hit;
-        ed.queueRender();
+      const hit = ed.pickAt(s.p, 8);
+      // Over another entity a click picks it (as click() does) rather than
+      // placing the dimension: light it up instead of previewing a placement.
+      const pickable = !!hit && picked.length < 2 && !(picked.length === 1 && picked[0] === hit.id);
+      ed.hovered = pickable ? hit : null;
+      if (picked.length) {
+        if (pickable) ed.setPreview([]);
+        else preview(s.p);
       }
+      ed.queueRender();
     },
     click(s, e: VPEvent) {
       void e;
@@ -712,6 +838,8 @@ export function dimensionTool(ed: SketchEditor): SkTool {
       picked = [];
       ed.setPreview([]);
       ed.app.selection.clear();
+      const zero = zeroDimensionReason(ed.sketch, spec);
+      if (zero) { toast({ kind: 'warning', title: 'Nothing to dimension', message: zero }); return true; }
       ed.addDimension(spec, s.p);
       void ids;
       return true;

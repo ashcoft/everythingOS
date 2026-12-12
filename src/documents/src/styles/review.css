@@ -20,6 +20,9 @@
 .wcc-date { color: var(--ed-ink-3); font-size: 11px; }
 .wcc-more { width: 26px; height: 26px; font-size: 15px; line-height: 1; color: var(--ed-ink-2); border-radius: 4px; }
 .wcc-more:hover:not(:disabled) { background: var(--ed-hover); }
+/* Each line of a comment takes its direction from its own first letter: Hebrew or Arabic reads from the right with its
+   full stop at its end, beside English lines that read from the left. */
+.wcc-text, .wcc-input { unicode-bidi: plaintext; text-align: start; }
 .wcc-text { margin: 4px 0 0 32px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .wcc-text.is-clamped { display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
 .wcc-editor { margin: 6px 0 0; }
@@ -52,7 +55,7 @@
   .ed-comment-card { position: relative; left: auto !important; top: auto !important; width: auto; margin: 8px 12px; }
   .ed-comments-layer { position: static; width: auto; height: auto; }
   /* The cards run along the bottom of the screen: they leave the Assistant button its corner (right 12px, 40px wide). */
-  .canvas-editor-content:has(> .as-fab:not([hidden]):not([aria-expanded="true"])) .ed-comment-card { margin-right: 64px; }
+  .canvas-editor-content:has(.as-fab:not([hidden]):not([aria-expanded="true"])) .ed-comment-card { margin-right: 64px; }
 }
 /* Toggled large commands (Track Changes, Show Comments, Print Layout) show their pressed state too. */
 .ribbon-card button.ribbon-large[aria-pressed="true"], .ribbon-flyout button.ribbon-large[aria-pressed="true"] { background: var(--ribbon-glass-pressed); box-shadow: var(--ribbon-glass-pressed-edge); color: var(--ed-ink); }
@@ -158,7 +161,7 @@ button.rv-item:hover, button.rv-item:focus-visible { background: var(--ed-hover)
 .rv-comment-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .rv-comment-head strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rv-comment-date, .rv-comment-replies { color: var(--ed-ink-3); font-size: 11.5px; }
-.rv-comment-text { white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.rv-comment-text { unicode-bidi: plaintext; text-align: start; white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .rv-badge { margin-left: auto; padding: 0 6px; border-radius: 999px; background: var(--ed-hover); color: var(--ed-ink-2); font-size: 11px; }
 .rv-mention { color: var(--ed-accent); font-weight: 600; }
 .wcc-mentions { display: flex; flex-direction: column; margin-top: 4px; padding: 3px; border: 1px solid var(--ed-line); border-radius: 6px; background: var(--ed-card); box-shadow: 0 4px 12px rgba(0, 0, 0, .12); }

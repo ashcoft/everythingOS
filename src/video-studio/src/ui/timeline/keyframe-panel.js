@@ -7,7 +7,7 @@
 import { h, announce, clamp } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
 import { US, timecode, snapToFrame } from '../../lib/time.js';
-import { valueAt, baseValue, setKey, keyIndexAt } from '../../model/keyframes.js';
+import { valueAt, baseValue, setKey, keyIndexAt, keepLastKeyValue } from '../../model/keyframes.js';
 import * as T from '../../model/timeline.js';
 import { showMenu } from '../menu.js';
 import { EASE_LABELS, easeLabel } from '../organize-actions.js';
@@ -58,6 +58,7 @@ export function setEase(clip, prop, t, easeName, tol = 0) {
   const k = clip.keyframes?.[prop]?.find((x) => Math.abs(x.t - t) <= tol);
   if (!k) return false;
   k.ease = easeName;
+  delete k.curve;
   return true;
 }
 
@@ -66,6 +67,7 @@ export function deleteKey(clip, prop, t, tol = 0) {
   if (!keys) return false;
   const i = keys.findIndex((x) => Math.abs(x.t - t) <= tol);
   if (i < 0) return false;
+  keepLastKeyValue(clip, prop);
   keys.splice(i, 1);
   if (!keys.length) delete clip.keyframes[prop];
   return true;
@@ -388,8 +390,16 @@ export function createKeyframePanel(ctx, timeline) {
       if (open && !drag && !ctx.player?.playing) render();
     }),
   ];
+  // The timeline says its view changed on every scroll and render (twice per scroll event, and
+  // on each frame of playback when it follows the playhead): the panel redraws once a frame.
+  let viewQueued = false;
   timeline.onView?.(() => {
-    if (!drag) render();
+    if (viewQueued || !open) return;
+    viewQueued = true;
+    requestAnimationFrame(() => {
+      viewQueued = false;
+      if (open && !drag) render();
+    });
   });
 
   return {

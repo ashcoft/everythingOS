@@ -1,12 +1,17 @@
 import { test, expect } from '@playwright/test';
 import { PDFDocument, PDFName, StandardFonts } from 'pdf-lib';
 
-async function openSearchDocument(page, pages = ['apple apple', 'banana banana', 'apple banana']) {
+async function openSearchDocument(
+  page,
+  pages = ['apple apple', 'banana banana', 'apple banana'],
+  draw = null,
+) {
   await page.route('https://js.puter.com/**', (route) => route.abort());
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.Helvetica);
   for (const words of pages)
     doc.addPage([400, 400]).drawText(words, { font, x: 40, y: 300, size: 18, lineHeight: 24 });
+  await draw?.(doc);
   await page.goto('/#library');
   const chooser = page.waitForEvent('filechooser');
   await page.getByRole('button', { name: /^Open a PDF/ }).click();
@@ -17,9 +22,9 @@ async function openSearchDocument(page, pages = ['apple apple', 'banana banana',
     mimeType: 'application/pdf',
     buffer: Buffer.from(await doc.save()),
   });
-  await expect(page.locator('.page-caption')).toHaveText(`Page 1 of ${pages.length}`);
+  await expect(page.locator('.page-caption')).toHaveText(`Page 1 of ${doc.getPageCount()}`);
   await page.getByRole('button', { name: 'Find text or tools', exact: true }).click();
-  return page.getByRole('searchbox', { name: 'Find in PDF', exact: true });
+  return page.getByRole('combobox', { name: 'Find in PDF', exact: true });
 }
 
 test('changing or clearing a query immediately retires its old matches', async ({ page }) => {
@@ -148,7 +153,7 @@ test('find matches supplementary-plane letters in either case without splitting 
   });
   await expect(page.locator('.page-caption')).toHaveText('Page 1 of 1');
   await page.getByRole('button', { name: 'Find text or tools', exact: true }).click();
-  const input = page.getByRole('searchbox', { name: 'Find in PDF', exact: true });
+  const input = page.getByRole('combobox', { name: 'Find in PDF', exact: true });
   for (const query of ['\u{10400}', '\u{10428}']) {
     await input.fill(query);
     await expect(page.locator('.search-count')).toHaveText('1 of 2');
@@ -234,6 +239,31 @@ test('a word hyphenated at the end of a line is found whole', async ({ page }) =
   await expect(page.locator('.search-hit-current')).toHaveText(['exam', 'ple']);
 });
 
+test('a hyphenated word broken at the end of a line is found with its hyphen', async ({ page }) => {
+  const input = await openSearchDocument(page, ['A forward-\nthinking plan, forward-thinking']);
+  await input.fill('forward-thinking');
+  await expect(page.locator('.search-count')).toHaveText('1 of 2');
+  await expect(page.locator('.search-hit-current')).toHaveText(['forward', 'thinking']);
+  await input.press('Enter');
+  await expect(page.locator('.search-count')).toHaveText('2 of 2');
+  await expect(page.locator('.search-hit-current')).toHaveText('forward-thinking');
+});
+
+test('a word is found whole when its line-end hyphen is set in another font', async ({ page }) => {
+  const input = await openSearchDocument(page, [], async (doc) => {
+    const regular = await doc.embedFont(StandardFonts.Helvetica);
+    const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+    const sheet = doc.addPage([400, 400]);
+    sheet.drawText('Here is an exam', { font: regular, x: 40, y: 300, size: 18 });
+    const x = 40 + regular.widthOfTextAtSize('Here is an exam', 18);
+    sheet.drawText('-', { font: bold, x, y: 300, size: 18 });
+    sheet.drawText('ple of a hyphenated word', { font: regular, x: 40, y: 276, size: 18 });
+  });
+  await input.fill('example');
+  await expect(page.locator('.search-count')).toHaveText('1 of 1');
+  await expect(page.locator('.search-hit-current')).toHaveText(['exam', 'ple']);
+});
+
 test('accents are ignored, as PDF readers ignore them', async ({ page }) => {
   const input = await openSearchDocument(page, ['Le Café Crème', 'cafe creme']);
   await input.fill('cafe');
@@ -252,4 +282,34 @@ test('straight and curly quotes find each other, as PDF readers find them', asyn
   await input.fill('"never"');
   await expect(page.locator('.search-count')).toHaveText('1 of 1');
   await expect(page.locator('.search-hit-current')).toHaveText('\u201cnever\u201d');
+});
+
+test('Find stays on its match when the page is rotated or zoomed', async ({ page }) => {
+  const input = await openSearchDocument(page, [
+    'apple',
+    'apple one\napple two\napple three',
+    'apple',
+  ]);
+  await input.fill('apple');
+  await expect(page.locator('.search-count')).toHaveText('1 of 5');
+  for (const count of ['2 of 5', '3 of 5', '4 of 5']) {
+    await input.press('Enter');
+    await expect(page.locator('.search-count')).toHaveText(count);
+  }
+  const current = page.locator('.search-hit-current');
+  await expect(current).toHaveCount(1);
+  await expect(page.locator('.page-caption')).toHaveText('Page 2 of 3');
+  await page.keyboard.press('ControlOrMeta+=');
+  await expect(page.locator('.search-count')).toHaveText('4 of 5');
+  // Rotating saves a change and reads the text again; Find is still on the third apple.
+  await page.locator('.workspace').focus();
+  await page.keyboard.press('ControlOrMeta+Shift+r');
+  await expect(page.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+  await expect(page.locator('.editor')).toHaveAttribute('aria-busy', 'false');
+  await expect(page.locator('.search-count')).toHaveText('4 of 5');
+  await expect(current).toHaveCount(1);
+  expect(await current.evaluate((mark) => mark.parentElement.textContent)).toContain('three');
+  await input.press('Enter');
+  await expect(page.locator('.search-count')).toHaveText('5 of 5');
+  await expect(page.locator('.page-caption')).toHaveText('Page 3 of 3');
 });

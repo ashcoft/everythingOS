@@ -18,6 +18,7 @@ import {
   resizeRect,
   presetFor,
 } from '../src/features/artboards/artboard-ops.js';
+import { insertAnchor, segmentCount, segmentPoints, cubicLength } from '../src/model/bezier.js';
 import { matchAnchors, lerpAnchors, lerpPaint, lerpColor, blendStepCount, blendSteps, interpolateNode, virtualDoc } from '../src/features/artboards/blend-math.js';
 import { makeBlend, releaseBlend, expandBlend } from '../src/features/artboards/blend.js';
 import { wandMatches, magicWandSelect, colorsMatch, DEFAULT_WAND } from '../src/features/artboards/magic-wand.js';
@@ -131,6 +132,15 @@ describe('artboard operations', () => {
     expect(doc.has(e)).toBe(true);
   });
 
+  it('keeps artboards within the largest size and position the view can draw', () => {
+    const doc = VDocument.create({ width: 100, height: 100 });
+    let i;
+    doc.transact('t', () => (i = addArtboard(doc, { x: -1e20, y: 5, w: 1e20, h: 1e30 })));
+    expect(doc.artboards[i]).toMatchObject({ x: -1e6, y: 5, w: 1e6, h: 1e6 });
+    doc.transact('t', () => resizeArtboard(doc, 0, { x: 1e18, y: 0, w: 1e18, h: 0 }));
+    expect(doc.artboards[0]).toMatchObject({ x: 1e6, y: 0, w: 1e6, h: 1 });
+  });
+
   it('resizes rects from handles with shift and alt', () => {
     const r = { x: 0, y: 0, w: 100, h: 50 };
     expect(resizeRect(r, 'se', 150, 80)).toEqual({ x: 0, y: 0, w: 150, h: 80 });
@@ -156,6 +166,74 @@ describe('blend interpolation', () => {
     for (const p of A) expect(p.x >= -1e-9 && p.x <= 10 + 1e-9 && p.y >= -1e-9 && p.y <= 10 + 1e-9).toBe(true);
   });
 
+  // The straightforward matching (split the longest segment one at a time, try every start point).
+  function naiveMatch(a, closedA, b, closedB) {
+    const sub = (list, closed, count) => {
+      let out = list;
+      while (out.length < count && segmentCount(out, closed) > 0) {
+        let best = 0;
+        let bestLen = -1;
+        for (let i = 0; i < segmentCount(out, closed); i++) {
+          const len = cubicLength(segmentPoints(out, i), 0.5);
+          if (len > bestLen) ((bestLen = len), (best = i));
+        }
+        out = insertAnchor(out, closed, best, 0.5);
+      }
+      return out;
+    };
+    const n = Math.max(a.length, b.length);
+    const A = sub(a, closedA, n);
+    let B = sub(b, closedB, n);
+    if (closedA && closedB) {
+      const c = (l) => ({
+        x: l.reduce((s, p) => s + p.x, 0) / l.length,
+        y: l.reduce((s, p) => s + p.y, 0) / l.length,
+      });
+      const ca = c(A);
+      const cb = c(B);
+      let best = 0;
+      let bestD = Infinity;
+      for (let k = 0; k < n; k++) {
+        let d = 0;
+        for (let i = 0; i < n; i++)
+          d +=
+            (A[i].x - ca.x - (B[(i + k) % n].x - cb.x)) ** 2 +
+            (A[i].y - ca.y - (B[(i + k) % n].y - cb.y)) ** 2;
+        if (d < bestD - 1e-9) ((bestD = d), (best = k));
+      }
+      B = [...B.slice(best), ...B.slice(0, best)];
+    }
+    return [A, B];
+  }
+  const wobbly = (cx, n, phase) =>
+    Array.from({ length: n }, (_, i) => {
+      const t = (i / n) * Math.PI * 2 + phase;
+      const r = 50 + 9 * Math.sin(t * 7);
+      const x = cx + r * Math.cos(t);
+      const y = r * Math.sin(t);
+      return { x, y, ix: x - 2, iy: y + 1, ox: x + 2, oy: y - 1 };
+    });
+
+  it('matches anchors like splitting one segment at a time and trying every start point', () => {
+    const cases = [
+      [rectangle(0, 0, 10, 10), true, star(100, 5, 10, 5, 7), true],
+      [rectangle(0, 0, 10, 10), false, rectangle(50, 0, 30, 30), true],
+      [ellipse(0, 0, 40, 20), true, wobbly(300, 37, 1), true],
+      // Over 512 anchors: the start point search scores every rotation at once.
+      [wobbly(0, 700, 0.3), true, wobbly(400, 90, 2), true],
+      [wobbly(0, 600, 0), true, wobbly(400, 600, 1.7), true],
+    ];
+    for (const [a, ca, b, cb] of cases)
+      expect(matchAnchors(a, ca, b, cb)).toEqual(naiveMatch(a, ca, b, cb));
+  });
+
+  it('matches dense paths without freezing', () => {
+    // Splitting 39,900 segments one at a time and trying 40,000 start points took over a minute.
+    const [A, B] = matchAnchors(wobbly(0, 40000, 0), true, wobbly(400, 100, 1), true);
+    expect(A).toHaveLength(40000);
+    expect(B).toHaveLength(40000);
+  }, 20000);
+
   it('interpolates colors, paints and step counts', () => {
     expect(lerpColor('#000000', '#ffffff', 0.5)).toBe('#808080');
     expect(lerpPaint(solid('#ff0000'), solid('#0000ff'), 0.5)).toEqual(solid('#800080'));
@@ -166,6 +244,24 @@ describe('blend interpolation', () => {
     expect(blendStepCount(doc, { spacing: 'steps', steps: 4 }, a, b)).toBe(4);
     expect(blendStepCount(doc, { spacing: 'distance', distance: 20 }, a, b)).toBe(4);
     expect(blendStepCount(doc, { spacing: 'smooth' }, a, b)).toBe(10);
+  });
+
+  it('blends gradients smoothly into solid colors and gradients with other stops', () => {
+    const lin = (stops) => ({ type: 'linear', angle: 0, stops: stops.map(([offset, color]) => ({ offset, color, opacity: 1 })) });
+    const two = lin([[0, '#ff0000'], [1, '#0000ff']]);
+    const three = lin([[0, '#000000'], [0.5, '#ffffff'], [1, '#000000']]);
+    // Different stop counts: both are read at the stops of either, so the middle step is a mix.
+    const mid = lerpPaint(two, three, 0.5);
+    expect(mid.stops.map((s) => s.offset)).toEqual([0, 0.5, 1]);
+    expect(mid.stops.map((s) => s.color)).toEqual(['#800000', '#c080c0', '#000080']);
+    expect(lerpPaint(two, three, 0.01).stops[0].color).toBe('#fc0000');
+    // A solid color (or none) turns into the gradient gradually instead of switching halfway.
+    const fromSolid = lerpPaint(solid('#00ff00'), two, 0.5);
+    expect(fromSolid.type).toBe('linear');
+    expect(fromSolid.stops.map((s) => s.color)).toEqual(['#808000', '#008080']);
+    expect(lerpPaint(two, solid('#00ff00'), 0.25).stops[0].color).toBe('#bf4000');
+    const fromNone = lerpPaint(null, two, 0.25);
+    expect(fromNone.stops.map((s) => [s.color, s.opacity])).toEqual([['#ff0000', 0.25], ['#0000ff', 0.25]]);
   });
 
   it('makes, renders, expands and releases a blend', () => {

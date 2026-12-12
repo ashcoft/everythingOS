@@ -16,6 +16,8 @@ export interface PuterFSItem {
 export interface PuterSDK {
   env?: string;
   appID?: string;
+  /** Closes the app's window (inside the Puter desktop). */
+  exit?(): void;
   auth: {
     isSignedIn(): boolean;
     signIn(opts?: Record<string, unknown>): Promise<unknown>;
@@ -29,6 +31,7 @@ export interface PuterSDK {
     readdir(path: string, opts?: Record<string, unknown>): Promise<PuterFSItem[]>;
     delete(path: string, opts?: Record<string, unknown>): Promise<void>;
     rename(path: string, name: string): Promise<PuterFSItem>;
+    move?(source: string, destination: string, opts?: Record<string, unknown>): Promise<PuterFSItem>;
     stat(path: string): Promise<PuterFSItem>;
     mkdir(path: string, opts?: Record<string, unknown>): Promise<PuterFSItem>;
   };
@@ -54,12 +57,20 @@ declare global {
 }
 
 let sdk: PuterSDK | null = null;
+let accountGeneration = 0;
+const kvWrites = new Map<string, Promise<boolean>>();
+
+function invalidateQueuedKVWrites() {
+  accountGeneration++;
+}
 
 /** Waits briefly for the SDK script (loaded with defer) and returns it or null. */
 export async function loadPuter(timeoutMs = 5000): Promise<PuterSDK | null> {
   if (sdk) return sdk;
   const start = Date.now();
-  while (typeof window !== 'undefined' && !window.puter && Date.now() - start < timeoutMs) {
+  // index.html marks a script that could not be loaded (offline, blocked): nothing will arrive.
+  const failed = () => !!(window as { __puterFailed?: boolean }).__puterFailed;
+  while (typeof window !== 'undefined' && !window.puter && !failed() && Date.now() - start < timeoutMs) {
     await new Promise((r) => setTimeout(r, 40));
   }
   sdk = typeof window !== 'undefined' && window.puter ? window.puter : null;
@@ -68,12 +79,29 @@ export async function loadPuter(timeoutMs = 5000): Promise<PuterSDK | null> {
 
 export const puter = () => sdk;
 export function setPuterForTests(p: PuterSDK | null) {
+  invalidateQueuedKVWrites();
+  kvWrites.clear();
   sdk = p;
 }
 
 /** 'app' inside the Puter desktop, 'web' on a normal website, 'none' without the SDK. */
 export function env(): string {
   return sdk?.env || 'none';
+}
+
+let windowTitle = '';
+/**
+ * Inside the Puter desktop the window and its taskbar entry show the app's
+ * own title, not the page's: they name the part (and its unsaved changes) too.
+ */
+export function setWindowTitle(title: string) {
+  if (env() !== 'app' || title === windowTitle || typeof sdk?.ui?.setWindowTitle !== 'function') return;
+  windowTitle = title;
+  try {
+    sdk.ui.setWindowTitle(title);
+  } catch {
+    /* the desktop keeps its title */
+  }
 }
 
 /** Inside the Puter desktop the session belongs to the desktop: no sign-out. */
@@ -118,6 +146,7 @@ export async function getProfilePicture(): Promise<string | null> {
 
 export async function signIn(): Promise<boolean> {
   if (!sdk) throw new Error('Puter is not available right now. Check your connection and try again.');
+  invalidateQueuedKVWrites();
   pictureCache = null;
   try {
     await sdk.auth.signIn();
@@ -130,24 +159,56 @@ export async function signIn(): Promise<boolean> {
   return isSignedIn();
 }
 
+/** The account changed without signIn or signOut (puter.js's <puter-user-menu>): drops what belonged to the previous one. */
+export function accountChanged() {
+  invalidateQueuedKVWrites();
+  pictureCache = null;
+}
+
 export async function signOut(): Promise<void> {
   if (!sdk) return;
+  invalidateQueuedKVWrites();
   pictureCache = null;
   await sdk.auth.signOut();
 }
 
 /** True when an error from puter.fs means the path does not exist. */
 export function isMissing(err: unknown): boolean {
-  const e = err as { code?: string; error?: { code?: string }; message?: string; status?: number };
+  const e = err as { code?: string; error?: { code?: string }; message?: string; status?: number; name?: string };
   const code = e?.code || e?.error?.code || e?.message || '';
-  return /subject_does_not_exist|not_found|does not exist|404/i.test(String(code)) || e?.status === 404;
+  // NotFoundError: a file missing from browser storage (OPFS).
+  return /subject_does_not_exist|not_found|does not exist|404/i.test(String(code)) || e?.status === 404 || e?.name === 'NotFoundError';
+}
+
+/** True when Puter refused a change for lack of permission (a share made view only, say). */
+export function isPermissionError(err: unknown): boolean {
+  const e = err as { code?: string; status?: number } | null;
+  return e?.status === 403 || /^(forbidden|access_denied|permission_denied|not_authorized)$/.test(String(e?.code ?? ''));
+}
+
+/**
+ * True when Puter could not be reached: a fetch() failure (Chrome, Firefox and
+ * Safari wording), a request the SDK rejects with its XMLHttpRequest because it
+ * got no answer, or one that timed out.
+ */
+export function isNetworkError(err: unknown): boolean {
+  const e = err as { code?: string; message?: string; status?: number; readyState?: unknown } | null;
+  if (!e) return false;
+  if (typeof e.readyState === 'number' && e.status === 0) return true;
+  if (e.code === 'request_timeout') return true;
+  return err instanceof TypeError && /failed to fetch|networkerror|load failed/i.test(e.message ?? '');
 }
 
 /** Human readable error text for storage failures. */
 export function storageError(err: unknown): string {
-  const e = err as { code?: string; message?: string; status?: number };
+  const e = err as { code?: string; message?: string; status?: number; name?: string };
   if (e?.code === 'storage_limit_reached' || e?.status === 413) return 'Your Puter storage is full. Free up space or upgrade your plan, then save again.';
   if (e?.status === 429 || e?.code === 'too_many_requests') return 'Too many requests right now. Wait a moment and try again.';
+  if (isPermissionError(err)) return 'You do not have permission to change this file (it may be shared with you as view only). Save your own copy with Save As.';
+  if (e?.code === 'request_timeout') return 'Puter took too long to answer. Check your connection and try again.';
+  if (isNetworkError(err)) return 'Puter could not be reached. Check your connection and try again.';
+  if (e?.status === 401) return 'Your Puter session has ended. Sign in again, then try again.';
+  if (e?.name === 'QuotaExceededError') return 'This browser has run out of storage space for parts. Delete parts you no longer need, download this one, or sign in to save it to your Puter cloud.';
   return e?.message || 'Something went wrong while talking to Puter.';
 }
 
@@ -170,10 +231,28 @@ export async function kvGet<T>(key: string): Promise<T | undefined> {
 
 export async function kvSet(key: string, value: unknown): Promise<boolean> {
   if (!sdk?.kv || !cloudAvailable()) return false;
+  const target = sdk, generation = accountGeneration;
+  let snapshot: unknown;
   try {
-    await sdk.kv.set(key, value);
-    return true;
+    snapshot = structuredClone(value);
   } catch {
     return false;
   }
+  const write = async () => {
+    // A queued preference belongs to the session that requested it.
+    if (target !== sdk || generation !== accountGeneration || !cloudAvailable()) return false;
+    try {
+      await target.kv.set(key, snapshot);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // Different keys are independent; writes to one key must reach storage in
+  // request order, even when an earlier call is slow or fails.
+  const previous = kvWrites.get(key);
+  const result = previous ? previous.then(write) : write();
+  kvWrites.set(key, result);
+  void result.then(() => { if (kvWrites.get(key) === result) kvWrites.delete(key); });
+  return result;
 }

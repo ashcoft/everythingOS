@@ -2,10 +2,11 @@
 // and Remove. Brush tools collect the stroke, then heal it in the worker in one
 // step so the result is seamless and undoable as one edit.
 import type { Editor } from '../../editor';
+import type { DocumentSession } from '../../app/session';
 import type { Tool } from '../../app/registry';
 import type { CanvasPointer } from '../../app/pointer';
 import { brushFor, cursor } from '../paint';
-import { previewTarget, roundIRect } from '../pixels';
+import { previewTarget, retireTiles, roundIRect } from '../pixels';
 import { commitSelectionMask, rasterizePolygon, selectionOp } from '../selection';
 import { StrokeSession } from '../../engine/paint';
 import { maskGrid, selectionGrid } from '../../model/selection';
@@ -28,6 +29,10 @@ import {
   strokeBounds,
   strokeMask,
   unionRects,
+  applyHealMode,
+  HEAL_MODES,
+  isHealMode,
+  type HealMode,
   type Pt,
 } from './logic';
 import { cropSafe, imageSampler, imageURL, retouchTarget, selectionMask, sourceRect, writeResult, type PixelsTarget } from './source';
@@ -51,13 +56,11 @@ import {
 } from '../clone-source/state';
 import { bindSampleOptions, sampleOptions } from '../clone-source/options';
 import { ants, bindCheck, bindSize, checkbox, sizeField, sizeKeys } from './ui';
+import { bindNumberField } from '../paint-tools/fields';
 
 const hardnessField = (id: string) => `<label>Hardness <input id="retouch-hardness" type="number" min="0" max="100" value="${Math.round(brushFor(id).hardness * 100)}" aria-label="Brush hardness (%)">%</label>`;
 const bindHardness = (el: HTMLElement, id: string) =>
-  el.querySelector<HTMLInputElement>('#retouch-hardness')?.addEventListener('change', (ev) => {
-    const v = Number((ev.target as HTMLInputElement).value);
-    if (Number.isFinite(v)) brushFor(id).hardness = Math.max(0, Math.min(1, v / 100));
-  });
+  bindNumberField(el, '#retouch-hardness', () => brushFor(id).hardness * 100, (v) => (brushFor(id).hardness = Math.max(0, Math.min(1, v / 100))));
 const select = (id: string, label: string, value: string, options: [string, string][]) =>
   `<label>${label} <select id="${id}">${options.map(([v, l]) => `<option value="${v}" ${v === value ? 'selected' : ''}>${l}</option>`).join('')}</select></label>`;
 const bindSelect = (e: Editor, el: HTMLElement, id: string, key: string, after?: () => void) =>
@@ -67,11 +70,8 @@ const bindSelect = (e: Editor, el: HTMLElement, id: string, key: string, after?:
   });
 const numberField = (id: string, label: string, value: number, min: number, max: number, unit = '') =>
   `<label>${label} <input id="${id}" type="number" min="${min}" max="${max}" value="${value}">${unit}</label>`;
-const bindNumber = (e: Editor, el: HTMLElement, id: string, key: string, min: number, max: number) =>
-  el.querySelector<HTMLInputElement>(`#${id}`)?.addEventListener('change', (ev) => {
-    const v = Number((ev.target as HTMLInputElement).value);
-    if (Number.isFinite(v)) e.settings[key] = Math.max(min, Math.min(max, v));
-  });
+const bindNumber = (e: Editor, el: HTMLElement, id: string, key: string, min: number, max: number, fallback: number) =>
+  bindNumberField(el, `#${id}`, () => Number(e.settings[key] ?? fallback), (v) => (e.settings[key] = Math.max(min, Math.min(max, v))));
 const strokePath = (pts: Pt[]) => (pts.length === 1 ? `M${pts[0][0]} ${pts[0][1]}l0.01 0` : pts.map(([x, y], i) => `${i ? 'L' : 'M'}${x} ${y}`).join(''));
 const strokeSvg = (pts: Pt[], size: number, cls = 'retouch-stroke') => `<path d="${strokePath(pts)}" class="${cls}" stroke-width="${size}" fill="none" stroke-linecap="round" stroke-linejoin="round"/>`;
 
@@ -90,10 +90,27 @@ function collectingTool(base: Omit<Tool, 'pointerDown' | 'pointerMove' | 'pointe
     ...base,
     cursor: () => 'none',
     hover: (e, p) => cursor(e, base.id, p),
-    deactivate: (e) => {
+    deactivate: async (e, reason) => {
       e.screenOverlayContent = '';
       e.screenOverlay();
-      base.deactivate?.(e);
+      // A stroke in progress is applied to its own document first.
+      const s = current.s;
+      if (s && !s.done) {
+        s.done = true;
+        if (s.ready) await end(e, s);
+        else current.s = undefined;
+      }
+      return base.deactivate?.(e, reason);
+    },
+    // Escape drops the stroke being painted (as with the other brushes).
+    keyDown: (e, ev) => {
+      const s = current.s;
+      if (ev.key === 'Escape' && s && !s.done) {
+        current.s = undefined;
+        e.overlay();
+        return true;
+      }
+      return base.keyDown?.(e, ev) ?? false;
     },
     pointerDown: async (e, p) => {
       const s: Collected = { points: [[p.x, p.y]], ready: false, done: false };
@@ -119,7 +136,7 @@ function collectingTool(base: Omit<Tool, 'pointerDown' | 'pointerMove' | 'pointe
     },
     pointerUp: async (e) => {
       const s = current.s;
-      if (!s) return;
+      if (!s || s.done) return;
       s.done = true;
       if (s.ready) await end(e, s);
     },
@@ -146,8 +163,11 @@ async function spotHeal(e: Editor, s: Collected) {
   const before = await sourceRect(e, R, false, target);
   const img = sampleAll ? await sourceRect(e, R, true) : cloneRGBA8(before);
   const weight = binarize(mask);
+  // The worker takes the buffers; a Mode other than Normal still needs them.
+  const mode = healMode(e, 'spotMode');
+  const kept = mode === 'normal' ? undefined : { img: cloneRGBA8(img), mask: { ...mask, data: new Uint8Array(mask.data) } };
   const result = await heavy<RGBA8>(e, 'Healing', 'spot-heal', { img, mask, mode: (e.settings.spotType as SpotHealMode) ?? 'context', seed: s.points.length }, buffersOf(img, mask));
-  if (result) writeResult(e, target, R, before, result, 'Spot Healing Brush', { sampleAll, weight });
+  if (result) writeResult(e, target, R, before, kept ? applyHealMode(mode, kept.img, result, kept.mask) : result, 'Spot Healing Brush', { sampleAll, weight });
 }
 const spotHealingTool = collectingTool(
   {
@@ -161,10 +181,11 @@ const spotHealingTool = collectingTool(
         ['context', 'Context Aware'],
         ['proximity', 'Proximity Match'],
         ['texture', 'Create Texture'],
-      ])}${checkbox('spot-all', 'Sample All Layers', !!e.settings.spotSampleAll)}`,
+      ])}${healModeField(e, 'spotMode', false)}${checkbox('spot-all', 'Sample All Layers', !!e.settings.spotSampleAll)}`,
     bindOptions: ({ e, el }) => {
       bindSize(el, SPOT);
       bindHardness(el, SPOT);
+      bindSelect(e, el, 'heal-mode', 'spotMode');
       bindSelect(e, el, 'spot-type', 'spotType');
       bindCheck(e, el, 'spot-all', 'spotSampleAll');
     },
@@ -179,8 +200,16 @@ const spotHealingTool = collectingTool(
 // ----- Remove tool -----
 const REMOVE = 'remove-tool';
 const remove: { s?: Collected } = {};
-let removePending: { points: Pt[]; size: number }[] = [];
-let removeTarget: PixelsTarget | undefined;
+// Strokes painted with "Remove after each stroke" off wait for Apply in the
+// document they were painted in; another document shown meanwhile has its own.
+type RemovePending = { strokes: { points: Pt[]; size: number }[]; target: PixelsTarget };
+const removePending = new WeakMap<DocumentSession, RemovePending>();
+const pendingRemove = (e: Editor) => removePending.get(e.session);
+function dropPendingRemove(e: Editor) {
+  removePending.delete(e.session);
+  e.options();
+  e.overlay();
+}
 async function removeStrokes(e: Editor, strokes: { points: Pt[]; size: number }[], target: PixelsTarget) {
   const W = e.doc.width,
     H = e.doc.height;
@@ -206,13 +235,9 @@ async function removeStrokes(e: Editor, strokes: { points: Pt[]; size: number }[
   if (result) writeResult(e, target, R, before, result, 'Remove Tool', { sampleAll, weight });
 }
 async function applyPendingRemove(e: Editor) {
-  const strokes = removePending,
-    target = removeTarget;
-  removePending = [];
-  removeTarget = undefined;
-  e.options();
-  e.overlay();
-  if (strokes.length && target) await removeStrokes(e, strokes, target);
+  const pending = pendingRemove(e);
+  dropPendingRemove(e);
+  if (pending?.strokes.length) await removeStrokes(e, pending.strokes, pending.target);
 }
 const removeTool = collectingTool(
   {
@@ -223,44 +248,40 @@ const removeTool = collectingTool(
     group: 'heal',
     options: (e) =>
       `${sizeField(REMOVE)}${checkbox('remove-all', 'Sample All Layers', !!e.settings.removeSampleAll)}${checkbox('remove-each', 'Remove after each stroke', e.settings.removeEach !== false)}${
-        removePending.length ? `<button id="remove-apply" class="primary" title="Remove the painted areas (Enter)">Apply</button><button id="remove-cancel" title="Discard the painted strokes (Escape)">Cancel</button>` : ''
+        pendingRemove(e) ? `<button id="remove-apply" class="primary" title="Remove the painted areas (Enter)">Apply</button><button id="remove-cancel" title="Discard the painted strokes (Escape)">Cancel</button>` : ''
       }`,
     bindOptions: ({ e, el }) => {
       bindSize(el, REMOVE);
       bindCheck(e, el, 'remove-all', 'removeSampleAll');
       bindCheck(e, el, 'remove-each', 'removeEach');
       el.querySelector('#remove-apply')?.addEventListener('click', () => void e.run(() => applyPendingRemove(e)));
-      el.querySelector('#remove-cancel')?.addEventListener('click', () => {
-        removePending = [];
-        e.options();
-        e.overlay();
-      });
+      el.querySelector('#remove-cancel')?.addEventListener('click', () => dropPendingRemove(e));
     },
-    deactivate: (e) => {
-      if (removePending.length) void e.run(() => applyPendingRemove(e));
+    // Choosing another tool applies the strokes; showing another document
+    // leaves them waiting in theirs.
+    deactivate: (e, reason) => {
+      if (reason !== 'document' && pendingRemove(e)) return e.run(() => applyPendingRemove(e));
     },
     keyDown: (e, ev) => {
-      if (removePending.length && ev.key === 'Enter') {
+      if (pendingRemove(e) && ev.key === 'Enter') {
         void e.run(() => applyPendingRemove(e));
         return true;
       }
-      if (removePending.length && ev.key === 'Escape') {
-        removePending = [];
-        e.options();
-        e.overlay();
+      if (pendingRemove(e) && ev.key === 'Escape') {
+        dropPendingRemove(e);
         return true;
       }
       return sizeKeys(e, REMOVE, ev);
     },
-    overlay: () => removePending.map((s) => strokeSvg(s.points, s.size, 'retouch-stroke remove')).join('') + (remove.s ? strokeSvg(remove.s.points, brushFor(REMOVE).size, 'retouch-stroke remove') : ''),
+    overlay: (e) => (pendingRemove(e)?.strokes ?? []).map((s) => strokeSvg(s.points, s.size, 'retouch-stroke remove')).join('') + (remove.s ? strokeSvg(remove.s.points, brushFor(REMOVE).size, 'retouch-stroke remove') : ''),
   },
   'The Remove tool',
   async (e, s) => {
     const stroke = { points: s.points, size: brushFor(REMOVE).size };
     if (e.settings.removeEach === false) {
-      if (removeTarget && removeTarget.layer.id !== s.target!.layer.id) removePending = [];
-      removePending.push(stroke);
-      removeTarget = s.target;
+      const pending = pendingRemove(e);
+      if (pending && pending.target.layer.id === s.target!.layer.id) pending.strokes.push(stroke);
+      else removePending.set(e.session, { strokes: [stroke], target: s.target! });
       e.options();
       return;
     }
@@ -272,6 +293,12 @@ const removeTool = collectingTool(
 // ----- Healing Brush -----
 // Shares sources, offsets and transforms with the Clone Stamp (Clone Source panel).
 const HEAL = 'healing-brush';
+const healMode = (e: Editor, key: string): HealMode => (isHealMode(e.settings[key]) ? (e.settings[key] as HealMode) : 'normal');
+/** The Mode menu of the healing brushes (Replace needs a sampled source). */
+function healModeField(e: Editor, key: string, replace: boolean) {
+  const list = HEAL_MODES.filter(([m]) => replace || m !== 'replace');
+  return `<label title="How the healed pixels combine with the image: Replace keeps the source's grain and texture">Mode <select id="heal-mode">${list.map(([m, l]) => `<option value="${m}" ${healMode(e, key) === m ? 'selected' : ''}>${l}</option>`).join('')}</select></label>`;
+}
 type HealStroke = { session?: StrokeSession; target?: PixelsTarget; points: Pt[]; anchor: [number, number]; src: CloneSource; mode: SampleMode; done: boolean };
 let healStroke: HealStroke | undefined;
 async function finishHealing(e: Editor) {
@@ -297,8 +324,12 @@ async function finishHealing(e: Editor) {
       const src = renderMapped(isTranslation(st.src) ? imageSampler(image) : bilinearSampler(image), map, D);
       const mask = strokeMask(st.points, b.size, b.hardness, D);
       const weight = binarize(mask);
-      const result = await heavy<RGBA8>(e, 'Healing', 'heal', { dst, src, mask, offset: { x: 0, y: 0 } }, buffersOf(dst, src, mask));
-      if (result) writeResult(e, target, D, before, result, 'Healing Brush', { sampleAll, weight });
+      const mode = healMode(e, 'healMode');
+      // The worker takes the buffers; Replace still needs the source.
+      const kept = mode === 'replace' ? cloneRGBA8(src) : undefined;
+      const backdrop = mode === 'normal' ? undefined : cloneRGBA8(dst);
+      const result = await heavy<RGBA8>(e, 'Healing', 'heal', { dst, src, mask: { ...mask, data: new Uint8Array(mask.data) }, offset: { x: 0, y: 0 } }, buffersOf(dst, src));
+      if (result) writeResult(e, target, D, before, backdrop ? applyHealMode(mode, backdrop, result, mask, kept) : result, 'Healing Brush', { sampleAll, weight });
       else e.preview(e.doc);
     });
   } finally {
@@ -314,10 +345,11 @@ const healingBrushTool: Tool = {
   group: 'heal',
   cursor: () => 'none',
   options: (e) =>
-    `${sizeField(HEAL)}${hardnessField(HEAL)}${checkbox('heal-aligned', 'Aligned', e.settings.healAligned !== false)}${sampleOptions('heal-sample', sampleMode(e, 'heal'))}<button class="icon-button toggle" id="heal-ignore-adj" aria-pressed="${ignoreAdjustments(e)}" title="Ignore adjustment layers when sampling" aria-label="Ignore adjustment layers when sampling">${svg('layers-2', 16)}</button><button class="icon-button" id="heal-panel" title="Clone Source panel" aria-label="Open the Clone Source panel">${svg('copy-plus', 16)}</button>`,
+    `${sizeField(HEAL)}${hardnessField(HEAL)}${healModeField(e, 'healMode', true)}${checkbox('heal-aligned', 'Aligned', e.settings.healAligned !== false)}${sampleOptions('heal-sample', sampleMode(e, 'heal'))}<button class="icon-button toggle" id="heal-ignore-adj" aria-pressed="${ignoreAdjustments(e)}" title="Ignore adjustment layers when sampling" aria-label="Ignore adjustment layers when sampling">${svg('layers-2', 16)}</button><button class="icon-button" id="heal-panel" title="Clone Source panel" aria-label="Open the Clone Source panel">${svg('copy-plus', 16)}</button>`,
   bindOptions: ({ e, el }) => {
     bindSize(el, HEAL);
     bindHardness(el, HEAL);
+    bindSelect(e, el, 'heal-mode', 'healMode');
     bindSampleOptions(e, el, 'heal');
   },
   activate: (e) => warmSource(e, sampleMode(e, 'heal')),
@@ -325,9 +357,15 @@ const healingBrushTool: Tool = {
     cursor(e, HEAL, p);
     if (activeSource()) e.overlay();
   },
-  deactivate: (e) => {
+  deactivate: async (e) => {
     e.screenOverlayContent = '';
     e.screenOverlay();
+    // A stroke in progress is applied to its own document first.
+    const st = healStroke;
+    if (!st || st.done) return;
+    st.done = true;
+    if (st.session) await finishHealing(e);
+    else healStroke = undefined;
   },
   keyDown: (e, ev) => {
     if (ev.key === 'Escape' && healStroke?.session) {
@@ -375,6 +413,8 @@ const healingBrushTool: Tool = {
       flow: 1,
       target: { kind: 'color', rgb: [0, 0, 0], mode: 'normal', source: sampler },
       selection: selectionGrid(e.doc, e.assets.tiles),
+      // The preview may still be drawing the stroke when it is replaced.
+      release: (ids) => retireTiles(e, ids),
     });
     for (const q of st.points) st.session.addPoint(q[0], q[1]);
     e.preview(previewTarget(e, target, st.session.grid));
@@ -603,8 +643,8 @@ const patchTool = regionTool(
           e.options();
         }),
       );
-      bindNumber(e, el, 'patch-structure', 'patchStructure', 1, 7);
-      bindNumber(e, el, 'patch-color', 'patchColor', 0, 10);
+      bindNumber(e, el, 'patch-structure', 'patchStructure', 1, 7, 4);
+      bindNumber(e, el, 'patch-color', 'patchColor', 0, 10, 3);
       bindCheck(e, el, 'patch-all', 'patchSampleAll');
     },
   },
@@ -625,8 +665,8 @@ const contextMoveTool = regionTool(
       ])}${structureColor(e, 'contextMove')}${checkbox('cm-all', 'Sample All Layers', !!e.settings['context-moveSampleAll'])}`,
     bindOptions: ({ e, el }) => {
       bindSelect(e, el, 'cm-mode', 'contextMoveMode');
-      bindNumber(e, el, 'contextMove-structure', 'contextMoveStructure', 1, 7);
-      bindNumber(e, el, 'contextMove-color', 'contextMoveColor', 0, 10);
+      bindNumber(e, el, 'contextMove-structure', 'contextMoveStructure', 1, 7, 4);
+      bindNumber(e, el, 'contextMove-color', 'contextMoveColor', 0, 10, 3);
       bindCheck(e, el, 'cm-all', 'context-moveSampleAll');
     },
   },
@@ -646,8 +686,8 @@ const redEyeTool: Tool = {
   cursor: () => 'crosshair',
   options: (e) => `${numberField('red-pupil', 'Pupil Size', Number(e.settings.redPupil ?? 50), 1, 100, '%')}${numberField('red-darken', 'Darken Amount', Number(e.settings.redDarken ?? 50), 1, 100, '%')}`,
   bindOptions: ({ e, el }) => {
-    bindNumber(e, el, 'red-pupil', 'redPupil', 1, 100);
-    bindNumber(e, el, 'red-darken', 'redDarken', 1, 100);
+    bindNumber(e, el, 'red-pupil', 'redPupil', 1, 100, 50);
+    bindNumber(e, el, 'red-darken', 'redDarken', 1, 100, 50);
   },
   pointerDown: (_e, p) => {
     redDrag = { start: [p.x, p.y], last: [p.x, p.y] };

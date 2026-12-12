@@ -11,6 +11,7 @@ import { decodeAudio, AUDIO_ACCEPT } from '../audio/decode.js';
 import { pickLocalFiles } from '../storage/files.js';
 import { DITHER_MODES, Quantizer } from '../audio/quantize.js';
 import { COMMON_RATES } from '../export/formats.js';
+import { parseTime } from '../lib/time.js';
 
 const clampNum = (v, lo, hi, d) => {
   const n = Number(v);
@@ -31,15 +32,20 @@ export const PASTE_TYPES = [
 
 export const MIX_PASTE_DEFAULTS = { type: 'overlap', copied: 100, existing: 100, invert: false, crossfade: false, crossfadeMs: 50, loop: false, loops: 3 };
 
-/** Source channels conformed to `count` channels (mono spreads, more channels average down). */
-function conformTo(source, count) {
+/**
+ * Source channels conformed to `count` channels (mono spreads, more channels
+ * average down). Channels a multichannel source does not have (the centre and
+ * surrounds of a 5.1 file under a stereo paste) are null, or with `reuse`
+ * (pasting into channels the user picked) take the source's last channel.
+ */
+function conformTo(source, count, reuse = false) {
   if (source.length === count) return source;
   if (count === 1) {
     const out = new Float32Array(source[0].length);
     for (const c of source) for (let i = 0; i < out.length; i++) out[i] += c[i] / source.length;
     return [out];
   }
-  return Array.from({ length: count }, (_, i) => source[Math.min(i, source.length - 1)]);
+  return Array.from({ length: count }, (_, i) => source[i] ?? (reuse || source.length === 1 ? source[source.length - 1] : null));
 }
 
 /**
@@ -52,7 +58,7 @@ function conformTo(source, count) {
  */
 export function mixPasteState(state, at, source, o = {}) {
   const nch = state.channels.length;
-  const src = conformTo(source, nch);
+  const src = conformTo(source, nch, Boolean(o.mask && !o.mask.every(Boolean)));
   const unit = src[0]?.length || 0;
   const loops = Math.max(1, Math.min(1000, Math.round(o.loops || 1)));
   const n = unit * loops;
@@ -64,7 +70,7 @@ export function mixPasteState(state, at, source, o = {}) {
   const env = (k) => (fade ? Math.min(1, (k + 0.5) / fade, (n - k - 0.5) / fade) : 1);
   const pasted = src.map((c) => {
     const out = new Float32Array(n);
-    for (let k = 0; k < n; k++) out[k] = c[k % unit] * gc;
+    if (c) for (let k = 0; k < n; k++) out[k] = c[k % unit] * gc;
     return out;
   });
   const type = o.type || 'overlap';
@@ -79,7 +85,8 @@ export function mixPasteState(state, at, source, o = {}) {
   return {
     ...s,
     channels: s.channels.map((c, i) => {
-      if (o.mask && !o.mask[i]) return c;
+      // Channels the pasted audio does not have stay as they are (Insert fills them with silence).
+      if ((o.mask && !o.mask[i]) || !src[i]) return c;
       const ex = c.toArray(at, at + n);
       const p = pasted[i];
       for (let k = 0; k < n; k++) {
@@ -99,19 +106,31 @@ const fmtSeconds = (frames, rate) => `${(frames / rate).toFixed(3)} s`;
 /** Mix Paste from one of the clipboards or from an audio file on this device. */
 export async function mixPasteDialog(app, { doc, conformRate }) {
   const saved = { ...MIX_PASTE_DEFAULTS, ...(app.prefs.get('mixPasteSettings') || {}) };
+  // Volume sliders with a 0-200 % scale under them; double-click a slider for 100 %.
+  const ticks = h('datalist', { id: 'mixpaste-ticks' }, ...[0, 25, 50, 75, 100, 125, 150, 175, 200].map((v) => h('option', { value: v })));
   const slider = (label, value) => {
-    const range = h('input.slider', { type: 'range', min: 0, max: 200, step: 1, value, 'aria-label': `${label} volume` });
+    const range = h('input.slider', { type: 'range', min: 0, max: 200, step: 1, value, list: 'mixpaste-ticks', 'aria-label': `${label} volume`, title: 'Double-click for 100%' });
     const num = h('input.input.num', { type: 'number', min: 0, max: 200, step: 1, value, 'aria-label': `${label} volume (percent)` });
     range.addEventListener('input', () => (num.value = range.value));
+    range.addEventListener('dblclick', () => (range.value = num.value = 100));
     num.addEventListener('change', () => (range.value = num.value = clampNum(num.value, 0, 200, 100)));
-    return { range, num, row: [h('label', `${label}:`), h('div.row.mixpaste-slider', range, num, h('span.muted', '%'))] };
+    const scale = h('div.mixpaste-scale', { 'aria-hidden': 'true' }, ...[0, 50, 100, 150, 200].map((v) => h('span', { style: { left: `${v / 2}%` } }, String(v))));
+    return { range, num, row: [h('label', `${label}:`), h('div.row.mixpaste-slider', h('div.mixpaste-track', range, scale), num, h('span.muted', '%'))] };
   };
   const copied = slider('Copied Audio', saved.copied);
   const existing = slider('Existing Audio', saved.existing);
   const invert = h('input', { type: 'checkbox', checked: saved.invert });
   const xf = h('input', { type: 'checkbox', checked: saved.crossfade });
-  const xfMs = h('input.input.num', { type: 'number', min: 1, max: 5000, step: 1, value: saved.crossfadeMs, disabled: !saved.crossfade, 'aria-label': 'Crossfade length (milliseconds)' });
-  xf.addEventListener('change', () => (xfMs.disabled = !xf.checked));
+  // The crossfade length reads in the editor's time format, like other durations.
+  const rate = doc?.sampleRate || 48000;
+  const fmtLen = (ms) => (app.formatTime ? app.formatTime(Math.round((ms / 1000) * rate), rate) : `${ms} ms`);
+  const xfLen = h('input.input.mixpaste-xf', { type: 'text', value: fmtLen(saved.crossfadeMs), disabled: !saved.crossfade, 'aria-label': 'Crossfade length', spellcheck: false });
+  const readXfMs = () => {
+    const frames = parseTime(xfLen.value, rate, app.prefs.get('timeFormat'), app.timeOptions?.() || {});
+    return Number.isFinite(frames) && frames > 0 ? clampNum((frames / rate) * 1000, 1, 5000, 50) : null;
+  };
+  xfLen.addEventListener('change', () => (xfLen.value = fmtLen(readXfMs() ?? saved.crossfadeMs)));
+  xf.addEventListener('change', () => (xfLen.disabled = !xf.checked));
   const types = PASTE_TYPES.map((t) => h('input', { type: 'radio', name: 'mixpaste-type', value: t.id, checked: t.id === saved.type }));
   // Existing Audio has no effect on Insert.
   const syncType = () => {
@@ -128,7 +147,7 @@ export async function mixPasteDialog(app, { doc, conformRate }) {
   const board = h(
     'select.select',
     { 'aria-label': 'Clipboard', disabled: !boards.length },
-    boards.length ? boards.map(({ c, i }) => h('option', { value: i, selected: i === app.clipboardIndex }, `Clipboard ${i + 1}: ${fmtSeconds(c.channels[0].length, c.sampleRate)}, ${c.channels.length === 1 ? 'mono' : 'stereo'}`)) : h('option', 'All clipboards are empty'),
+    boards.length ? boards.map(({ c, i }) => h('option', { value: i, selected: i === app.clipboardIndex }, `Clipboard ${i + 1}: ${fmtSeconds(c.channels[0].length, c.sampleRate)}, ${layoutName(c.channels.length).toLowerCase()}`)) : h('option', 'All clipboards are empty'),
   );
   const fileName = h('input.input', { type: 'text', readOnly: true, placeholder: 'No file chosen', 'aria-label': 'File to paste' });
   let file = null;
@@ -150,7 +169,8 @@ export async function mixPasteDialog(app, { doc, conformRate }) {
     wide: true,
     body: h(
       'div.mixpaste',
-      group('Volume', h('div.form-grid', ...copied.row, ...existing.row), h('div.row.mixpaste-opts', h('label.check', invert, 'Invert Copied Audio'), h('div.spacer'), h('label.check', xf, 'Crossfade'), xfMs, h('span.muted', 'ms'))),
+      ticks,
+      group('Volume', h('div.form-grid', ...copied.row, ...existing.row), h('div.row.mixpaste-opts', h('label.check', invert, 'Invert Copied Audio'), h('div.spacer'), h('label.check', xf, 'Crossfade'), xfLen)),
       h(
         'div.mixpaste-cols',
         group('Paste Type', h('div.dlg-radios', ...PASTE_TYPES.map((t, i) => h('label.check', types[i], t.label)))),
@@ -179,7 +199,7 @@ export async function mixPasteDialog(app, { doc, conformRate }) {
     existing: clampNum(existing.num.value, 0, 200, 100),
     invert: invert.checked,
     crossfade: xf.checked,
-    crossfadeMs: clampNum(xfMs.value, 1, 5000, 50),
+    crossfadeMs: readXfMs() ?? saved.crossfadeMs,
     loop: loop.checked,
     loops: Math.round(clampNum(loops.value, 2, 1000, 3)),
   };
@@ -194,7 +214,23 @@ export async function mixPasteDialog(app, { doc, conformRate }) {
       return null;
     }
   } else clip = app.clipboards[Number(board.value)];
-  clip = await conformRate(clip, doc.sampleRate);
+  return applyMixPaste(app, doc, clip, settings, conformRate);
+}
+
+/**
+ * Mix Paste again with the last settings, from the current clipboard (Repeat Previous
+ * Command Without Dialog). Returns the settings, or null with nothing to paste.
+ */
+export async function mixPasteAgain(app, { doc, conformRate }) {
+  const settings = { ...MIX_PASTE_DEFAULTS, ...(app.prefs.get('mixPasteSettings') || {}) };
+  const clip = app.clipboard;
+  if (clip?.type === 'clips' || !clip?.channels?.length) return null;
+  return applyMixPaste(app, doc, clip, settings, conformRate);
+}
+
+async function applyMixPaste(app, doc, clip, settings, conformRate) {
+  const { type } = settings;
+  clip = await conformRate(clip, doc);
   if (!clip?.channels?.length) return null;
   const at = doc.hasSelection ? doc.selection.start : doc.cursor;
   const state = mixPasteState(doc.state, at, clip.channels.map((c) => c.toArray()), {
@@ -228,6 +264,18 @@ export const CONVERT_PRESETS = [
 export function convertChannelData(channels, count, { left = 0.5, right = 0.5 } = {}) {
   if (channels.length === count) return channels;
   const n = channels[0]?.length || 0;
+  if (count === 2 && channels.length > 2) {
+    // Surround down to stereo: 5.1 (L R C LFE Ls Rs) folds centre and surrounds in at -3 dB,
+    // leaving out the LFE; other layouts keep their front pair.
+    if (channels.length !== 6) return channels.slice(0, 2);
+    const [L, R, C, , Ls, Rs] = channels;
+    const out = [new Float32Array(n), new Float32Array(n)];
+    for (let i = 0; i < n; i++) {
+      out[0][i] = L[i] + Math.SQRT1_2 * (C[i] + Ls[i]);
+      out[1][i] = R[i] + Math.SQRT1_2 * (C[i] + Rs[i]);
+    }
+    return out;
+  }
   if (count === 1) {
     // Down to mono: left and right weighted by the mix levels.
     const out = new Float32Array(n);
@@ -278,7 +326,13 @@ export function convertState(state, target, resample) {
   if (rate !== from) {
     data = data.map((c) => resample(c, from, rate, { quality: target.quality, filter: target.filter }));
     const k = rate / from;
-    markers = markers.map((m) => ({ ...m, start: Math.round(m.start * k), duration: Math.round(m.duration * k) }));
+    const len = data[0]?.length ?? 0;
+    // Both ends scale (rounding the length on its own could put a range's end past the file's).
+    const at = (f) => Math.min(len, Math.round(f * k));
+    markers = markers.map((m) => {
+      const start = at(m.start);
+      return { ...m, start, duration: at(m.start + m.duration) - start };
+    });
   }
   data = convertChannelData(data, target.channels || data.length, target.mix);
   const bits = target.bits || state.bitDepth || 32;
@@ -286,7 +340,8 @@ export function convertState(state, target, resample) {
   return { ...state, sampleRate: rate, channels: data.map((c) => Channel.fromSamples(c)), markers, bitDepth: bits };
 }
 
-const describe = (rate, ch, bits) => `${rate} Hz, ${ch === 1 ? 'Mono' : 'Stereo'}, ${bits === 32 ? '32-bit Float' : `${bits}-bit`}`;
+const layoutName = (ch) => (ch === 1 ? 'Mono' : ch === 2 ? 'Stereo' : ch === 6 ? '5.1' : `${ch} Channels`);
+const describe = (rate, ch, bits) => `${rate} Hz, ${layoutName(ch)}, ${bits === 32 ? '32-bit Float' : `${bits}-bit`}`;
 
 export async function convertSampleTypeDialog(app, doc) {
   const userPresets = () => (Array.isArray(app.prefs.get('convertPresets')) ? app.prefs.get('convertPresets') : []);
@@ -297,8 +352,9 @@ export async function convertSampleTypeDialog(app, doc) {
   const listId = `rates-${Math.random().toString(36).slice(2)}`;
   const rate = h('input.input.num.dlg-rate', { type: 'number', min: 1000, max: 384000, step: 1, value: doc.sampleRate, list: listId, 'aria-label': 'Sample rate (Hz)' });
   const rates = h('datalist', { id: listId }, COMMON_RATES.map((r) => h('option', { value: r })));
-  const channels = h('select.select', { 'aria-label': 'Channels' }, h('option', { value: '1' }, 'Mono'), h('option', { value: '2' }, 'Stereo'));
-  channels.value = String(Math.min(2, doc.channelCount));
+  // A surround file keeps its channels unless the conversion asks for mono or stereo.
+  const channels = h('select.select', { 'aria-label': 'Channels' }, h('option', { value: '1' }, 'Mono'), h('option', { value: '2' }, 'Stereo'), doc.channelCount > 2 ? h('option', { value: String(doc.channelCount) }, layoutName(doc.channelCount)) : null);
+  channels.value = String(doc.channelCount);
   const left = h('input.input.num', { type: 'number', min: 0, max: 200, step: 1, 'aria-label': 'Left mix (percent)' });
   const right = h('input.input.num', { type: 'number', min: 0, max: 200, step: 1, 'aria-label': 'Right mix (percent)' });
   const mixNote = h('p.dlg-note');
@@ -344,7 +400,7 @@ export async function convertSampleTypeDialog(app, doc) {
   const current = () => ({ rate: Math.round(Number(rate.value)), channels: Number(channels.value), bits: Number(bits.value) });
   const matches = (p) => {
     const c = current();
-    return (p.rate ?? doc.sampleRate) === c.rate && (p.channels ?? Math.min(2, doc.channelCount)) === c.channels && (p.bits ?? srcBits) === c.bits;
+    return (p.rate ?? doc.sampleRate) === c.rate && (p.channels ?? doc.channelCount) === c.channels && (p.bits ?? srcBits) === c.bits;
   };
   const syncPresets = () => {
     const list = all();
@@ -364,7 +420,7 @@ export async function convertSampleTypeDialog(app, doc) {
     const p = all()[Number(presetSel.value)];
     if (!p) return;
     rate.value = p.rate ?? doc.sampleRate;
-    channels.value = String(p.channels ?? Math.min(2, doc.channelCount));
+    channels.value = String(p.channels ?? doc.channelCount);
     bits.value = String(p.bits ?? srcBits);
     if (p.dither) dither.value = p.dither;
     if (p.quality != null) quality.value = qualityNum.value = p.quality;

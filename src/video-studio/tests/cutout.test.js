@@ -184,6 +184,16 @@ describe('cutout panel', () => {
     expect(clip().cutout).toBeUndefined();
   });
 
+  it('disables brush refinement while its track is locked and restores it on unlock', () => {
+    env.store.update('Enable cutout', p => { T.findClip(p, env.id).clip.cutout = { ...CUTOUT_DEFAULT }; });
+    tab('Cutout').click();
+    const refine = () => [...env.el.querySelectorAll('button')].find(b => b.textContent === 'Refine with brush...');
+    expect(refine().disabled).toBe(false);
+    env.store.update('Lock', p => { T.findClip(p, env.id).track.locked = true; });
+    expect(refine().disabled).toBe(true);
+    env.store.undo(); expect(refine().disabled).toBe(false);
+  });
+
   it('offers Try again when background removal could not load', async () => {
     tab('Cutout').click();
     env.el.querySelector('.video-tab [role=switch], .video-tab input[type=checkbox]').click();
@@ -235,6 +245,24 @@ describe('cutout panel', () => {
     insp.showVideoSub('cutout');
     const sel = [...insp.el.querySelectorAll('.video-tab .subtabs [role=tab]')].find((t) => t.getAttribute('aria-selected') === 'true');
     expect(sel.textContent).toBe('Cutout');
+    insp.el.remove();
+  });
+
+  it('keeps keyboard focus after clearing the brush fixes', () => {
+    const ctx = { store: env.store };
+    ctx.actions = createActions(ctx);
+    const insp = createInspector(ctx);
+    document.body.append(insp.el);
+    env.store.update('Fix', (p) => {
+      T.findClip(p, env.store.selected.clip.id).clip.cutout = { ...CUTOUT_DEFAULT, strokes: [{ keep: true, size: 0.05, pts: [[0.5, 0.5]] }] };
+    }, { structural: false });
+    insp.showVideoSub('cutout');
+    const clear = [...insp.el.querySelectorAll('button')].find((b) => b.textContent === 'Clear fixes');
+    clear.focus();
+    clear.click();
+    expect(clip().cutout.strokes).toBeUndefined();
+    expect(clear.hidden).toBe(true);
+    expect(document.activeElement.textContent).toBe('Refine with brush...');
     insp.el.remove();
   });
 });

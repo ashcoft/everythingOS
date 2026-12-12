@@ -10,7 +10,7 @@ import { newPixelLayer } from '../../model/pixel-layer';
 import { cachedTransform } from '../../color/color-management';
 import { CMYK_INKS, GRAY_INK, RGB_INKS, inkComposite, splitCmyk, splitGray, splitRgb, type Ink } from '../../color/multichannel';
 import { flattenOn } from './convert';
-import { flatComposite } from './docops';
+import { assertSameDocument, flatComposite } from './docops';
 import { colorSettings, docCmykRef, docProfile, ensureProfile } from './profiles';
 import { hex, rgb } from './spot-channels';
 export { leaveMultichannel } from './spot-channels';
@@ -31,7 +31,9 @@ export async function convertToMultichannel(e: Editor) {
   } else if (from === 'cmyk') {
     const s = colorSettings();
     const cmyk = await ensureProfile(docCmykRef(doc));
-    const toInk = cachedTransform(docProfile(doc), cmyk, s.intent, { bpc: s.bpc });
+    // The pixels are already the printable colors of the document's inks
+    // (converted back relative colorimetric): separate them the same way.
+    const toInk = cachedTransform(docProfile(doc), cmyk, 'relative', { bpc: s.bpc });
     const ink = new Float32Array(pixels * 4);
     const chunk = 1 << 16, input = new Float32Array(chunk * 3), out = new Float32Array(chunk * 4);
     for (let p0 = 0; p0 < pixels; p0 += chunk) {
@@ -50,6 +52,7 @@ export async function convertToMultichannel(e: Editor) {
     planes = splitGray(img);
     inks = [GRAY_INK];
   }
+  assertSameDocument(e, doc);
   const store = e.assets.tiles;
   const spots: AlphaChannel[] = planes.map((p, i) => ({
     id: crypto.randomUUID(),

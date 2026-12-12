@@ -201,12 +201,21 @@ export function createToolsPanel({ catalog, can = () => true, onClose, onChange,
   }
 
   function showAll(focus = false) {
+    const left = current;
     if (current) find(current)?.leave?.();
     current = null;
     waitingFocus = null;
+    // A tool opened from the find box can be one the short list leaves out; the full list
+    // holds it, so the keyboard lands on it there rather than at the top.
+    if (focus && left && !expanded && !find(left)?.featured && !find(left)?.hidden) expanded = true;
     render();
     onChange?.(null);
-    if (focus) body.querySelector('.tool-row')?.focus();
+    // Back lands on the tool it came from, so the keyboard carries on from there in the list.
+    if (focus)
+      (
+        [...body.querySelectorAll('.tool-row')].find((row) => row.dataset.tool === left) ||
+        body.querySelector('.tool-row')
+      )?.focus();
   }
 
   render();
@@ -216,6 +225,11 @@ export function createToolsPanel({ catalog, can = () => true, onClose, onChange,
     showAll,
     get current() {
       return current;
+    },
+    /** Whether a tool can be opened now: this PDF's permissions allow it and it is enabled. */
+    allows(id) {
+      const tool = find(id);
+      return !!tool && allowed(tool) && !tool.disabled;
     },
     /** Redraw with fresh enabled and pressed states, keeping keyboard focus where it was. */
     refresh() {

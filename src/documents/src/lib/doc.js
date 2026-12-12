@@ -20,20 +20,32 @@
 
 import * as P from './puter.js';
 import { session } from './session.js';
-import { snapshotIfDue, saveVersion, renameVersions, deleteVersions } from './versions.js';
+import { snapshotIfDue, saveVersion, renameVersions, deleteVersions, clearStaleVersions } from './versions.js';
 import { movePublication, unpublishAt } from './publish.js';
 import { moveStar } from './starred.js';
 import { forgetRoom, moveRoom } from '../collab/room-memory.js';
 import { HANWORD_IMPORTABLE, decodeTextFile, importHanword, importKind, toInsertPayload } from './importers.js';
-import { rememberMade, forgetMade } from './made.js';
+import { rememberMade, forgetMade, inAppFolder, inTrash } from './made.js';
+import { documentPathKey } from './document-paths.js';
 
 export const AUTOSAVE_MS = 1500;
 export const MAX_AUTOSAVE_MS = 30000;
 export const RETRY_MS = 8000;
+/** The longest pause between retries of an autosave that keeps failing: they double from RETRY_MS up to this. */
+export const MAX_RETRY_MS = 5 * 60_000;
 export const UNTITLED = 'Untitled document';
 export const SIGN_IN_TO_SAVE = 'Sign in to Puter to save this document';
+/** Save pressed without a connection: what happens to the changes, rather than the browser's "Failed to fetch". */
+export const OFFLINE_SAVE = 'You are offline. Your changes will save when you reconnect';
+export const OFFLINE_SAVE_MANUAL = 'You are offline. Save again when you reconnect';
 /** Markdown, HTML, and plain text are read and converted on the main thread; a novel is about a megabyte. */
 export const MAX_TEXT_IMPORT_BYTES = 20 * 1024 * 1024;
+const TEXT_TOO_LARGE = 'This file is too large to import as text. Files up to 20 MB can be imported';
+/**
+ * The largest .docx the engine opens (engine/package-part-paths.js MAX_PACKAGE_BYTES) and the Hanword converter's file
+ * limit (lib/hwp/binary.js LIMITS.file), kept here so neither module loads with this one; tests keep them equal.
+ */
+export const OPEN_LIMITS = { docx: 64 * 1024 * 1024, hanword: 32 * 1024 * 1024 };
 /** Version snapshots after saves; tests switch them off. */
 export const versioning = { enabled: true };
 /** A published page following renames and deletions; tests switch it off. */
@@ -61,8 +73,8 @@ export function needsUnloadWarning(doc) {
  * A file Puter's Save dialog wrote under a name without ".docx" ("Notes", "Plan v1.2") gets it, as a word
  * processor's Save adds it. When that name is taken the file keeps the name the user gave it.
  */
-async function withDocxExtension(item) {
-  const name = `${P.displayName(item.path)}.docx`;
+async function withDocxExtension(item, extension = '.docx') {
+  const name = `${P.displayName(item.path)}${extension}`;
   const target = `${item.path.slice(0, item.path.lastIndexOf('/') + 1)}${name}`;
   try {
     if (await P.fileExists(target)) return item;
@@ -74,6 +86,35 @@ async function withDocxExtension(item) {
   }
 }
 
+/** What a file this window wrote held: its size, and a digest of its bytes (the blob itself is let go once digested). */
+function fingerprint(blob) {
+  if (!blob || typeof blob.arrayBuffer !== 'function') return null;
+  const digest = Promise.resolve().then(() => blob.arrayBuffer()).then(b => crypto.subtle.digest('SHA-256', b)).then(d => [...new Uint8Array(d)].join(',')).catch(() => null);
+  return { size: blob.size, digest };
+}
+
+/** Whether the file at `path` (whose stat is `stat`) holds what `print` describes. */
+async function matches(path, stat, print) {
+  if (!print || (stat?.size != null && stat.size !== print.size)) return false;
+  try {
+    const [mine, file] = await Promise.all([print.digest, P.readFile(path).then(b => fingerprint(b).digest)]);
+    return !!mine && mine === file;
+  } catch { return false; }
+}
+
+/** Whether the file at `path` (whose stat is `stat`) holds exactly `blob`. */
+async function holds(path, stat, blob) {
+  if (!blob) return false;
+  if (stat?.size != null && stat.size !== blob.size) return false;
+  try {
+    const [file, mine] = await Promise.all([P.readFile(path).then(b => b.arrayBuffer()), blob.arrayBuffer()]);
+    if (file.byteLength !== mine.byteLength) return false;
+    const a = new Uint8Array(file), b = new Uint8Array(mine);
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  } catch { return false; }
+}
+
 export class Doc extends EventTarget {
   constructor({ name = UNTITLED, path = null, uid = null, blob = null, dirty = false, template = null, pendingImport = null, importInfo = null, modified = null } = {}) {
     super();
@@ -81,6 +122,10 @@ export class Doc extends EventTarget {
     this.path = path;
     /** The file's id on the drive, which names the version history of a file outside the app folder; null when unknown. */
     this.uid = uid;
+    /** The file's id on the drive whatever its history goes by: a file renamed or moved elsewhere is found by it. */
+    this._fileUid = uid;
+    /** What the file held when this window last read or wrote it (fingerprint): the same file renamed elsewhere holds it still. */
+    this._written = path && blob ? fingerprint(blob) : null;
     /** The file's time stamp as this window last saw it (from writing it, or given at opening); null when unknown. Another window's write changes it. */
     this._remoteModified = modified ?? null;
     /** Template id to lay out once the engine is ready (new documents only). */
@@ -88,6 +133,11 @@ export class Doc extends EventTarget {
     /** Imported text content ({ value, type }) to build once the engine is ready. */
     this.pendingImport = pendingImport;
     this.importInfo = importInfo;
+    /**
+     * The extension of a document open read-only, as its own bytes go by (.dotx, .docm, .dotm or .docx): with nothing
+     * to export, a copy is those bytes, and Word refuses a template or macro-enabled package named .docx.
+     */
+    this.originalExtension = null;
     /** The file's bytes as opened, for the engine to read; let go once the engine has them, since every later export comes from the engine. */
     this.blob = blob;
     /** Size of the last known bytes, for the details dialog. */
@@ -128,6 +178,11 @@ export class Doc extends EventTarget {
 
   get fileName() {
     return P.ensureDocx(this.name);
+  }
+
+  /** The extension a copy of the document takes: .docx, unless it is the opened file's own bytes (originalExtension). */
+  get copyExtension() {
+    return (!this.exporter && this.originalExtension) || '.docx';
   }
 
   /** Editable .docx target; other extensions are saved as a fresh .docx. */
@@ -205,6 +260,8 @@ export class Doc extends EventTarget {
     // After the editor has closed (a content error, a reopen) nothing from it may be saved over the file.
     if (this._deleted || this._closed) return;
     this.version += 1;
+    // Someone is at work: a failing save is tried again after the usual pauses, not the long ones it had earned.
+    this._retries = 0;
     if (this.writes === false) { this.savedVersion = this.version; return; }
     this._setStatus('unsaved');
     if (this.exporter && this.autosave) {
@@ -250,13 +307,19 @@ export class Doc extends EventTarget {
    * Save now. Resolves true when the file was written. `now` (with `auto`): the page is going to the
    * background, where the usual pause may never end, so edits made during a save in flight go right after it.
    */
-  async save({ auto = false, now = false } = {}) {
+  async save({ auto = false, now = false, fresh = false } = {}) {
+    // `fresh`: the connection or the session came back, so the pauses between retries start over.
+    if (fresh || !auto) this._retries = 0;
     clearTimeout(this._timer);
     this._timer = null;
     if (this._deleted || this.writes === false) return true;
     if (this._closed) return false;
     // With AutoSave off only Save writes: not the page going to the background, a reconnection, a sign-in or a retry.
-    if (auto && !this.autosave) return false;
+    if (auto && !this.autosave) {
+      // The connection came back: the edits wait for Save, and "Offline" would no longer be true.
+      if (this.status === 'offline' && globalThis.navigator?.onLine !== false) this._setStatus(this.dirty ? 'unsaved' : 'saved');
+      return false;
+    }
     while (this._saving) {
       try {
         await this._saving;
@@ -308,27 +371,48 @@ export class Doc extends EventTarget {
       const version = this.version;
       // Edits from here on are not in this save: the longest wait for them starts with the first of them.
       this._pendingSince = null;
-      let target = this.path;
+      let target = this.path, adopted = null;
       if (!this.path || !this.isDocxPath) {
-        // First save, or a non-docx source: pick a fresh name in the folder, the document's own (a rename before this save counts).
-        const base = this.name;
-        const fileName = await P.uniqueName(P.ensureDocx(base));
-        target = `${P.FOLDER}/${fileName}`;
+        // A first save whose file was created but whose answer was lost made the file: this save writes it, not a second one.
+        adopted = await this._lostCreate();
+        if (adopted) target = adopted;
+        else {
+          // First save, or a non-docx source: pick a fresh name in the folder, the document's own (a rename before this save counts).
+          const base = this.name;
+          const fileName = await P.uniqueName(P.ensureDocx(base));
+          target = `${P.FOLDER}/${fileName}`;
+        }
       }
       // The check for another window's hand on the file runs while the export does.
-      const [blob, conflict] = await Promise.all([this.exporter(), target === this.path ? this._conflictWith(target) : null]);
+      const current = target === this.path;
+      const [blob, conflict] = await Promise.all([this.exporter(), current ? this._conflictWith(target) : null]);
       if (conflict) throw conflict;
-      if (target !== this.path) {
+      // The file was renamed or moved elsewhere meanwhile, and the check followed it: the write goes where it is now.
+      if (current) target = this.path;
+      if (target !== this.path && !adopted) {
+        this._unconfirmedCreate = { path: target, blob, name: this.name };
         const created = await P.createFileWithMetadata(target, blob);
+        this._unconfirmedCreate = null;
         target = created.path;
+        this._fileUid = created.uid ?? null;
         this._remoteModified = created.modified;
         // A new file under the name of one that was shared and deleted is not that document: it must not rejoin its room.
         await forgetRoom(target);
       }
-      else this._remoteModified = (await P.writeFile(target, blob))?.modified ?? null;
+      else {
+        // Until the drive answers, this write may or may not have landed (an answer lost with the connection).
+        this._unconfirmed = { path: target, blob };
+        const written = await P.writeFile(target, blob);
+        this._remoteModified = written?.modified ?? null;
+        this._fileUid = written?.uid || written?.id || this._fileUid;
+        this._unconfirmed = null;
+      }
+      this._written = fingerprint(blob);
+      // This save made the file: a history under its name is another document's (clearStaleVersions).
+      const made = target !== this.path;
       // A failed export or write must not advertise a file that does not exist,
       // or make a clean document's next save short-circuit as already saved.
-      if (target !== this.path) {
+      if (made) {
         // A template or other non-docx source stays where it was: the new file is a copy of it.
         const copy = !!this.path;
         this.path = target;
@@ -339,25 +423,39 @@ export class Doc extends EventTarget {
       this.size = blob?.size ?? this.size;
       this.lastSaved = Date.now();
       this._lastSaveMs = this.lastSaved - started;
-      this._snapshot(blob);
-      // Edits that landed while the write was in flight keep the doc dirty.
-      this.savedVersion = version;
+      this._snapshot(blob, { fresh: made });
+      // Edits that landed while the write was in flight keep the doc dirty, unless saving passed to another tab
+      // of a shared document meanwhile (setSaving): its edits reach the file from there.
+      this.savedVersion = this.writes === false ? this.version : version;
       this._setStatus(this.dirty ? 'unsaved' : 'saved');
+      this._autoFailures = 0;
+      this._retries = 0;
       if (this.dirty && this.autosave) this._schedule(this.autosaveDelay);
       return true;
     } catch (e) {
       console.error(e);
-      // The editor closed this document meanwhile (an import whose layout failed): nothing is left to retry, and the pill must not say "Not saved".
+      // The editor closed this document meanwhile (an import whose layout failed), or another tab of a shared
+      // document took over writing the file: nothing is left to retry, and the pill must not say "Not saved".
       if (this._closed) return false;
+      if (this.writes === false) { this._setStatus('saved'); return true; }
       const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
       this._setStatus(offline ? 'offline' : 'error', e?.message || String(e));
-      if (!auto) throw e;
+      if (!auto) throw offline ? new Error(this.autosave ? OFFLINE_SAVE : OFFLINE_SAVE_MANUAL, { cause: e }) : e;
       // Nothing retries a file another window took over, and nobody pressed Save to hear of it: the view says so.
       if (e?.conflict) this.dispatchEvent(new CustomEvent('conflict', { detail: { message: e.message } }));
       // Try again later; a transient failure should not lose the edit. Offline,
       // nothing can succeed until the connection is back, and the app saves then.
       // A file another window took over is not retried on its own: the same answer would come back every time.
-      if (initialized && !offline && !e?.conflict) this._schedule(RETRY_MS);
+      if (initialized && !offline && !e?.conflict) {
+        // A failure that keeps coming back (storage full) is not tried every few seconds for as long as the document is
+        // open, each try exporting all of it: the pause doubles, up to a few minutes.
+        this._retries = (this._retries || 0) + 1;
+        this._schedule(Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** (this._retries - 1)));
+        // An autosave that keeps failing (storage full, the file's permission gone) must not go on failing unseen
+        // while the typing goes on: once its retry has failed too, the view says so, once until a save goes through.
+        this._autoFailures = (this._autoFailures || 0) + 1;
+        if (this._autoFailures === 2) this.dispatchEvent(new CustomEvent('savefailed', { detail: { message: e?.message || String(e) } }));
+      }
       return false;
     }
   }
@@ -374,16 +472,83 @@ export class Doc extends EventTarget {
     let stat;
     try { stat = await P.statFile(path); } catch { return null; }
     const conflict = (message) => Object.assign(new Error(message), { conflict: true });
+    if (stat === null && await this._followMove(path)) return null;
     if (stat === null) return conflict('This file was moved or deleted in another window. Use Save a copy to keep your changes');
-    if (stat.modified != null && String(stat.modified) !== String(this._remoteModified)) return conflict('This document was changed in another window. Use Save a copy to keep your changes, or reopen it to see theirs');
+    // The drive's time stamps count whole seconds: another window's write in the same second as this window's last
+    // one leaves the time stamp as it was, and was written over. Its size, which the stat already gives, tells most
+    // such writes apart from the file this window last read or wrote.
+    const changed = stat.modified != null && (String(stat.modified) !== String(this._remoteModified)
+      || stat.size != null && this._written?.size != null && stat.size !== this._written.size);
+    if (changed && await this._ownLostWrite(path, stat)) return null;
+    if (changed) return conflict('This document was changed in another window. Use Save a copy to keep your changes, or reopen it to see theirs');
     return null;
   }
 
+  /**
+   * Whether the file's new time stamp is this window's own write whose answer was lost (the connection dropped after
+   * the drive took it): the file holds exactly what that write sent. Its time stamp is then this window's to know.
+   */
+  async _ownLostWrite(path, stat) {
+    const sent = this._unconfirmed;
+    if (!sent || sent.path !== path || !await holds(path, stat, sent.blob)) return false;
+    this._remoteModified = stat.modified;
+    this._unconfirmed = null;
+    return true;
+  }
+
+  /**
+   * The file is no longer at `path`: renamed or moved elsewhere (in the Puter desktop, say), it is found by its id. When it
+   * still holds what this window last wrote, it is this document under another name: the document follows it (title,
+   * address, star, list entry, shared room, history and published page) and goes on saving there. A file changed
+   * meanwhile, in the trash or gone is not followed; the caller reports it as before.
+   */
+  async _followMove(path) {
+    const uid = this._fileUid, print = this._written;
+    if (!uid || !print || path !== this.path) return false;
+    let st;
+    try { st = await P.statByUid(uid); } catch { return false; }
+    const to = st?.path ? documentPathKey(st.path) : null;
+    if (!to || to === path || st.is_dir || st.isDir || inTrash(st.path) || !/\.docx$/i.test(to)) return false;
+    if (!await matches(st.path, st, print)) return false;
+    if (this.path !== path || this._deleted || this._closed) return false;
+    this._remoteModified = st.modified ?? null;
+    this.path = to;
+    this.name = Doc.nameFor(to);
+    // A file outside the app folder keeps its history by its id, and is listed from the record of files made elsewhere.
+    if (inAppFolder(to)) forgetMade(path);
+    else { this.uid = st.uid || st.id || uid; rememberMade({ path: to, uid: this.uid }); }
+    moveStar(path, to);
+    await moveRoom(path, to);
+    if (versioning.enabled) await renameVersions(path, to);
+    if (publishing.enabled) movePublication(path, to).catch((e) => console.warn('[documents] the published page could not follow the move', e));
+    this._emitPath();
+    return true;
+  }
+
+  /** The file a first save created whose answer was lost (it holds exactly what was sent), or null. */
+  async _lostCreate() {
+    const sent = this._unconfirmedCreate;
+    this._unconfirmedCreate = null;
+    // Renamed since, the document goes to a file of its new name.
+    if (!sent || sent.name !== this.name) return null;
+    let stat;
+    try { stat = await P.statFile(sent.path); } catch { return null; }
+    return stat && await holds(sent.path, stat, sent.blob) ? sent.path : null;
+  }
+
+  /**
+   * The document's version history has a new entry. A snapshot is written after the save that called for it has
+   * finished, so a history list shown meanwhile (the File view's, the Version History pane's) reads it again.
+   */
+  _versionsChanged() {
+    this.dispatchEvent(new CustomEvent('versions'));
+  }
+
   /** Leave a version snapshot when one is due. Never affects the save status. */
-  _snapshot(blob) {
+  _snapshot(blob, { fresh = false } = {}) {
     if (!versioning.enabled || !this.path || this._snapshotting) return;
-    this._snapshotting = snapshotIfDue(this.path, blob, this.lastVersionAt, { meta: this.versionMeta?.(), uid: this.uid })
-      .then((t) => { this.lastVersionAt = t; })
+    this._snapshotting = snapshotIfDue(this.path, blob, this.lastVersionAt, { meta: this.versionMeta?.(), uid: this.uid, fresh })
+      .then((t) => { const taken = t != null && t !== this.lastVersionAt; this.lastVersionAt = t; if (taken) this._versionsChanged(); })
       .catch((e) => { console.warn('[documents] version snapshot failed', e); })
       .finally(() => { this._snapshotting = null; });
   }
@@ -395,7 +560,7 @@ export class Doc extends EventTarget {
       if (!this.path) return null;
       if (this._snapshotting) await this._snapshotting;
       const v = await saveVersion(this.path, await this.toBlob(), { meta: { ...this.versionMeta?.(), ...meta }, uid: this.uid });
-      if (v) this.lastVersionAt = v.time;
+      if (v) { this.lastVersionAt = v.time; this._versionsChanged(); }
       return v;
     });
   }
@@ -409,7 +574,7 @@ export class Doc extends EventTarget {
     return this._withFileLock(async () => {
       if (!versioning.enabled || !this.path || this._deleted) return null;
       const v = await saveVersion(this.path, await P.readFile(this.path), { meta: { ...this.versionMeta?.(), ...meta }, uid: this.uid });
-      if (v) this.lastVersionAt = v.time;
+      if (v) { this.lastVersionAt = v.time; this._versionsChanged(); }
       return v;
     });
   }
@@ -418,7 +583,8 @@ export class Doc extends EventTarget {
   async restoreVersion(versionPath, { stillWanted = () => true } = {}) {
     return this._withFileLock(async () => {
       if (this._deleted || !this.path) throw new Error('This document is no longer open');
-      const path = this.path, version = this.version;
+      let path = this.path;
+      const version = this.version;
       const checkCurrent = () => {
         if (!stillWanted()) throw new Error('Restoration cancelled');
         if (this.version !== version) throw new Error('The document changed while preparing to restore. Your edits are kept; try restoring again.');
@@ -433,6 +599,8 @@ export class Doc extends EventTarget {
         // Another window's newer save must not be written over, as autosave and rename refuse to.
         const conflict = await this._conflictWith(path);
         if (conflict) throw conflict;
+        // Followed to where it was renamed or moved meanwhile.
+        path = this.path;
         if (this._snapshotting) await this._snapshotting;
         const current = await this.toBlob();
         checkCurrent();
@@ -445,6 +613,7 @@ export class Doc extends EventTarget {
         // This is our own write. Edits made while it is in flight must compare
         // against its new timestamp when autosave resumes.
         this._remoteModified = (await P.writeFile(path, restored))?.modified ?? null;
+        this._written = fingerprint(restored);
         // Edits made during the write stay dirty and autosave over the restored
         // bytes. Never reload over them or advertise them as already saved.
         if (this.version !== version) checkCurrent();
@@ -520,7 +689,10 @@ export class Doc extends EventTarget {
     const ext = this.isDocxPath ? '.docx' : dot > slash ? this.path.slice(dot) : '';
     const target = `${dir}${clean}${ext}`;
     try {
-      const [exists, conflict] = await Promise.all([P.fileExists(target), this._conflictWith(this.path)]);
+      const checked = this.path;
+      const [exists, conflict] = await Promise.all([P.fileExists(target), this._conflictWith(checked)]);
+      // Renamed or moved elsewhere meanwhile, and followed: the new name goes to the file where it is now.
+      if (!conflict && this.path !== checked) return this._rename(newName, stillWanted);
       if (exists) return 'A file with that name already exists';
       // A fresh rename timestamp must not bless content changed by another
       // window as the version currently open in this editor.
@@ -598,7 +770,8 @@ export class Doc extends EventTarget {
       if (!item || this._deleted) return null;
       // Puter's dialog keeps the name as typed. Without the extension ("Notes") the file would count as a source to
       // copy from, as a template does: nothing would autosave to it, and every Save would ask again.
-      if (!/\.docx$/i.test(item.path)) item = await withDocxExtension(item);
+      const extension = copy ? this.copyExtension : '.docx';
+      if (!item.path.toLowerCase().endsWith(extension)) item = await withDocxExtension(item, extension);
       // The dialog answers with a path from the home folder (~/Desktop/Report.docx) and no time stamp. The file
       // as the drive has it gives the spelling the home screen's listing uses, so its star, room and reading
       // position stay with it there, and the time stamp that arms the check for another window's writes.
@@ -611,6 +784,8 @@ export class Doc extends EventTarget {
         // A new file under the name of one that was shared and deleted is not that document: it must not rejoin its room.
         await forgetRoom(path);
         this._remoteModified = st?.modified ?? item.modified ?? null;
+        this._fileUid = st?.uid || st?.id || item.uid || null;
+        this._written = fingerprint(blob);
         this.path = path;
         this._placedAs = path;
         this.uid = st?.uid || st?.id || item.uid || null;
@@ -639,7 +814,7 @@ export class Doc extends EventTarget {
     if (this._closed || !stillWanted()) return 'Saving a copy cancelled';
     if (this._deleted) return 'This document has been deleted';
     try {
-      return await this._placeFile(`${P.documentStem(this.name) || UNTITLED} copy.docx`, { copy: true }) ? null : '';
+      return await this._placeFile(`${P.documentStem(this.name) || UNTITLED} copy${this.copyExtension}`, { copy: true }) ? null : '';
     } catch (e) {
       return e?.message || 'Could not save';
     }
@@ -656,7 +831,7 @@ export class Doc extends EventTarget {
     if (this._deleted) return 'This document has been deleted';
     const clean = P.documentStem(newName);
     if (!clean) return 'Enter a name';
-    const target = `${P.FOLDER}/${clean}.docx`;
+    const target = `${P.FOLDER}/${clean}${this.copyExtension}`;
     try {
       if (await P.fileExists(target)) return 'A file with that name already exists';
       if (this._snapshotting) await this._snapshotting;
@@ -672,8 +847,13 @@ export class Doc extends EventTarget {
         this._setStatus(this.dirty ? 'unsaved' : 'saved');
         return 'Saving a copy cancelled';
       }
-      this._remoteModified = (await P.writeFile(target, blob, { overwrite: false }))?.modified ?? null;
+      const written = await P.writeFile(target, blob, { overwrite: false });
+      this._remoteModified = written?.modified ?? null;
+      this._fileUid = written?.uid || written?.id || null;
+      this._written = fingerprint(blob);
       await forgetRoom(target);
+      // No file had the name: a history under it is another document's.
+      if (versioning.enabled) await clearStaleVersions(target);
       this.size = blob?.size ?? this.size;
       this.path = target;
       this.uid = null;
@@ -734,6 +914,10 @@ export class Doc extends EventTarget {
   /* ---------- Constructors ---------- */
 
   static async fromPath(path) {
+    // A file the drive has listed as too large to open is refused before it is downloaded (P.knownFileSize).
+    const size = P.knownFileSize(path), limit = HANWORD_IMPORTABLE.test(path) ? [OPEN_LIMITS.hanword, 'Hanword imports are limited to 32 MB per file.']
+      : importKind(path) ? [MAX_TEXT_IMPORT_BYTES, TEXT_TOO_LARGE] : [OPEN_LIMITS.docx, `This editor currently opens DOCX files up to ${OPEN_LIMITS.docx / 1024 / 1024} MB.`];
+    if (size > limit[0]) throw Object.assign(new Error(limit[1]), { tooLarge: true });
     // Arm conflict detection before the first edit, including a file deleted
     // after opening. Metadata and bytes load together; a storage that cannot
     // stat must still allow reading the document.
@@ -741,7 +925,9 @@ export class Doc extends EventTarget {
       /\.docx$/i.test(path) ? P.statFile(path).catch(() => null) : null,
       P.readFile(path), P.prepareDocumentPaths(),
     ]);
-    if (HANWORD_IMPORTABLE.test(path)) return Doc.fromImportFile(new File([blob], P.displayName(path)));
+    // A Hanword, Markdown, HTML or text file on the drive (opened with this app from the Puter desktop, say) is imported
+    // as one from the device is: a new document. Opened as a .docx, it failed with "invalid zip data".
+    if (HANWORD_IMPORTABLE.test(path) || importKind(path)) return Doc.fromImportFile(new File([blob], P.displayName(path), { type: blob.type || '' }));
     return new Doc({ name: Doc.nameFor(path), path, uid: stat?.uid || stat?.id || null, blob, modified: stat?.modified });
   }
 
@@ -754,7 +940,7 @@ export class Doc extends EventTarget {
     }
     const kind = importKind(file.name, file.type);
     if (kind) {
-      if (file.size > MAX_TEXT_IMPORT_BYTES) throw new Error('This file is too large to import as text. Files up to 20 MB can be imported');
+      if (file.size > MAX_TEXT_IMPORT_BYTES) throw new Error(TEXT_TOO_LARGE);
       return Doc.fromTextImport(P.stripExtension(file.name), toInsertPayload(decodeTextFile(await file.arrayBuffer(), kind), kind));
     }
     return Doc.fromBrowserFile(file);

@@ -7,8 +7,8 @@
 // most that size. A phone photo is routinely 3-12 MB and 4000 px or more.
 
 import {
-  type Attachment, MAX_PDF_PAGES, MAX_TEXT_CHARS, VISION_TYPES, attachmentKind, attachmentProblem, estimatePdfPages, imageBlock, imageType, pdfBlock,
-  textBlock,
+  type Attachment, MAX_PDF_PAGES, MAX_TEXT_CHARS, VISION_TYPES, attachmentKind, attachmentProblem, condenseDxf, estimatePdfPages, imageBlock, imageType,
+  isBinaryDxf, pdfBlock, textBlock,
 } from './attach';
 
 // The API's 5 MB is the base64 it is sent as, a third larger than the image.
@@ -136,15 +136,31 @@ async function imageMediaType(file: File): Promise<string> {
   return VISION_TYPES.has(declared) ? 'image/x-unknown' : declared;
 }
 
-/** Text in the encoding it was saved in: UTF-8, UTF-16 with a byte-order mark, or Windows-1252. */
+/** Text in the encoding it was saved in: UTF-8, UTF-16 (with or without a byte-order mark), or Windows-1252. */
 export function decodeText(b: Uint8Array): string {
   if (b.length >= 2 && b[0] === 0xff && b[1] === 0xfe) return new TextDecoder('utf-16le').decode(b);
   if (b.length >= 2 && b[0] === 0xfe && b[1] === 0xff) return new TextDecoder('utf-16be').decode(b);
+  // UTF-16 without a mark is valid UTF-8 with a NUL beside every Latin letter, which
+  // text never holds: decoded as UTF-8 the model would get twice the characters.
+  const odd = utf16Side(b);
+  if (odd) return new TextDecoder(odd).decode(b);
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(b);
   } catch {
     try { return new TextDecoder('windows-1252').decode(b); } catch { return new TextDecoder('utf-8').decode(b); }
   }
+}
+
+/** 'utf-16le' or 'utf-16be' when most of the first bytes' even or odd half is zero, as in UTF-16 Latin text. */
+function utf16Side(b: Uint8Array): 'utf-16le' | 'utf-16be' | null {
+  const n = Math.min(b.length, 2048) & ~1;
+  if (n < 4) return null;
+  let even = 0, odd = 0;
+  for (let i = 0; i < n; i += 2) { if (b[i] === 0) even++; if (b[i + 1] === 0) odd++; }
+  const half = n / 2;
+  if (odd > half * 0.6 && even < half * 0.1) return 'utf-16le';
+  if (even > half * 0.6 && odd < half * 0.1) return 'utf-16be';
+  return null;
 }
 
 async function inflate(data: Uint8Array, room: number): Promise<string> {
@@ -205,12 +221,24 @@ export async function readAttachment(file: File): Promise<Attachment> {
   }
   if (kind === 'pdf') {
     const bytes = await readBytes(file);
+    // The model refuses a file that is not a PDF (a web page saved as .pdf, a
+    // download that failed), and the refused file would fail the next messages it goes with too.
+    const head = new TextDecoder('latin1').decode(bytes.subarray(0, 1024));
+    if (!head.includes('%PDF-')) throw new AttachmentError(`${base.name} is not a PDF file. Attach the PDF itself, or an image of the drawing.`);
     const { text, streams } = await pdfText(bytes);
     const pages = estimatePdfPages(text, streams);
     if (pages > MAX_PDF_PAGES) throw new AttachmentError(`${base.name} has about ${pages} pages; the assistant reads at most ${MAX_PDF_PAGES}. Attach the pages you need as a shorter PDF.`);
     return { ...base, pages: Math.max(1, pages), blocks: [pdfBlock(bytesToBase64(bytes))] };
   }
-  const text = decodeText(await readBytes(file));
-  if (!text.trim()) throw new AttachmentError(`${base.name} is empty.`);
+  const bytes = await readBytes(file);
+  if (isBinaryDxf(bytes)) throw new AttachmentError(`${base.name} is a binary DXF, which the assistant cannot read. Save it as an ASCII DXF, or as a PDF, and attach that.`);
+  const raw = decodeText(bytes);
+  if (!raw.trim()) throw new AttachmentError(`${base.name} is empty.`);
+  // Binary data with a text file's name reads as noise: a hundred thousand characters of it.
+  const head = raw.slice(0, 8192);
+  if ((head.match(/[\u0000-\u0008\u000e-\u001a\u001c-\u001f]/g)?.length ?? 0) > head.length / 100) {
+    throw new AttachmentError(`${base.name} is not a text file the assistant can read. Attach an image, a PDF or a text file (DXF, CSV, SVG…).`);
+  }
+  const text = /\.dxf$/i.test(base.name) || /^\s*0\r?\n\s*SECTION\r?\n/.test(raw) ? condenseDxf(raw) ?? raw : raw;
   return { ...base, chars: Math.min(text.length, MAX_TEXT_CHARS), blocks: [textBlock(base.name, text)] };
 }

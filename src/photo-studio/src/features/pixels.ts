@@ -15,10 +15,11 @@ export function toRGBA8(samples: Uint8Array | Float32Array, width: number, heigh
   for (let i = 0; i < samples.length; i++) data[i] = Math.round(Math.max(0, Math.min(1, samples[i])) * 255);
   return { width, height, data };
 }
-/** Visible composite of the current document as 8-bit RGBA (sample merged). */
-export async function compositeRGBA(e: Editor, doc: PhotoDocument = e.doc): Promise<RGBA8> {
-  const samples = await e.renderer.documentPixels(doc, e.assets);
-  return toRGBA8(samples, doc.width, doc.height);
+/** Visible composite of the current document as 8-bit RGBA (sample merged),
+ * or of a rectangle of it inside the canvas. */
+export async function compositeRGBA(e: Editor, doc: PhotoDocument = e.doc, rect?: IRect): Promise<RGBA8> {
+  const samples = await e.renderer.documentPixels(doc, e.assets, rect);
+  return toRGBA8(samples, rect?.width ?? doc.width, rect?.height ?? doc.height);
 }
 /** Pixels of one layer rendered alone at document size. */
 export async function layerRGBA(e: Editor, l: Layer, doc: PhotoDocument = e.doc): Promise<RGBA8> {
@@ -83,6 +84,47 @@ export type PixelTarget =
   | { kind: 'mask'; layer: Layer; grid: TileGrid }
   | { kind: 'quick-mask'; grid: TileGrid };
 
+/** The tiles of a dialog's canvas previews (grids made from `base`, such as
+ * `resultGrid` results): a preview replaced by the next one, and the last one
+ * when the dialog closes, are freed once no render still reads them, instead
+ * of staying in memory until a later edit's cleanup. */
+/** Free tiles a live preview showed once no render still reads them (a
+ * preview frame can be queued behind a slow render of a large document). */
+export function retireTiles(e: Editor, ids: string[]) {
+  if (!ids.length) return;
+  const store = e.assets.tiles;
+  const done = () => {
+    for (const id of ids) store.delete(id);
+  };
+  const r = e.renderer;
+  if (r) void r.settle().then(() => requestAnimationFrame(() => void r.settle().then(done)));
+  else done();
+}
+export function previewTiles(e: Editor, base?: TileGrid) {
+  const kept = new Set(base ? Object.values(base.tiles) : []);
+  let shown: string[] = [];
+  const retire = (ids: string[]) => retireTiles(e, ids);
+  return {
+    /** Note the grids of the preview now shown; returns the first. */
+    show(...grids: TileGrid[]) {
+      const old = shown;
+      shown = grids.flatMap((g) => Object.values(g.tiles)).filter((id) => !kept.has(id));
+      retire(old);
+      return grids[0];
+    },
+    /** Free a result that is not the preview shown (one never shown). */
+    discard(grid: TileGrid) {
+      const now = new Set(shown);
+      retire(Object.values(grid.tiles).filter((id) => !kept.has(id) && !now.has(id)));
+    },
+    /** Free the last preview, except tiles of `applied` (a result OK commits). */
+    release(applied?: TileGrid) {
+      const keep = new Set(applied ? Object.values(applied.tiles) : []);
+      retire(shown.filter((id) => !keep.has(id)));
+      shown = [];
+    },
+  };
+}
 /** The editable raster for painting tools, rasterizing or creating as needed.
  * Painting an empty document adds a layer, a
  * selected mask receives mask paint, and embedded objects are rasterized. */
@@ -118,6 +160,10 @@ export async function pixelTarget(e: Editor, opts: { allowMask?: boolean; create
   if (l && l.kind === 'adjustment' && opts.allowMask !== false) {
     // Painting on an adjustment layer edits its mask (an imported mask is
     // converted first rather than replaced).
+    if (layerLock(e.doc.layers, l.id, 'all')) {
+      e.message('Unlock this layer to edit its mask.');
+      return;
+    }
     if (!l.maskGrid) {
       const grid = (await legacyMaskToGrid(e, l)) ?? allMask(255);
       e.command('Add layer mask', (d) => {
@@ -151,6 +197,10 @@ export async function pixelTarget(e: Editor, opts: { allowMask?: boolean; create
     e.message('The target layer is hidden. Show it to paint on it.');
     return;
   }
+  if (inHiddenGroup(e.doc.layers, l.id)) {
+    e.message('The target layer is in a hidden group. Show the group to paint on it.');
+    return;
+  }
   if (l.kind !== 'pixel') {
     if (layerLock(e.doc.layers, l.id, 'all')) {
       e.message('Unlock this layer to rasterize it.');
@@ -173,6 +223,14 @@ export async function pixelTarget(e: Editor, opts: { allowMask?: boolean; create
   if (l.liveFilters) e.message('Editing pixels rasterizes this layer’s Live Filters (undo restores them).');
   return { kind: 'pixels', layer: l, grid: l.pixels! };
 }
+/** True when a group containing the layer is hidden. */
+function inHiddenGroup(layers: Layer[], id: string, hidden = false): boolean | undefined {
+  for (const l of layers) {
+    if (l.id === id) return hidden;
+    const found = inHiddenGroup(l.children, id, hidden || !l.visible);
+    if (found !== undefined) return found;
+  }
+}
 export function nextLayerName(doc: PhotoDocument) {
   let n = 1;
   const names = new Set(allLayers(doc.layers).map((l) => l.name));
@@ -182,8 +240,11 @@ export function nextLayerName(doc: PhotoDocument) {
 /** Store a new grid for a pixel target as one history step. */
 export function commitTarget(e: Editor, target: PixelTarget, grid: TileGrid, label: string) {
   if (target.kind === 'quick-mask') {
-    e.settings.quickMask = grid;
-    e.update();
+    // A history step of its own, so the stroke undoes.
+    delete e.settings.quickMaskPreview;
+    e.command(label, (d) => {
+      d.quickMask = grid;
+    });
     return;
   }
   const id = target.layer.id;
@@ -221,7 +282,8 @@ export async function applyToLayer(e: Editor, label: string, op: (src: RGBA8, re
   const target = await pixelTarget(e, { create: false });
   if (!target) return;
   const doc = e.doc;
-  const sel = selectionGrid(doc, e.assets.tiles);
+  // In Quick Mask mode the mask is the selection being edited.
+  const sel = target.kind === 'quick-mask' ? null : selectionGrid(doc, e.assets.tiles);
   if (target.kind !== 'pixels') {
     // Masks are filtered as grayscale images.
     const rect = canvasRect(doc);

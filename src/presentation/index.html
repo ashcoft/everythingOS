@@ -12,6 +12,7 @@
     />
     <meta name="theme-color" content="#c44730" />
     <title>Presentation</title>
+    <link rel="canonical" href="https://presentation.puter.com/" />
     <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48" />
     <link rel="icon" href="/favicon-16x16.png" type="image/png" sizes="16x16" />
     <link rel="icon" href="/favicon-32x32.png" type="image/png" sizes="32x32" />
@@ -28,7 +29,27 @@
         document.documentElement.dataset.theme = "system";
       }
     </script>
-    <script src="https://js.puter.com/v2/" defer></script>
+    <!-- Puter's SDK loads beside the app rather than ahead of it: the app
+         waits for it a while before its first screen (sdkReady in
+         src/cloud.js), so a request that never answers cannot leave the page
+         blank. -->
+    <script>
+      window.__puterSettled = new Promise(function (resolve) {
+        window.__settlePuter = resolve;
+      });
+    </script>
+    <script
+      src="https://js.puter.com/v2/"
+      async
+      onload="__settlePuter(true)"
+      onerror="__settlePuter(false)"
+    ></script>
+    <!-- Privacy-friendly analytics by Plausible -->
+    <script async src="https://plausible.io/js/pa-T9YpnHpHKVuD4Z_s5Av4d.js"></script>
+    <script>
+      window.plausible=window.plausible||function(){(plausible.q=plausible.q||[]).push(arguments)},plausible.init=plausible.init||function(i){plausible.o=i||{}};
+      plausible.init()
+    </script>
     <script type="module" src="/src/main.js"></script>
   </head>
   <body>

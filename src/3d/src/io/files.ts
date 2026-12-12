@@ -6,13 +6,16 @@ import { encodeDocument, decodeDocument, isNativeFile, saveRecovery, download, p
 import { importLegacyScene } from './legacy';
 import type { MenuItem } from '../ui/menu';
 import { openMenu } from '../ui/menu';
+import { canOpenFromPuter, opensFromPuter, pickFromPuter, saveToPuter, savesToPuter } from './puterfiles';
+import { writeBlend } from './blend/write/writer';
 
 export interface FormatHandler {
   id: string;
   label: string;
   /** file extensions, e.g. ['.glb', '.gltf'] */
   extensions: string[];
-  import?: (file: File) => Promise<void>;
+  /** `companions`: other files given along with it (e.g. dropped together) it may need */
+  import?: (file: File, companions?: File[]) => Promise<void>;
   /** Optional: replace the whole document (File ▸ Open). Without it Open falls back to `import`. */
   open?: (file: File) => Promise<void>;
   export?: (opts: { selectedOnly: boolean }) => Promise<{ bytes: Uint8Array | string; mime: string; ext: string }>;
@@ -53,6 +56,11 @@ export const fileEvents = {
   beforeSave: [] as (() => void)[],
   /** called right before the document is replaced (keeps unsaved work recoverable) */
   beforeReplace: ((_reason: string) => {}) as (reason: string) => void,
+  /**
+   * The open file was written by another program (a .blend file saved in Blender): Save puts the
+   * project in a new file instead of replacing that one, which may hold data this app cannot keep.
+   */
+  keepOriginal: false,
 };
 
 let autosaveTimer = 0;
@@ -83,14 +91,23 @@ function status(s: string) {
   statusFn(s);
 }
 
-export async function openFile(file: File, mode: 'open' | 'import' = 'open') {
+/** Whether some format (or the project / legacy readers) opens this file by its name. */
+export function isReadableFile(name: string) {
+  const n = name.toLowerCase();
+  return n.endsWith('.p3d') || /\.blend\d*$/.test(n) || n.endsWith('.json') || formats.some((f) => f.import && f.extensions.some((x) => n.endsWith(x)));
+}
+
+export async function openFile(file: File, mode: 'open' | 'import' = 'open', companions: File[] = []) {
   const bytes = new Uint8Array(await file.arrayBuffer());
-  if (mode === 'open') fileEvents.saveTarget = null;
   const name = file.name.toLowerCase();
   try {
     if (isNativeFile(bytes)) {
+      // a .p3d project, or a .blend file saved here (it carries the project whole)
       const { doc, extra } = decodeDocument(bytes);
-      if (mode === 'open') fileEvents.beforeReplace('Before Opening a File');
+      fileEvents.beforeReplace('Before Opening a File');
+      // the save target belongs to the replaced file (a file that fails to open keeps it)
+      fileEvents.saveTarget = null;
+      fileEvents.keepOriginal = false;
       app.setDocument(doc);
       app.filename = file.name;
       // Preferences ▸ Save & Load ▸ Load UI
@@ -100,8 +117,10 @@ export async function openFile(file: File, mode: 'open' | 'import' = 'open') {
     } else if (name.endsWith('.json') || name.endsWith('.3d.json')) {
       const doc = importLegacyScene(new TextDecoder().decode(bytes));
       fileEvents.beforeReplace('Before Opening a File');
+      fileEvents.saveTarget = null;
+      fileEvents.keepOriginal = false;
       app.setDocument(doc);
-      app.filename = file.name.replace(/\.3d\.json$|\.json$/i, '.p3d');
+      app.filename = file.name.replace(/\.3d\.json$|\.json$/i, '.blend');
       app.report('INFO', `Imported legacy scene "${file.name}"`);
     } else {
       const handler = formats.find((f) => f.import && f.extensions.some((x) => name.endsWith(x)));
@@ -109,14 +128,19 @@ export async function openFile(file: File, mode: 'open' | 'import' = 'open') {
       if (mode === 'open' && handler.open) {
         fileEvents.beforeReplace('Before Opening a File');
         await handler.open(file);
+        fileEvents.saveTarget = null;
+        // a .blend file from another program is not replaced by Save (see keepOriginal)
+        fileEvents.keepOriginal = handler.id === 'blend';
         app.dirty = false;
         return;
       }
-      await handler.import!(file);
+      await handler.import!(file, companions);
       if (handler.handlesUndo) return;
+      // an import adds to the current file: it stays modified
       app.pushUndo(`Import ${handler.label}`);
       app.changed('doc');
       app.report('INFO', `Imported "${file.name}"`);
+      return;
     }
     app.dirty = false;
   } catch (e) {
@@ -125,28 +149,74 @@ export async function openFile(file: File, mode: 'open' | 'import' = 'open') {
   }
 }
 
-/** Save the project (download). A copy leaves the current file name and modified state alone. */
-export function saveFile(name = app.filename, copy = false) {
+/** A name without its file type extension (".blend", ".json", "model.glb"…); other dots ("v1.2") stay. */
+function stripFileExtension(name: string): string {
+  const lower = name.toLowerCase();
+  const known = ['.blend', '.p3d', '.3d.json', '.json', ...formats.flatMap((f) => f.extensions)];
+  const ext = known.find((x) => lower.endsWith(x.toLowerCase()) && lower.length > x.length) ?? (/\.blend\d+$/.exec(lower)?.[0] ?? '');
+  return ext ? name.slice(0, name.length - ext.length) : name;
+}
+
+/** Saved projects are .blend files: "scene.p3d" or "scene" → "scene.blend". */
+export function projectFileName(name: string): string {
+  return /\.blend$/i.test(name) ? name : `${stripFileExtension(name)}.blend`;
+}
+
+let reportedSaveNotes = '';
+/**
+ * The bytes Save writes: a .blend file other programs open, carrying this app's project whole (so
+ * reopening it here loses nothing). What a .blend file holds differently is said once per change.
+ */
+export function encodeProjectFile(): Uint8Array {
+  const project = encodeDocument(app.doc, { ui: projectUiState.save() });
+  const { bytes, warnings } = writeBlend(app.doc, { embed: project });
+  const key = warnings.join('\n');
+  if (key && key !== reportedSaveNotes) {
+    for (const w of warnings) app.report('INFO', `.blend file: ${w}`);
+    app.report('WARNING', `${warnings.length} thing${warnings.length > 1 ? 's are' : ' is'} stored differently in the .blend file for other programs (this app keeps everything, see Info log)`);
+  }
+  reportedSaveNotes = key;
+  return bytes;
+}
+
+/**
+ * Save the project as a .blend file (download, or Puter's Save dialog inside the Puter desktop). A
+ * copy leaves the current file name and modified state alone. `ask` (Save As) never updates the file
+ * in place, and neither does Save of a .blend file another program wrote (see keepOriginal).
+ */
+export function saveFile(name = app.filename, copy = false, ask = false) {
   for (const f of fileEvents.beforeSave) f();
-  const bytes = encodeDocument(app.doc, { ui: projectUiState.save() });
-  if (!name.toLowerCase().endsWith('.p3d')) name = `${name.replace(/\.[^.]+$/, '')}.p3d`;
+  let bytes: Uint8Array;
+  try {
+    bytes = encodeProjectFile();
+  } catch (e) {
+    app.report('ERROR', `Cannot save "${name}": ${e instanceof Error ? e.message : String(e)}`);
+    return;
+  }
+  name = projectFileName(name);
   const target = fileEvents.saveTarget;
-  if (target && !copy && target.name === name) {
+  if (target && !copy && !ask && !fileEvents.keepOriginal && target.name === name) {
     // the file came from a writable folder: update it in place
+    // saved as of now: edits made while the file is being written mark it modified again
+    app.dirty = false;
     target.write(bytes).then(
       () => {
-        app.dirty = false;
         for (const f of fileEvents.saved) f(name, bytes);
         app.report('INFO', `Saved "${name}"`);
       },
-      (e) => app.report('ERROR', `Cannot save "${name}": ${e instanceof Error ? e.message : String(e)}`),
+      (e) => {
+        app.dirty = true;
+        app.report('ERROR', `Cannot save "${name}": ${e instanceof Error ? e.message : String(e)}`);
+      },
     );
     return;
   }
+  if (saveToPuter(bytes, name, copy)) return;
   download(bytes, name);
   if (!copy) {
     app.filename = name;
     app.dirty = false;
+    fileEvents.keepOriginal = false;
   }
   for (const f of fileEvents.saved) f(name, bytes);
   app.report('INFO', copy ? `Saved a copy as "${name}"` : `Saved "${name}"`);
@@ -162,15 +232,17 @@ registerOperators([
     exec: (_ctx, p) => {
       fileEvents.beforeReplace('Before New File');
       if (!p.use_factory_startup && fileEvents.loadStartup()) {
-        app.filename = 'untitled.p3d';
+        app.filename = 'untitled.blend';
         fileEvents.saveTarget = null;
+        fileEvents.keepOriginal = false;
         app.dirty = false;
         void clearRecovery();
         return;
       }
       app.setDocument(startupDocument());
-      app.filename = 'untitled.p3d';
+      app.filename = 'untitled.blend';
       fileEvents.saveTarget = null;
+      fileEvents.keepOriginal = false;
       app.dirty = false;
       void clearRecovery();
     },
@@ -178,31 +250,39 @@ registerOperators([
   {
     idname: 'wm.open_mainfile',
     label: 'Open…',
-    description: 'Open a project file (.p3d), a legacy scene (.3d.json) or a supported 3D model',
+    description: 'Open a .blend file, a project file (.p3d), a legacy scene (.3d.json) or a supported 3D model',
     undo: false,
-    props: [{ id: 'filepath', label: 'File Path', type: 'string', default: '', hidden: true }],
+    props: [
+      { id: 'filepath', label: 'File Path', type: 'string', default: '', hidden: true },
+      // '' : Puter's Open dialog inside the Puter desktop, else this device
+      { id: 'source', label: 'Source', type: 'string', default: '', hidden: true },
+    ],
     invoke: (_ctx, p) => {
       if (p.filepath) {
         void fileEvents.openRecent?.(String(p.filepath));
         return 'CANCELLED';
       }
-      void pickFile(['.p3d', '.json', ...formats.flatMap((f) => (f.import ? f.extensions : []))].join(',')).then((f) => f && openFile(f));
+      if (p.source === 'PUTER' ? canOpenFromPuter() : !p.source && opensFromPuter()) {
+        void pickFromPuter('open');
+        return 'CANCELLED';
+      }
+      void pickFile([...new Set(['.blend', '.p3d', '.json', ...formats.flatMap((f) => (f.import ? f.extensions : []))])].join(',')).then((f) => f && openFile(f));
       return 'CANCELLED';
     },
   },
   {
     idname: 'wm.save_mainfile',
     label: 'Save',
-    description: 'Save the current project (downloads a .p3d file)',
+    description: 'Save the current project as a .blend file (back where it came from, or as a new file)',
     props: [{ id: 'incremental', label: 'Incremental', type: 'bool', default: false }],
     undo: false,
     exec: (_ctx, p) => {
       if (!p.incremental) return void saveFile();
-      // name.p3d → name.001.p3d → name.002.p3d …
-      const base = app.filename.replace(/\.p3d$/i, '');
+      // name.blend → name.001.blend → name.002.blend …
+      const base = stripFileExtension(app.filename);
       const m = /^(.*)\.(\d{3})$/.exec(base);
       const next = m ? `${m[1]}.${String(Number(m[2]) + 1).padStart(3, '0')}` : `${base}.001`;
-      saveFile(`${next}.p3d`);
+      saveFile(`${next}.blend`);
     },
   },
   {
@@ -216,7 +296,12 @@ registerOperators([
     ],
     invoke: (_ctx, p) => {
       const copy = !!p.copy;
-      const suggest = copy ? app.filename.replace(/(\.p3d)?$/i, '_copy.p3d') : app.filename;
+      const suggest = copy ? `${stripFileExtension(app.filename)}_copy.blend` : projectFileName(app.filename);
+      // inside the Puter desktop Puter's Save dialog asks for the name and the folder
+      if (savesToPuter()) {
+        saveFile(suggest, copy, true);
+        return 'CANCELLED';
+      }
       import('../ui/menu').then(({ promptText }) => promptText(copy ? 'Save Copy' : 'Save As', suggest, (n) => n && saveFile(n, copy)));
       return 'CANCELLED';
     },
@@ -229,7 +314,12 @@ registerOperators([
     idname: 'wm.import',
     label: 'Import',
     description: 'Import a file with the format that reads it (or the given format)',
-    props: [{ id: 'format', label: 'Format', type: 'string', default: '' }, { id: 'filepath', label: 'File Path', type: 'string', default: '', hidden: true }],
+    props: [
+      { id: 'format', label: 'Format', type: 'string', default: '' },
+      { id: 'filepath', label: 'File Path', type: 'string', default: '', hidden: true },
+      // '' : Puter's Open dialog inside the Puter desktop, else this device
+      { id: 'source', label: 'Source', type: 'string', default: '', hidden: true },
+    ],
     undo: false,
     exec: (_ctx, p) => {
       // with a path: the format's own import operator reads it from the session files
@@ -247,6 +337,10 @@ registerOperators([
       if (p.filepath) return operators.get('wm.import')!.exec!(_ctx, p);
       if (f?.importOp) return app.run(f.importOp, {}, { invoke: true });
       const accept = f ? f.extensions.join(',') : formats.flatMap((x) => (x.import ? x.extensions : [])).join(',');
+      if (p.source === 'PUTER' ? canOpenFromPuter() : !p.source && opensFromPuter()) {
+        void pickFromPuter('import', accept.split(','));
+        return 'CANCELLED';
+      }
       void pickFile(accept).then((file) => file && openFile(file, 'import'));
       return 'CANCELLED';
     },
@@ -286,7 +380,13 @@ const ordered = () => {
 };
 
 export function importMenu(): MenuItem[] {
-  return ordered().filter((f) => f.import || f.importOp).map((f) => (f.importOp ? { label: f.label, description: f.description, op: f.importOp } : { label: f.label, description: f.description, op: 'wm.import', props: { format: f.id } }));
+  // the other place files come from: this device inside the Puter desktop, else Puter (when it is there)
+  const other: MenuItem[] = opensFromPuter()
+    ? [{ label: 'From This Device…', icon: 'file_folder', description: 'Import a file from this device with the format that reads it', op: 'wm.import', props: { source: 'DEVICE' } }, { separator: true }]
+    : canOpenFromPuter()
+      ? [{ label: 'From Puter…', icon: 'file_folder', description: 'Import a file from your Puter drive with the format that reads it', op: 'wm.import', props: { source: 'PUTER' } }, { separator: true }]
+      : [];
+  return [...other, ...ordered().filter((f) => f.import || f.importOp).map((f) => (f.importOp ? { label: f.label, description: f.description, op: f.importOp } : { label: f.label, description: f.description, op: 'wm.import', props: { format: f.id } }))];
 }
 
 export function exportMenu(): MenuItem[] {

@@ -40,6 +40,15 @@ describe('proxy rules', () => {
     expect(canProxy(normalizeAsset({ id: 'm', kind: 'audio', hash: 'x' }))).toBe(false);
   });
 
+  it('always wants a proxy for transport streams, which the preview can\'t play directly', () => {
+    const mts = vid('t', { ext: 'mts', width: 1920, height: 1080, size: 5e6 });
+    expect(heavyReason(mts)).toBe('format');
+    expect(wantsProxy(mts, 'auto')).toBe(true);
+    expect(wantsProxy(vid('t', { ext: 'm2ts', width: 320, height: 240, size: 1e5 }), 'on')).toBe(true);
+    expect(wantsProxy(mts, 'off')).toBe(false);
+    expect(heavyReason(vid('a', { ext: '3gp', width: 1920, height: 1080, size: 5e6 }))).toBeNull();
+  });
+
   it('calls 4K, very high bitrate and high frame rate media heavy', () => {
     expect(bitrateOf(vid('a', { size: 10e6, duration: s(8) }))).toBe(10e6);
     expect(heavyReason(vid('a'))).toBe('4k');
@@ -397,6 +406,68 @@ describe('proxy manager', () => {
     expect(await proxies.usage()).toMatchObject({ files: 1 });
   });
 
+  it('does not encode again a proxy asked for while the ones on the device are still being listed', async () => {
+    const a = vid('a');
+    const b = vid('b');
+    const current = `proxies/${proxyFileName(a.hash, 'mp4')}`;
+    const { proxies, generate } = managerSetup({ seed: { [current]: new Blob(['p']) } });
+    const listed = proxies.init();
+    // The editor syncs on its first store change, and the user asks for one by hand, before the listing is back.
+    proxies.sync(projectWith(a, b));
+    proxies.create(a);
+    await listed;
+    await flush();
+    expect(proxies.isReady(a)).toBe(true);
+    // The one that is not on the device is made once the listing is in.
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(generate.jobs[0].base.startsWith(b.hash)).toBe(true);
+    expect(proxies.status(b).state).toBe('generating');
+  });
+
+  it('removes the file of a proxy deleted just as its encoding finished', async () => {
+    const { proxies, generate, cache } = managerSetup();
+    await proxies.init();
+    const a = vid('a');
+    proxies.sync(projectWith(a));
+    await flush();
+    const [job] = generate.jobs;
+    // The encoder has put its file in place and is about to answer when the proxy is deleted.
+    const name = `${job.base}.mp4`;
+    cache.files.set(`proxies/${name}`, new Blob(['p']));
+    job.done();
+    const removed = proxies.remove(a);
+    await removed;
+    await flush();
+    expect(proxies.status(a).state).toBe('none');
+    expect([...cache.files.keys()].filter((k) => k.startsWith('proxies/'))).toEqual([]);
+  });
+
+  it.each(['remove', 'removeAll', 'dispose'])('discards a proxy canceled during its cache write by %s', async (action) => {
+    const { proxies, generate, cache } = managerSetup();
+    await proxies.init();
+    let finishWrite;
+    const write = cache.writeBlob.bind(cache);
+    cache.writeBlob = (path, blob) => new Promise(resolve => {
+      finishWrite = async () => { await write(path, blob); resolve(); };
+    });
+    const a = vid('a');
+    proxies.sync(projectWith(a));
+    await flush();
+    generate.jobs[0].done();
+    await flush();
+    expect(finishWrite).toBeTypeOf('function');
+    await proxies[action](a);
+    await finishWrite();
+    await flush();
+    expect(proxies.status(a).state).toBe('none');
+    expect([...cache.files.keys()].filter(k => k.startsWith('proxies/'))).toEqual([]);
+    const reopened = new ProxyManager({ cache, generate });
+    await reopened.init();
+    expect(reopened.isReady(a)).toBe(false);
+    reopened.dispose();
+    proxies.dispose();
+  });
+
   it('keys proxies by content: a replaced file gets its own proxy', async () => {
     const { proxies, generate } = managerSetup();
     await proxies.init();
@@ -432,6 +503,16 @@ describe('proxy manager', () => {
     await flush();
     expect(generate).toHaveBeenCalledTimes(2);
     expect(await proxies.usage()).toEqual({ files: 0, bytes: 0 });
+  });
+
+  it('says so when a proxy file could not be deleted, and still lists it', async () => {
+    const a = vid('a');
+    const current = `proxies/${proxyFileName(a.hash, 'mp4')}`;
+    const { proxies, cache } = managerSetup({ seed: { [current]: new Blob(['p']) } });
+    await proxies.init();
+    cache.remove = async () => { throw new Error('locked'); };
+    await expect(proxies.removeAll()).rejects.toThrow(/could not be deleted/);
+    expect(proxies.isReady(a)).toBe(true);
   });
 
   it('makes a proxy in auto for media the preview found slow', async () => {

@@ -126,7 +126,7 @@ export function curvesEditor(body: HTMLElement, host: AdjustHost<'curves'>) {
       const s = await host.source();
       if (!s) return;
       const { autoLevels } = await import('../../imaging/adjust');
-      const lv = autoLevels(s.image, 'tone');
+      const lv = autoLevels(s.image, 'tone', { selection: s.selection });
       Object.assign(p, defaultParams('curves'));
       for (const k of ['r', 'g', 'b'] as const) p[k].points = [[lv[k].inBlack, 0], [lv[k].inWhite, 255]];
       host.change(true);
@@ -303,9 +303,11 @@ export function curvesEditor(body: HTMLElement, host: AdjustHost<'curves'>) {
   });
   const edit = () => {
     if (selected < 0) return;
-    const x = Number(inBox.value),
-      y = Number(outBox.value);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const num = (box: HTMLInputElement) => (box.value.trim() === '' ? NaN : Number(box.value));
+    const x = num(inBox),
+      y = num(outBox);
+    // Blank or invalid entries show the point's values again.
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return draw();
     movePoint(selected, x, y);
     draw();
     host.change(true);
@@ -334,7 +336,7 @@ export function curvesEditor(body: HTMLElement, host: AdjustHost<'curves'>) {
       const startY = ev.clientY;
       const [dx, dy] = host.e.docPoint(ev.clientX, ev.clientY);
       const s = await host.source();
-      const color = s && sampleAt(s.image, dx, dy);
+      const color = s && sampleAt(s.image, dx - (s.x ?? 0), dy - (s.y ?? 0));
       if (!color) return;
       const c = chan();
       if (c.mode === 'pencil') setMode('points');
