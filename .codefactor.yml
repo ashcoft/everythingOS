@@ -1,10 +1,10 @@
 # CodeFactor configuration
-# Keep build output and third-party bundles out of analysis so the
-# grade reflects first-party source.
+# Per-app build output lives under src/<app>/, so globs must not be root-anchored.
 exclude_paths:
-  - "node_modules/**"
-  - "dist/**"
-  - "build/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "**/build/**"
+  - "src/whiteboard/tmp/**"
   - "assets/**"
   - "docs/**"
 
