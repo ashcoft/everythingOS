@@ -1,0 +1,14 @@
+# CodeFactor configuration
+# Per-app build output lives under src/<app>/, so globs must not be root-anchored.
+exclude_paths:
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "**/build/**"
+  - "src/whiteboard/tmp/**"
+  - "assets/**"
+  - "docs/**"
+
+exclude_patterns:
+  - "**/*.min.js"
+  - "**/*.min.css"
+  - "**/*.map"
