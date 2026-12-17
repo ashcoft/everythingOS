@@ -18,7 +18,7 @@
   "devDependencies": {
     "fake-indexeddb": "^6.0.0",
     "vite": "^8.3.7",
-    "vitest": "^3.2.0"
+    "vitest": "^4.1.11"
   },
   "overrides": {
     "vitest": {
@@ -26,6 +26,7 @@
     },
     "vite-node": {
       "vite": "7.3.8"
-    }
+    },
+    "tinypool@<2.1.2": "2.1.2"
   }
 }

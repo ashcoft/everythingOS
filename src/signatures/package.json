@@ -30,6 +30,7 @@
     "vitest": "^4.1.11"
   },
   "overrides": {
-    "semver": "7.8.6"
+    "semver": "7.8.6",
+    "source-map-js@<1.2.2": "1.2.2"
   }
 }

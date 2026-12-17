@@ -1,7 +1,7 @@
 {
   "name": "project-management",
   "version": "1.0.0",
-  "description": "Lightweight project management — kanban boards, timelines, milestones, comments, and attachments on Puter",
+  "description": "Lightweight project management \u2014 kanban boards, timelines, milestones, comments, and attachments on Puter",
   "type": "module",
   "private": true,
   "license": "MIT",
@@ -20,9 +20,10 @@
   "homepage": "https://github.com/HeyPuter/project-management#readme",
   "devDependencies": {
     "vite": "^8.2.6",
-    "vitest": "^4.0.18"
+    "vitest": "^4.1.11"
   },
   "dependencies": {
     "lucide": "^1.28.0"
-  }
+  },
+  "overrides": {}
 }
