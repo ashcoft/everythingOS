@@ -1,7 +1,7 @@
 {
   "name": "contract-manager",
   "version": "1.0.0",
-  "description": "Contract Manager — store agreements, track renewal dates, extract obligations, and connect documents to contacts. Built on Puter.",
+  "description": "Contract Manager \u2014 store agreements, track renewal dates, extract obligations, and connect documents to contacts. Built on Puter.",
   "type": "module",
   "private": true,
   "scripts": {
@@ -21,6 +21,7 @@
   },
   "devDependencies": {
     "vite": "^8.2.6",
-    "vitest": "^4.0.0"
-  }
+    "vitest": "^4.1.11"
+  },
+  "overrides": {}
 }

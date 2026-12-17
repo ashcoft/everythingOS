@@ -24,6 +24,10 @@
   },
   "devDependencies": {
     "vite": "^7.3.8",
-    "vitest": "^3.2.0"
+    "vitest": "^4.1.11"
+  },
+  "overrides": {
+    "source-map-js@<1.2.2": "1.2.2",
+    "tinypool@<2.1.2": "2.1.2"
   }
 }

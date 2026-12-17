@@ -1,7 +1,7 @@
 {
   "name": "crm",
   "version": "1.0.0",
-  "description": "CRM & Sales Pipeline — leads, companies, deals, follow-ups, and forecasts on Puter",
+  "description": "CRM & Sales Pipeline \u2014 leads, companies, deals, follow-ups, and forecasts on Puter",
   "type": "module",
   "private": true,
   "scripts": {
@@ -13,9 +13,10 @@
   },
   "devDependencies": {
     "vite": "^8.2.6",
-    "vitest": "^4.0.18"
+    "vitest": "^4.1.11"
   },
   "dependencies": {
     "lucide": "^1.28.0"
-  }
+  },
+  "overrides": {}
 }
