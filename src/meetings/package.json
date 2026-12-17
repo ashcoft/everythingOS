@@ -3,7 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
-  "description": "Puter Meetings \u2014 realtime video meetings built entirely on Puter.js and the Puter Peer API.",
+  "description": "Puter Meetings — realtime video meetings built entirely on Puter.js and the Puter Peer API.",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
@@ -15,7 +15,7 @@
   },
   "devDependencies": {
     "jsdom": "^26.1.0",
-    "vite": "^7.1.5",
+    "vite": "^7.3.8",
     "vitest": "^5.1.2"
   },
   "dependencies": {
