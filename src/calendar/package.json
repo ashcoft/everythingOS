@@ -29,6 +29,7 @@
   "overrides": {
     "semver": "7.8.6",
     "source-map-js@<1.2.2": "1.2.2",
-    "postcss@<8.5.23": "8.5.35"
+    "postcss@<8.5.23": "8.5.35",
+    "undici": "7.30.1"
   }
 }
